@@ -781,14 +781,20 @@ class UcmPDTest(unittest.TestCase):
         # Second poll sees done() == True, inspects result() == False, and fails.
         self.assertEqual(mgr._poll_decode(room), poll.Failed)
 
-    def test_tail_enqueue_failure_raises_instead_of_silently_drifting_fifo(self):
-        mgr, sender, *_ = self._make_prefill_sender(
+    def test_tail_enqueue_failure_aborts_room_instead_of_raising(self):
+        mgr, sender, _, _, sent = self._make_prefill_sender(
             page_hashes=["h0"], num_kv_indices=2
         )
+        mgr.failure_lock = self.manager.failure_lock
+        mgr.failure_records = {}
         mgr.write_tracker.submit_offload = lambda transfers: None
-        with self.assertRaisesRegex(RuntimeError, "tail offload was not queued"):
-            self._offload_tail(sender, 65, 1)
-        self.assertIsNone(mgr.prefill_rooms[self.room].tail_offload_future)
+        self._offload_tail(sender, 65, 1)
+        state = mgr.prefill_rooms[self.room]
+        self.assertIsNone(state.tail_offload_future)
+        self.assertTrue(state.aborted)
+        self.assertIn("tail offload was not queued", mgr.failure_records[self.room])
+        self.assertEqual(sent[0][1], b"ABORT")
+        self.assertEqual(mgr._poll_prefill(self.room, state), poll.Failed)
 
     def test_sender_delegates_filtered_shard_before_registering_writes(self):
         mgr, sender, submitted, waits, sent = self._make_prefill_sender(
@@ -815,16 +821,20 @@ class UcmPDTest(unittest.TestCase):
             submitted or waits or sent or mgr.prefill_rooms[self.room].chunks
         )
 
-    def test_send_requires_tail_offload_future_without_resubmitting(self):
+    def test_send_missing_tail_offload_aborts_room_without_resubmitting(self):
         mgr, sender, submitted, waits, sent = self._make_prefill_sender(
             page_hashes=["h0"], num_kv_indices=2
         )
+        mgr.failure_lock = self.manager.failure_lock
+        mgr.failure_records = {}
         self.assertIsNone(mgr.prefill_rooms[self.room].tail_offload_future)
-        with self.assertRaisesRegex(RuntimeError, "Missing early tail offload"):
-            sender.send([0, 1], num_kv_tokens=65)
-        self.assertFalse(
-            submitted or waits or sent or mgr.prefill_rooms[self.room].chunks
-        )
+        sender.send([0, 1], num_kv_tokens=65)
+        state = mgr.prefill_rooms[self.room]
+        self.assertTrue(state.aborted)
+        self.assertIn("Missing early tail offload", mgr.failure_records[self.room])
+        self.assertEqual(mgr._poll_prefill(self.room, state), poll.Failed)
+        self.assertFalse(submitted or waits or state.chunks)
+        self.assertEqual(sent[0][1], b"ABORT")
 
     def test_sender_init_sets_init_time_for_bootstrap_timeout(self):
         sender = pd.UcmKVSender()
@@ -1617,3 +1627,41 @@ class UcmPDTest(unittest.TestCase):
             poll.Failed,
         )
         self.assertEqual(mgr.request_status[self.room], poll.Failed)
+
+    def test_request_level_errors_are_isolated_without_crashing_scheduler(self):
+        # 1. Invalid state_indices in Decode send_metadata() aborts only that room.
+        dmgr = object.__new__(pd.UcmKVManager)
+        dmgr.kv_args = SimpleNamespace(page_size=64, device="cpu")
+        dmgr.state_sources = (pool_name.KV, pool_name.SWA)
+        dmgr.decode_rooms = {}
+        dmgr.failure_lock = self.manager.failure_lock
+        dmgr.failure_records = {}
+        dmgr.request_status = {}
+        dmgr.update_status = lambda r, s: dmgr.request_status.__setitem__(r, s)
+        receiver = pd.UcmKVReceiver()
+        receiver.kv_mgr = dmgr
+        receiver.bootstrap_room = 55
+        receiver.target_cp_ranks = [0]
+        receiver.send_metadata([0], aux_index=0, state_indices=[[0]])
+        self.assertEqual(dmgr.request_status[55], poll.Failed)
+        self.assertNotIn(55, dmgr.decode_rooms)
+
+        # 2. ZMQError in _pump_control() is swallowed instead of escaping poll().
+        class _FakeZMQError(Exception):
+            pass
+
+        class _FakeAgain(_FakeZMQError):
+            pass
+
+        fake_zmq = SimpleNamespace(NOBLOCK=1, Again=_FakeAgain, ZMQError=_FakeZMQError)
+
+        class _FailingSocket:
+            def recv_multipart(self, flags):
+                raise _FakeZMQError("transient socket error")
+
+        pmgr = object.__new__(pd.UcmKVManager)
+        pmgr._closed = False
+        pmgr.disaggregation_mode = pd.DisaggregationMode.DECODE
+        pmgr.server_socket = _FailingSocket()
+        with patch.object(pd, "zmq", fake_zmq, create=True):
+            pmgr._pump_control()

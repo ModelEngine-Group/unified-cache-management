@@ -99,22 +99,29 @@ def maybe_offload_tail(scheduler, req) -> None:
     # Bootstrap completion can revisit the same final prefill result.
     if state.tail_offload_future is not None:
         return
-    start = end - end % page_size
-    tail_start_indices = scheduler.req_to_token_pool.req_to_token[
-        req.kv.req_pool_idx, start : start + 1
-    ]
-    allocator = scheduler.token_to_kv_pool_allocator
-    # Keep the page base on device to avoid a host synchronization.
-    bases = _get_tail_bases(allocator, tail_start_indices, mgr.state_sources)
-    offsets = torch.arange(page_size, device=mgr.kv_args.device)
-    transfers = [
-        PoolTransfer(pool, device_indices=offsets + base, keys=[_tail_key(room, pool)])
-        for pool, base in bases.items()
-    ]
-    future = mgr.write_tracker.submit_offload(transfers)
-    if future is None:
-        # A missing FIFO entry breaks cross-rank completion alignment.
-        raise RuntimeError(f"UCM PD tail offload was not queued for room={room}")
+    try:
+        start = end - end % page_size
+        tail_start_indices = scheduler.req_to_token_pool.req_to_token[
+            req.kv.req_pool_idx, start : start + 1
+        ]
+        allocator = scheduler.token_to_kv_pool_allocator
+        # Keep the page base on device to avoid a host synchronization.
+        bases = _get_tail_bases(allocator, tail_start_indices, mgr.state_sources)
+        offsets = torch.arange(page_size, device=mgr.kv_args.device)
+        transfers = [
+            PoolTransfer(
+                pool, device_indices=offsets + base, keys=[_tail_key(room, pool)]
+            )
+            for pool, base in bases.items()
+        ]
+        future = mgr.write_tracker.submit_offload(transfers)
+        if future is None:
+            raise RuntimeError("tail offload was not queued")
+    except Exception as error:
+        reason = f"UCM PD tail offload submission failed room={room}: {error}"
+        logger.exception("%s", reason)
+        mgr._abort_prefill(room, reason)
+        return
     state.tail_offload_future = future
 
 
@@ -288,6 +295,9 @@ class UcmKVManager(CommonKVManager):
             try:
                 kind, room, data, *aux = self.server_socket.recv_multipart(zmq.NOBLOCK)
             except zmq.Again:
+                break
+            except zmq.ZMQError:
+                logger.exception("UCM PD control receive failed")
                 break
             except ValueError:
                 logger.warning("Ignoring malformed UCM PD control message")
@@ -508,11 +518,6 @@ class UcmKVManager(CommonKVManager):
         if state is None:
             raise RuntimeError("UCM PD send started before its handshake")
 
-        state_pages = (
-            _extract_state_pages(self.state_sources, state_indices)
-            if is_last_chunk
-            else {}
-        )
         chunk_id = len(state.chunks)
         has_tail = tail_page is not None
         owns_tail_key = has_tail and index_slice.start <= tail_page < index_slice.stop
@@ -521,7 +526,11 @@ class UcmKVManager(CommonKVManager):
             # Register the write before any early return or validation failure.
             future = state.tail_offload_future
             if future is None:
-                raise RuntimeError(f"Missing early tail offload for room={room}")
+                if not state.aborted:
+                    reason = f"Missing early tail offload for room={room}"
+                    logger.error("%s", reason)
+                    self._abort_prefill(room, reason)
+                return
             entry = _OffloadChunk(
                 index_slice.start,
                 [_tail_key(room, PoolName.KV)] if owns_tail_key else [],
@@ -549,6 +558,12 @@ class UcmKVManager(CommonKVManager):
         if not is_last_chunk and not len(kv_indices):
             self.update_status(room, KVPoll.Transferring)
             return
+
+        state_pages = (
+            _extract_state_pages(self.state_sources, state_indices)
+            if is_last_chunk
+            else {}
+        )
 
         offset = prefix_len // self.kv_args.page_size + index_slice.start
         full_count = len(kv_indices) - int(owns_tail_key)
@@ -859,22 +874,22 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
         if destination != KVTransferDestination.DEVICE or aux_index is None:
             mgr._abort_decode(room, "UCM PD requires device KV and host metadata")
             return
-        page_size = mgr.kv_args.page_size
-        device = mgr.kv_args.device
-        slots = _pages_to_slots(kv_indices, page_size, device)
-        state_pages = _extract_state_pages(mgr.state_sources, state_indices)
-        mgr.decode_rooms[room] = _DecodeRoom(
-            slots,
-            aux_index,
-            state_slots={
-                pool: _pages_to_slots(pages, page_size, device)
-                for pool, pages in state_pages.items()
-            },
-            expected_cp_ranks=set(self.target_cp_ranks),
-        )
         self.init_time = time.time()
         self._ucm_peers = set()
         try:
+            page_size = mgr.kv_args.page_size
+            device = mgr.kv_args.device
+            slots = _pages_to_slots(kv_indices, page_size, device)
+            state_pages = _extract_state_pages(mgr.state_sources, state_indices)
+            mgr.decode_rooms[room] = _DecodeRoom(
+                slots,
+                aux_index,
+                state_slots={
+                    pool: _pages_to_slots(pages, page_size, device)
+                    for pool, pages in state_pages.items()
+                },
+                expected_cp_ranks=set(self.target_cp_ranks),
+            )
             controls = [
                 (info["rank_ip"], info["rank_port"]) for info in self.bootstrap_infos
             ]
