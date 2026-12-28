@@ -115,6 +115,7 @@ docker run --rm -it \
     ```bash
     export UCM_LOG_PATH=/data/ucm/DeepSeek-V4-Flash-0731/log
     export UC_LOGGER_LEVEL=info
+    export ENABLE_UCM_PATCH=1
 
     sglang serve \
       --trust-remote-code \
