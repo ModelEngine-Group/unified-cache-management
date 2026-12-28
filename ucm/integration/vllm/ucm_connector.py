@@ -149,6 +149,37 @@ def _apply_cuda_indexer_io_config(
     )
 
 
+def _reject_unsupported_prefix_cache_config(
+    vllm_config: "VllmConfig", kv_cache_config
+) -> None:
+    """Reject prefix caching disabled for mamba layouts on Ascend (#2103).
+
+    UCM's hybrid linear-attention connectors need an aligned Mamba group,
+    which vLLM only provides while prefix caching is on. Without it the
+    combination is unsupported: the generic layerwise connector fails with a
+    misleading layout error and use_layerwise: false leaves UCM idle.
+    """
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if (
+        getattr(current_platform, "device_type", None) != "npu"
+        or cache_config is None
+        or cache_config.enable_prefix_caching
+        or kv_cache_config is None
+        or not kv_cache_config.has_mamba_layers
+    ):
+        return
+    hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
+    architectures = getattr(hf_config, "architectures", None) or []
+    model_name = ", ".join(str(name) for name in architectures) or (
+        "Hybrid linear-attention models"
+    )
+    raise ValueError(
+        f"UCM does not support {model_name} on Ascend with prefix caching "
+        "disabled: remove --no-enable-prefix-caching (or pass "
+        "--enable-prefix-caching) and restart."
+    )
+
+
 def _get_sparse_c8_flags(vllm_config: "VllmConfig") -> tuple[bool, bool]:
     """Resolve cache quantization independently of weight quantization.
 
@@ -5440,6 +5471,8 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
         if use_lite:
+            # Lite connectors still need the aligned mamba groups.
+            _reject_unsupported_prefix_cache_config(vllm_config, kv_cache_config)
             self._validate_recompute(vllm_config, kv_cache_config)
             from ucm.integration.vllm.hla_connector import (
                 UCMHLALiteConnector,
@@ -5479,6 +5512,10 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             )
             self._warn_ignored_transfer_options("the inference duration monitor")
             return
+
+        # The monitor branch above does no KV I/O and needs prefix caching off;
+        # only the regular connectors below are guarded for mamba layouts.
+        _reject_unsupported_prefix_cache_config(vllm_config, kv_cache_config)
 
         from ucm.integration.vllm.hla_connector import (
             UCMHybridLinearAttentionConnector,
