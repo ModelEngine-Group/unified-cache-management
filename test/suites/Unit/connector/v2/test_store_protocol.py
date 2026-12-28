@@ -2292,6 +2292,7 @@ def _lookup_scheduler(shards_by_policy):
     scheduler.shards_by_policy = shards_by_policy
     scheduler.groups_by_policy = dict.fromkeys(shards_by_policy)
     scheduler._store_scheduler = Mock()
+    scheduler._store_scheduler._proxy = NS(UcmError=RuntimeError)
     return scheduler
 
 

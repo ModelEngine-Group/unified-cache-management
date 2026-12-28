@@ -314,6 +314,7 @@ def test_prefix_allocation_counts_once_after_prefetch_and_again_on_resume(collec
     scheduler = object.__new__(UCMConnectorScheduler)
     scheduler._metrics = metrics
     scheduler.context = SimpleNamespace(hash_block_size=32, use_prefetch=True)
+    scheduler.spec = SimpleNamespace(chunk_size=128)
     scheduler._request_states = {"r": state}
     scheduler._chunk_hasher = Mock(return_value=())
     scheduler.load_threshold_tokens = 0
