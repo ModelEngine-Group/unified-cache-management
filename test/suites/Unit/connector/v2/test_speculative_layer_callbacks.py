@@ -81,3 +81,35 @@ def test_callback_falls_back_to_layer_index_and_skips_shared_aliases(monkeypatch
 
     worker._wait_layer_load.assert_called_once_with(0)
     worker._submit_request_dumps.assert_called_once_with(request, 0)
+
+
+def test_connector_opts_into_composite_kv_layer_hooks():
+    from ucm.integration.vllm.v2.ucm_connector import UCMConnector
+
+    # vLLM-Ascend checks `getattr(connector, ..., False) is True` before
+    # dispatching wait_for_layer_load / save_kv_layer on composite layers
+    # such as DeepSeek-V4.1's `*.v41_attn`.
+    assert UCMConnector.supports_composite_kv_loads is True
+    assert UCMConnector.supports_composite_kv_saves is True
+
+    connector = object.__new__(UCMConnector)
+    connector._connector_metadata = SimpleNamespace(requests={})
+    connector._has_layer_dumps = True
+    connector.connector_worker = SimpleNamespace(
+        has_layer_loads=True,
+        wait_for_layer_load=Mock(),
+        save_kv_layer=Mock(),
+    )
+
+    connector.wait_for_layer_load("model.layers.2.self_attn.v41_attn")
+    connector.save_kv_layer("model.layers.2.self_attn.v41_attn", None, None)
+
+    connector.connector_worker.wait_for_layer_load.assert_called_once_with(
+        "model.layers.2.self_attn.v41_attn"
+    )
+    connector.connector_worker.save_kv_layer.assert_called_once_with(
+        connector._connector_metadata,
+        "model.layers.2.self_attn.v41_attn",
+        None,
+        None,
+    )

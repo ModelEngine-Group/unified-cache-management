@@ -62,18 +62,31 @@ def read_group_policy(group: KVCacheGroup, *, persistent: bool) -> GroupPolicy:
     source = group if _HAS_MANAGER_CONFIG else group.kv_cache_spec
     if not persistent:
         return GroupPolicy(source.block_size, source.dcp_sharded)
+    if group.host_resident:
+        raise NotImplementedError("UCM V2 does not support host-resident KV groups")
 
     members = member_specs(group)
     if _HAS_MANAGER_CONFIG:
         from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
-        from vllm.v1.core.single_type_kv_cache_manager import get_kv_cache_kind
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            DFlashSlidingWindowManager,
+            RSWAManager,
+            get_kv_cache_kind,
+        )
 
         manager = group.manager_config
+        # These managers can leave holes in otherwise ordinary FA/WA ranges.
+        if issubclass(manager.manager_cls, (DFlashSlidingWindowManager, RSWAManager)):
+            raise NotImplementedError(
+                f"UCM V2 does not support {manager.manager_cls.__name__}"
+            )
         # A group-wide query collapses mixed MLA and attention kinds.
         kinds = frozenset(get_kv_cache_kind(manager, (spec,)) for spec in members)
         window = getattr(manager.params, "sliding_window", None)
         checkpoints = is_mamba_prefix_caching_group(group)
     else:
+        if any(isinstance(spec, kvi.RSWASpec) for spec in members):
+            raise NotImplementedError("UCM V2 does not support RSWASpec")
         kinds = frozenset(kvi.get_kv_cache_spec_kind(spec) for spec in members)
         window = kvi.get_kv_cache_spec_sliding_window(source)
         checkpoints = kinds == {kvi.KVCacheSpecKind.MAMBA} and all(
