@@ -825,7 +825,7 @@ def test_pr_gate_runs_the_native_wheel_matrix_behind_one_stable_check() -> None:
     assert "PRE_CHECK_RESULT" in gate_text
     assert "BUILD_REQUIRED" in gate_text
     assert "BUILD_RESULT" in gate_text
-    for job_name in ("test-model-check-a2-cpu", "test-model-check-a2-npu"):
+    for job_name in ("test-model-check-a2-cpu",):
         model_check_if = jobs[job_name]["if"]
         assert (
             "github.repository == 'ModelEngine-Group/unified-cache-management'"
@@ -838,8 +838,9 @@ def test_pr_gate_runs_the_native_wheel_matrix_behind_one_stable_check() -> None:
         "pre-check",
         "lint-and-unit-tests",
         "test-model-check-a2-cpu",
-        "test-model-check-a2-npu",
     }
+    for job_name in ("test-model-check-a2-cpu",):
+        assert f"needs.{job_name}.result == 'success'" in sglang_e2e["if"]
     assert "always()" in sglang_e2e["if"]
     assert "needs.lint-and-unit-tests.result == 'success'" in sglang_e2e["if"]
     assert "github.repository == 'ModelEngine-Group/unified-cache-management'" in (
@@ -894,7 +895,6 @@ def test_pr_gate_skips_work_per_job_instead_of_filtering_the_workflow() -> None:
     )
     for name in (
         "test-model-check-a2-cpu",
-        "test-model-check-a2-npu",
         "test-e2e-sglang-a2",
     ):
         assert "pre-check" in jobs[name]["needs"], name
@@ -904,7 +904,6 @@ def test_pr_gate_skips_work_per_job_instead_of_filtering_the_workflow() -> None:
     for name in (
         "native-wheel-build",
         "test-model-check-a2-cpu",
-        "test-model-check-a2-npu",
         "test-e2e-sglang-a2",
     ):
         assert "github.event.pull_request.draft == false" in jobs[name]["if"], name

@@ -194,6 +194,31 @@ class AscendSimulator(PlatformSimulator):
 
         import torch_npu  # noqa: F401
 
+        if not torch.npu.device_count():
+            # Without a device, vllm_ascend_C loads a kernel library whose
+            # static initializers query the driver HAL and abort the process,
+            # and torch-npu initializes the runtime for every property query.
+            sys.modules["vllm_ascend.vllm_ascend_C"] = None
+            torch.npu.is_available = lambda: True
+            properties = SimpleNamespace(
+                name=arch,
+                total_memory=1 << 40,
+                cube_core_num=1,
+                vector_core_num=2,
+                multi_processor_count=1,
+                L2_cache_size=0,
+                uuid="00000000-0000-0000-0000-000000000000",
+                gcnArchName=None,
+                is_integrated=None,
+                is_multi_gpu_board=None,
+                major=None,
+                minor=None,
+                max_threads_per_multi_processor=None,
+                regs_per_multiprocessor=None,
+                warp_size=None,
+            )
+            torch.npu.get_device_properties = lambda *args, **kwargs: properties
+
         torch.npu._lazy_init = self.refuse_device_init
         torch.npu.get_device_name = lambda *args, **kwargs: arch
         torch.npu.current_device = self.local_rank
