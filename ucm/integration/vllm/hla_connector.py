@@ -5166,6 +5166,11 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                                     and group.is_mamba_align
                                     and state_idx >= prompt_tokens // group.block_size
                                 )
+                                or (
+                                    latest_state_boundary
+                                    == req_meta.pending_state_boundary
+                                    and latest_state_boundary > prompt_tokens
+                                )
                             )
                             if not can_dump_from_block_ids:
                                 continue
