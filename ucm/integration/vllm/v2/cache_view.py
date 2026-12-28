@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Compile registered logical views into contiguous source-memory segments.
 
 LayerView groups a layer name's components; components can share physical

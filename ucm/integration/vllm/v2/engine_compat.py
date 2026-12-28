@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Engine, platform and model-specific KV cache compatibility rules.
 
 Collects all vLLM / vllm-ascend and model-specific layout quirks in one flat

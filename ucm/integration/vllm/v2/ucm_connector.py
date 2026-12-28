@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """vLLM callbacks with base metadata and separate Scheduler/Worker state."""
 
 from __future__ import annotations

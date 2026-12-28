@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Thin Python adapter over ucm_proxy's packed two-plane Store interface.
 
 Routing, admission, staging and publication belong to ucm/v2. This module owns

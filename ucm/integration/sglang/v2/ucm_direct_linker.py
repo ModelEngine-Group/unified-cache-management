@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """SGLang direct linker for Store V2.
 
 Lookup and layerwise transfers use windows owned by the Cache domain scheduler.

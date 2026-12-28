@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 function(ucm_require_cann TARGET)
     find_path(ACL_RT_INCLUDE_DIR acl/acl_rt.h
         HINTS ENV ASCEND_HOME_PATH

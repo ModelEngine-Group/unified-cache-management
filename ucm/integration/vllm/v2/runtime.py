@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Shared runtime context, parallel topology and storage identity contract."""
 
 from __future__ import annotations

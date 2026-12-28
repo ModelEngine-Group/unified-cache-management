@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Device-pool and prefetch hooks for UCM's DSA layer split."""
 
 from functools import wraps

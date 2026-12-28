@@ -1,4 +1,4 @@
-# Copyright (c) Huawei Technologies,. Ltd 2004-2025. All rights reserved
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import math
 from typing import Dict, List, Optional, Tuple

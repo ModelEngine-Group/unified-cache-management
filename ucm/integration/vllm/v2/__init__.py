@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Second-generation UCM vLLM connector components.
 
 This package is intentionally isolated from the production connector while the

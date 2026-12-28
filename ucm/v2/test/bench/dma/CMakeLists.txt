@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 # Ascend-only benchmark: the bench drives aclrt itself -- runtime init,
 # host and device memory -- so no acl/acl_rt.h exists to build against
 # under the other runtime environments.

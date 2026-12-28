@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Compile stage-local transfers for independently keyed group shards."""
 
 from __future__ import annotations

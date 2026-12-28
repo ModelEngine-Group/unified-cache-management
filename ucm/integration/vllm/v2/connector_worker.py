@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Worker KV registration, transfer construction and IO lifecycle."""
 
 from __future__ import annotations

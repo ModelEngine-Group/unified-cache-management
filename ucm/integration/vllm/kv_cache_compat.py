@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """UCM-local view of vLLM 0.35 per-layer layouts and group policies."""
 
 from copy import copy

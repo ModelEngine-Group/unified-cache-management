@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Shared KV policy and Worker declarations parsed from native configuration.
 
 Group/chunk specs are shared by Scheduler and Worker. Layer specs describe

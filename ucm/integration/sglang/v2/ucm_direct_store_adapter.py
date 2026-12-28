@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Store V2 adapter for the SGLang direct linker."""
 
 from array import array

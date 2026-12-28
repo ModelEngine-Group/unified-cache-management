@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Scheduler request state, lookup, dispatch planning and save publication."""
 
 from __future__ import annotations

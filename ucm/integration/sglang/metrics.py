@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """SGLang synchronous call timers and worker phase metrics.
 
 Interface durations measure only Python call lifetime. Worker load-layer and
