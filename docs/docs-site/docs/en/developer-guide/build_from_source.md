@@ -62,6 +62,7 @@ the platform for the actual target rather than relying on autodetection:
 ```bash
 export PLATFORM=ascend
 # For Atlas A3, use: export PLATFORM=ascend-a3
+# For Atlas A5 (Ascend 950), use: export PLATFORM=ascend-a5
 python -m pip install -v -e . --no-build-isolation
 export ENABLE_UCM_PATCH=1
 ```

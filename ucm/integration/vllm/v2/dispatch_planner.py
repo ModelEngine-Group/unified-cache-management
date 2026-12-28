@@ -97,13 +97,16 @@ def build_dispatch_plans(
     shards_by_group: ShardsByGroup,
     is_load: bool,
     scheduled_tokens: int = 0,
+    wa_dump_block_wise: bool = True,
 ) -> tuple[UCMDispatchPlan, ...]:
     """Build FA/WA plans and State load plans for one token range.
 
-    FA covers every complete UCM chunk the range touches; WA covers only the
-    newest complete boundary. State loads restore that restore boundary's UCM
-    chunk into both the running block and imported checkpoint. State dumps are
-    built separately from the engine's exact ``boundary_state_offloads``.
+    FA covers every complete UCM chunk in the range. WA dumps a tail for each
+    such chunk by default, or only the last when wa_dump_block_wise is false.
+    WA loads always restore only the tail at the final matched boundary.
+    State loads restore the chunk at that boundary into both the running
+    block and the imported checkpoint. State dump plans are built separately
+    from the engine's exact ``boundary_state_offloads``.
     """
     if token_end <= token_start:
         return ()
@@ -118,6 +121,7 @@ def build_dispatch_plans(
         return ()
 
     plans: list[UCMDispatchPlan] = []
+    wa_last_chunk_only = is_load or not wa_dump_block_wise
     for restore_policy, groups in groups_by_policy.items():
         if restore_policy is RestorePolicy.STATE:
             if not is_load:
@@ -138,9 +142,10 @@ def build_dispatch_plans(
 
         start_chunk_index = (
             end_chunk_index - 1
-            if restore_policy is RestorePolicy.WA
+            if restore_policy is RestorePolicy.WA and wa_last_chunk_only
             else first_chunk_index
         )
+
         plans.append(
             _build_attention_dispatch_plan(
                 spec,
@@ -260,10 +265,9 @@ def _select_attention_block_ids(
     """Select one FA/WA group's vLLM block IDs in block-major chunk order.
 
     Every window spans ``blocks_per_chunk`` vLLM blocks ending at the block
-    containing the window's last token: chunk ``k`` ends at
-    ``(k + 1) * chunk_size - 1`` (for WA, ``start_chunk_index`` is already
-    ``end_chunk_index - 1``). Parse-time chunk/tail and divisibility checks
-    keep the resulting table indices valid.
+    containing the last token of chunk ``k``, at ``(k + 1) * chunk_size - 1``.
+    The caller selects the chunk range for each policy. Parse-time chunk/tail
+    and divisibility checks keep the resulting table indices valid.
     """
     chunk_size = spec.chunk_size
     blocks_per_chunk = spec.blocks_per_chunk[group.group_id]

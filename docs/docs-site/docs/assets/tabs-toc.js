@@ -53,8 +53,12 @@
   }
 
   // A heading belongs to the visible page only when every enclosing
-  // tabbed-set shows the block that contains it.
+  // tabbed-set shows the block that contains it and no ancestor
+  // Model Tour variant block is hidden.
   function isInsideActiveTabs(target) {
+    if (target && target.closest && target.closest(".ucm-variant[hidden]")) {
+      return false;
+    }
     var el = target;
     while (el && el !== document.body) {
       if (el.classList && el.classList.contains("tabbed-set")) {

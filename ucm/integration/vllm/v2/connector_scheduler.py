@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
     from .runtime import UCMRuntimeContext
+    from .store_metrics import StoreMetrics
 
 logger = init_logger(__name__)
 BOUNDARY_LOOKUP_WINDOW = 8
@@ -132,10 +133,16 @@ class RequestState:
 
 class UCMConnectorScheduler:
     _gpu_block_pool: BlockPool | None = None
+    _metrics: StoreMetrics | None = None
 
     def __init__(
-        self, context: UCMRuntimeContext, *, recompute_tokens: int = 1
+        self,
+        context: UCMRuntimeContext,
+        *,
+        recompute_tokens: int = 1,
+        metrics: StoreMetrics | None = None,
     ) -> None:
+        self._metrics = metrics
         self.context = context
         self.spec = context.spec
         self.parallel_topology = context.parallel_topology
@@ -155,6 +162,9 @@ class UCMConnectorScheduler:
         )
         self.load_threshold_tokens = max(
             int(context.launch_config.get("load_tokens_threshold", 0)), 0
+        )
+        self.wa_dump_block_wise = bool(
+            context.launch_config.get("wa_dump_block_wise", True)
         )
         self._request_states: dict[str, RequestState] = {}
         self._expected_worker_ranks = {
@@ -299,6 +309,9 @@ class UCMConnectorScheduler:
             request_state.num_tokens,
             num_computed_tokens,
         )
+        self._touch_hit_keys(
+            request_state.chunk_hashes, num_computed_tokens + hit_tokens
+        )
         external_hit_tokens = (
             hit_tokens if hit_tokens > self.load_threshold_tokens else 0
         )
@@ -340,6 +353,15 @@ class UCMConnectorScheduler:
         request_state = self._request_states[str(request.request_id)]
         if request_state.num_preemptions is not None and not request_state.logged_hit:
             request_state.logged_hit = True
+            # A prefetched request may be looked up repeatedly. Count only the
+            # adopted prefix at first allocation and once again after preemption.
+            if self._metrics is not None and not request.skip_reading_external_kv:
+                self._metrics.record_prefix(
+                    request_state.num_tokens,
+                    request_state.hbm_hit_tokens,
+                    num_external_tokens,
+                    self.context.hash_block_size,
+                )
             preemption_suffix = (
                 f", preemptions={request_state.num_preemptions}"
                 if request_state.num_preemptions
@@ -367,6 +389,30 @@ class UCMConnectorScheduler:
             for group, head, dcp in self.shards_by_policy[policy]
         ]
         return tuple(key for row in zip(*columns) for key in row)
+
+    def _touch_hit_keys(
+        self, chunk_hashes: Sequence[bytes], total_hit_tokens: int
+    ) -> None:
+        if not total_hit_tokens or not chunk_hashes:
+            return
+        hashes = chunk_hashes[: total_hit_tokens // self.spec.chunk_size]
+        if not hashes:
+            return
+        keys: list[bytes] = []
+        for policy in self.shards_by_policy:
+            keys.extend(self._lookup_keys(hashes, policy))
+        if not keys:
+            return
+        try:
+            self._store_scheduler.touch(tuple(keys))
+        except Exception as exc:
+            log_store_failure(
+                logger,
+                exc,
+                "UCM hit key hotness update failed",
+                client=self._store_scheduler,
+                level=logging.WARNING,
+            )
 
     def _lookup_boundary_end(
         self, hashes: Sequence[bytes], policy: RestorePolicy, end: int
@@ -438,6 +484,8 @@ class UCMConnectorScheduler:
                 if end == previous_end or len(boundary_groups) == 1:
                     break
         except Exception as exc:
+            if self._metrics is not None:
+                self._metrics.record("connector_lookup_errors_total")
             log_store_failure(
                 logger,
                 exc,
@@ -499,6 +547,8 @@ class UCMConnectorScheduler:
             keys = plan.all_ucm_keys
             self._store_scheduler.prepare_load(keys)
         except Exception as exc:
+            if self._metrics is not None:
+                self._metrics.record("connector_load_submit_errors_total")
             log_store_failure(
                 logger,
                 exc,
@@ -528,6 +578,8 @@ class UCMConnectorScheduler:
             keys = plan.all_ucm_keys
             accept_mask = self._store_scheduler.prepare_dump(keys)
         except Exception as exc:
+            if self._metrics is not None:
+                self._metrics.record("connector_dump_submit_errors_total")
             log_store_failure(
                 logger,
                 exc,
@@ -818,4 +870,5 @@ class UCMConnectorScheduler:
             shards_by_group=self.shards_by_group,
             is_load=is_load,
             scheduled_tokens=scheduled_tokens,
+            wa_dump_block_wise=self.wa_dump_block_wise,
         )

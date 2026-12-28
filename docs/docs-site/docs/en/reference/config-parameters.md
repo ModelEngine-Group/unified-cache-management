@@ -90,7 +90,7 @@ Cache2 prefers the device affinity node when the worker can use it. When device 
 
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |
-| `cache_rank_capacity_gb` | Optional | int | Positive integer (at least `2` for vLLM HMA); omit or `null` for device defaults (A2/CUDA `20`, A3 `10`, A5 `40`, vLLM EC `3`) | Total host-memory budget in GiB per worker (rank) across all Cache stores. Each shared domain's total capacity is this per-rank budget multiplied by the domain's local worker count, split across stores when multiple stores exist; see details below. |
+| `cache_rank_capacity_gb` | Optional | int | Positive integer (at least `2` for vLLM HMA); omit or `null` for device defaults (A2 `20`, CUDA `30`, A3 `10`, A5 `40`, vLLM EC `3`) | Total host-memory budget in GiB per worker (rank) across all Cache stores. Each shared domain's total capacity is this per-rank budget multiplied by the domain's local worker count, split across stores when multiple stores exist; see details below. |
 | `cache_sdma_direct` | Optional | bool | Depends on build env: `true` when `PLATFORM=ascend-a3`, `false` otherwise | Enable SDMA H2D/D2H transfer. Only effective on A3 devices. Recommended to disable. |
 | `cache_io_aggregation` | Optional | bool | Default: `false`, auto-enabled when `PLATFORM=ascend` and model is V4 | Enable IO aggregation H2D transfer. Only effective on A2 devices. |
 | `cache_numa_binding_enable` | Optional | bool | Default: `true` | Use Cache2's NUMA placement for host buffers. Set to `false` to use the operating system's existing memory policy for ordinary and HugeTLB pages. |
@@ -107,7 +107,7 @@ When the legacy YAML key `cache_buffer_capacity_gb` is present, both vLLM and SG
 | Ascend A2 | 20 GiB | 8 cards × 20 GiB = 160 GiB |
 | Ascend A3 | 10 GiB | 16 cards (e.g. DP8 × TP2) × 10 GiB = 160 GiB |
 | Ascend A5 | 40 GiB | 8 cards × 40 GiB = 320 GiB |
-| CUDA | 20 GiB | 8 cards × 20 GiB = 160 GiB |
+| CUDA | 30 GiB | 8 cards × 30 GiB = 240 GiB |
 | Other or unrecognized | 20 GiB | Depends on the local worker count |
 
 - **vLLM**: A store's local budget is its per-rank budget multiplied by its local worker count across built-in and external DP, Dense and MoE. Workers in a DP replica share their local Cache domain; with PP, each stage gets the capacity of its own local workers. FA and WA share each worker's budget, with FA receiving the extra GiB for odd values (for example, 15 GiB per rank gives FA 8 GiB and WA 7 GiB).

@@ -30,7 +30,7 @@ def test_connector_sets_recompute_tokens_from_graph_mode(
 
     from ucm.integration.vllm.v2 import ucm_connector
 
-    context = Mock()
+    context = Mock(launch_config={"enable_metrics": False}, worker_rank=None)
     monkeypatch.setattr(
         ucm_connector.UCMRuntimeContext, "from_vllm_config", Mock(return_value=context)
     )
@@ -46,8 +46,12 @@ def test_connector_sets_recompute_tokens_from_graph_mode(
         kv_transfer_config=NS(),
     )
 
-    ucm_connector.UCMConnector(config, KVConnectorRole.SCHEDULER, kv_cache_config)
-    scheduler.assert_called_once_with(context, recompute_tokens=expected)
+    connector = ucm_connector.UCMConnector(
+        config, KVConnectorRole.SCHEDULER, kv_cache_config
+    )
+    scheduler.assert_called_once_with(
+        context, recompute_tokens=expected, metrics=connector._store_metrics
+    )
     assert not ucm_connector.UCMConnector.requires_piecewise_for_cudagraph({})
 
 
@@ -73,7 +77,7 @@ def test_runtime_resolves_layerwise_mode(
     monkeypatch.setattr(runtime, "_load_launch_config", lambda _: launch_config)
     monkeypatch.setattr(runtime, "_dump_raw_kv_cache_config", Mock())
     monkeypatch.setattr(
-        kv_cache_utils, "resolve_kv_cache_block_sizes", lambda *_: (128, 128)
+        kv_cache_utils, "resolve_kv_cache_block_sizes", lambda *_: (128, 32)
     )
     monkeypatch.setattr(
         runtime.ParallelTopology,
@@ -109,6 +113,7 @@ def test_runtime_resolves_layerwise_mode(
     context = runtime.UCMRuntimeContext.from_vllm_config(
         config, KVConnectorRole.SCHEDULER, NS(kv_cache_layout="LBHNC")
     )
+    assert context.hash_block_size == 32
     assert context.use_prefetch is launch_config.get("use_prefetch", True)
     assert context.use_layerwise is expected
     assert logger.warning.call_count == int(warn)
@@ -524,6 +529,8 @@ def test_store_client_packs_prefetch_and_offload_blobs():
     native_scheduler.lookup.return_value = (bytes([0, 1]), True)
     assert client.lookup(keys) == (bytes([0, 1]), True)
     native_scheduler.lookup.assert_called_once_with(b"".join(keys))
+    client.touch(keys)
+    native_scheduler.touch.assert_called_once_with(b"".join(keys))
     native_scheduler.lookup.return_value = (bytes(1), False)
     with pytest.raises(RuntimeError, match="hit bytes"):
         client.lookup(keys)
@@ -591,27 +598,26 @@ def test_pack_transfer_batches_normalizes_foreign_dtypes():
 
 
 def test_prefetch_rejection_and_empty_accept_keep_hit_and_failed_prefetch_falls_back():
-    from ucm.integration.vllm.v2.connector_scheduler import (
-        JobOperation,
-        UCMConnectorScheduler,
-    )
+    from ucm.integration.vllm.v2.connector_scheduler import JobOperation
     from ucm.integration.vllm.v2.connector_worker import JobResult, UCMWorkerMetadata
+    from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
     from ucm.integration.vllm.v2.runtime import ParallelRank
     from ucm.integration.vllm.v2.store_client import StoreIOError
 
-    scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_prefetch=True, num_hash_lookahead_tokens=0)
-    store = scheduler._store_scheduler = Mock()
-    store.prepare_prefetch.side_effect = [StoreIOError("no space"), (), (b"fa" * 8,)]
+    scheduler = _lookup_scheduler({RestorePolicy.FA: ((0, 0, 0),)})
+    scheduler.context.use_prefetch = True
+    store = scheduler._store_scheduler
+    store.lookup_on_prefix.return_value = (0, True)
+    hashes = (b"a" * 16,)
+    keys = scheduler._lookup_keys(hashes, RestorePolicy.FA)
+    store.prepare_prefetch.side_effect = [StoreIOError("no space"), (), keys]
     scheduler._job_ids = count(1, 2)
     scheduler._request_states = {}
     scheduler._pending_jobs = {}
     scheduler._undispatched_prefetch_jobs = {}
     rank = ParallelRank()
     scheduler._expected_worker_ranks = {rank}
-    scheduler._chunk_hasher = Mock(return_value=(b"a" * 16,))
-    scheduler._lookup_hit_tokens = Mock(return_value=(128, (b"fa" * 8,)))
-    scheduler.load_threshold_tokens = 0
+    scheduler._chunk_hasher = Mock(return_value=hashes)
     request = NS(
         request_id="r",
         num_preemptions=0,
@@ -622,6 +628,8 @@ def test_prefetch_rejection_and_empty_accept_keep_hit_and_failed_prefetch_falls_
 
     # First call: StoreIOError -> falls through to demand load with current hit.
     assert scheduler.get_num_new_matched_tokens(request, 0) == (128, False)
+    store.touch.assert_called_once_with(keys)
+    store.prepare_prefetch.assert_called_once_with(keys)
     # Second call: empty accepted keys (already in Cache) -> falls through without parking.
     assert scheduler.get_num_new_matched_tokens(request, 0) == (128, False)
     state = scheduler._request_states["r"]
@@ -642,7 +650,7 @@ def test_prefetch_rejection_and_empty_accept_keep_hit_and_failed_prefetch_falls_
             )
         )
     )
-    store.finish_prefetch.assert_called_once_with((b"fa" * 8,), False)
+    store.finish_prefetch.assert_called_once_with(keys, False)
     assert state.prefetch_failed
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
 
@@ -2280,10 +2288,83 @@ def _lookup_scheduler(shards_by_policy):
     scheduler.context = NS(drop_eagle_block=False)
     scheduler.spec = NS(chunk_size=128)
     scheduler._recompute_tokens = 1
+    scheduler.load_threshold_tokens = 0
     scheduler.shards_by_policy = shards_by_policy
     scheduler.groups_by_policy = dict.fromkeys(shards_by_policy)
     scheduler._store_scheduler = Mock()
+    scheduler._store_scheduler._proxy = NS(UcmError=RuntimeError)
     return scheduler
+
+
+@pytest.mark.parametrize("threshold, expected", [(0, 128), (128, 0)])
+def test_touch_covers_all_policies_through_shared_prefix_before_load_threshold(
+    threshold, expected
+):
+    from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
+
+    fa, wa, state = RestorePolicy
+    scheduler = _lookup_scheduler(
+        {fa: ((0, 0, 0), (0, 0, 1)), wa: ((1, 0, 0),), state: ((2, 1, 0),)}
+    )
+    scheduler.context.use_prefetch = False
+    scheduler.load_threshold_tokens = threshold
+    hashes = tuple(bytes([i]) * 16 for i in range(4))
+    scheduler._chunk_hasher = Mock(return_value=hashes)
+    scheduler._request_states = {}
+    request = NS(
+        request_id="r",
+        num_preemptions=0,
+        all_token_ids=range(513),
+        skip_reading_external_kv=False,
+    )
+    scheduler.on_new_request(request)
+    store = scheduler._store_scheduler
+    # One HBM chunk, three more FA chunks, but only one shared WA/State hit.
+    store.lookup_on_prefix.return_value = (5, False)
+    store.lookup_on_reverse.side_effect = [(1, False)] + [(0, False)] * 3
+    store.touch.side_effect = RuntimeError("hotness unavailable")
+    assert scheduler.get_num_new_matched_tokens(request, 128) == (expected, False)
+    store.touch.assert_called_once_with(
+        scheduler._lookup_keys(hashes[:2], fa)
+        + scheduler._lookup_keys(hashes[:2], wa)
+        + scheduler._lookup_keys(hashes[:2], state)
+    )
+    store.prepare_prefetch.assert_not_called()
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_touch_complete_hbm_chunks_on_miss_unless_lookup_skipped(skip):
+    from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
+
+    fa, wa, state = RestorePolicy
+    scheduler = _lookup_scheduler(
+        {fa: ((0, 0, 0),), wa: ((1, 0, 0),), state: ((2, 0, 0),)}
+    )
+    scheduler.context.use_prefetch = True
+    hashes = (b"a" * 16, b"b" * 16, b"c" * 16)
+    scheduler._chunk_hasher = Mock(return_value=hashes)
+    scheduler._request_states = {}
+    request = NS(
+        request_id="r",
+        num_preemptions=0,
+        all_token_ids=range(385),
+        skip_reading_external_kv=skip,
+    )
+    scheduler.on_new_request(request)
+    store = scheduler._store_scheduler
+    store.lookup_on_prefix.return_value = (-1, False)
+    assert scheduler.get_num_new_matched_tokens(request, 64) == (0, False)
+    store.touch.assert_not_called()
+    assert scheduler.get_num_new_matched_tokens(request, 320) == (0, False)
+    if skip:
+        store.lookup_on_prefix.assert_not_called()
+        store.touch.assert_not_called()
+    else:
+        store.touch.assert_called_once_with(
+            scheduler._lookup_keys(hashes[:2], fa)
+            + scheduler._lookup_keys(hashes[:2], wa)
+            + scheduler._lookup_keys(hashes[:2], state)
+        )
 
 
 def test_dcp_prefix_stops_at_first_incomplete_chunk_before_eagle_drop():
@@ -2418,6 +2499,127 @@ def _shard_worker(monkeypatch, topology, rank, spec, groups):
     client._tasks = {}
     client._sub_job_ids = count(2, 2)
     return worker
+
+
+@pytest.mark.parametrize(
+    ("tail_tokens", "wa_blocks", "restore_blocks"),
+    [
+        (16, [103, 107, 111], [107]),
+        (24, [102, 103, 106, 107, 110, 111], [106, 107]),
+    ],
+)
+def test_wa_dump_each_chunk_and_restore_shorter_prefix(
+    tail_tokens, wa_blocks, restore_blocks
+):
+    from ucm.integration.vllm.v2.dispatch_planner import build_dispatch_plans
+    from ucm.integration.vllm.v2.kv_cache_spec import (
+        KVCacheSpecKind,
+        UCMKVCacheGroupSpec,
+        UCMKVCacheSpec,
+        groups_by_restore_policy,
+    )
+    from ucm.integration.vllm.v2.runtime import make_ucm_chunk_ids
+
+    groups = (
+        UCMKVCacheGroupSpec(0, 16, frozenset({KVCacheSpecKind.FULL_ATTENTION})),
+        UCMKVCacheGroupSpec(
+            1, 16, frozenset({KVCacheSpecKind.SLIDING_WINDOW}), tail_tokens=tail_tokens
+        ),
+    )
+    spec = UCMKVCacheSpec(groups, 64, "cpu")
+    hashes = tuple(bytes([i]) * 16 for i in range(4))
+    args = (
+        spec,
+        groups_by_restore_policy(spec),
+        hashes,
+        (range(1, 17), range(100, 116)),
+    )
+    shards = {0: ((0, 0),), 1: ((0, 0),)}
+
+    # One prefill step completes three chunks and starts a fourth.
+    fa_dump, wa_dump = build_dispatch_plans(
+        *args, 0, 208, is_load=False, shards_by_group=shards
+    )
+    assert fa_dump.token_starts.tolist() == [0, 64, 128]
+    assert wa_dump.token_starts.tolist() == [0, 64, 128]
+    assert wa_dump.all_ucm_keys == make_ucm_chunk_ids(hashes[:3], group_id=1)
+    assert wa_dump.vllm_block_ids_by_group[0].tolist() == wa_blocks
+
+    # A step starting inside chunk 2 must not dump chunk 1 again.
+    _, wa_resume = build_dispatch_plans(
+        *args, 80, 208, is_load=False, shards_by_group=shards
+    )
+    assert wa_resume.token_starts.tolist() == [64, 128]
+    assert wa_resume.all_ucm_keys == wa_dump.all_ucm_keys[1:]
+    remaining_blocks = wa_blocks[spec.blocks_per_chunk[1] :]
+    assert wa_resume.vllm_block_ids_by_group[0].tolist() == remaining_blocks
+
+    # A shorter request needs both FA chunks but only the second WA window.
+    fa_load, wa_load = build_dispatch_plans(
+        *args, 0, 128, is_load=True, shards_by_group=shards
+    )
+    assert fa_load.token_starts.tolist() == [0, 64]
+    assert wa_load.token_starts.tolist() == [64]
+    assert wa_load.all_ucm_keys == wa_dump.all_ucm_keys[1:2]
+    assert wa_load.vllm_block_ids_by_group[0].tolist() == restore_blocks
+
+
+@pytest.mark.parametrize(
+    ("connector_config", "wa_pins"),
+    [
+        ({}, (103, 107, 111)),
+        ({"wa_dump_block_wise": True}, (103, 107, 111)),
+        ({"wa_dump_block_wise": False}, (111,)),
+    ],
+)
+def test_wa_dump_block_wise_config_reaches_scheduler_plans(connector_config, wa_pins):
+    from ucm.integration.vllm.v2.connector_scheduler import (
+        UCMConnectorScheduler,
+        _dump_plan_block_ids,
+    )
+    from ucm.integration.vllm.v2.kv_cache_spec import (
+        KVCacheSpecKind,
+        UCMKVCacheGroupSpec,
+        UCMKVCacheSpec,
+    )
+    from ucm.integration.vllm.v2.runtime import (
+        UCM_CONNECTOR_V2_NAME,
+        ParallelTopology,
+        _parse_launch_config,
+    )
+
+    entry = {
+        "ucm_connector_name": UCM_CONNECTOR_V2_NAME,
+        "ucm_connector_config": connector_config,
+    }
+    groups = (
+        UCMKVCacheGroupSpec(0, 64, frozenset({KVCacheSpecKind.FULL_ATTENTION})),
+        UCMKVCacheGroupSpec(
+            1, 16, frozenset({KVCacheSpecKind.SLIDING_WINDOW}), tail_tokens=16
+        ),
+    )
+    spec = UCMKVCacheSpec(groups, 64, "cpu")
+    context = NS(
+        spec=spec,
+        parallel_topology=ParallelTopology(),
+        launch_config=_parse_launch_config({"ucm_connectors": [entry]}),
+        fingerprint="wa-dump",
+        num_hash_lookahead_tokens=0,
+    )
+    scheduler = UCMConnectorScheduler(context)
+    scheduler.shards_by_group = {0: ((0, 0),), 1: ((0, 0),)}
+    state = NS(chunk_hashes=tuple(bytes([i]) * 16 for i in range(4)))
+    tables = ([1, 2, 3, 4], range(100, 116))
+
+    fa, wa = scheduler.build_dispatch_plans(state, tables, 0, 208, is_load=False)
+    assert _dump_plan_block_ids(fa, spec.blocks_per_chunk) == (1, 2, 3)
+    assert len(wa.all_ucm_keys) == len(wa_pins)
+    assert _dump_plan_block_ids(wa, spec.blocks_per_chunk) == wa_pins
+
+    _, load = scheduler.build_dispatch_plans(state, tables, 0, 192, is_load=True)
+    assert load.token_starts.tolist() == [128]
+    assert load.all_ucm_keys == wa.all_ucm_keys[-1:]
+    assert load.vllm_block_ids_by_group[0].tolist() == [111]
 
 
 def test_filtered_replica_rotation_preserves_absolute_chunks(monkeypatch):
