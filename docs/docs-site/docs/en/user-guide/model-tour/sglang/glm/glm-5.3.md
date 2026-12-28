@@ -117,6 +117,7 @@ Choose an integration and run the corresponding command **inside the container**
     ```bash
     export UCM_LOG_PATH=/data/ucm/GLM-5.3-W4A8/log
     export UC_LOGGER_LEVEL=info
+    export ENABLE_UCM_PATCH=1
 
     export PYTHONPATH="/mnt/model/GLM-5.3-W4A8${PYTHONPATH:+:$PYTHONPATH}"
 
@@ -167,6 +168,7 @@ Choose an integration and run the corresponding command **inside the container**
     ```bash
     export UCM_LOG_PATH=/data/ucm/GLM-5.3-W4A8/log
     export UC_LOGGER_LEVEL=info
+    export ENABLE_UCM_PATCH=1
 
     export PYTHONPATH="/mnt/model/GLM-5.3-W4A8${PYTHONPATH:+:$PYTHONPATH}"
 
