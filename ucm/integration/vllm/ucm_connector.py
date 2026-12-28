@@ -2076,6 +2076,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         # Worker-side tasks that outlive the metadata step that submitted them.
         self._pending_load_tasks: dict[str, PendingLoadTask] = {}
         self._wait_for_save_called: bool = False
+        self._flushed_final_dump_req_ids: set[str] = set()
         self._bound_async_load_event = 0
         self._async_load_event_refs: dict[int, int] = {}
         self._finished_async_load_req_ids: set[str] = set()
@@ -3217,6 +3218,13 @@ class UCMDirectConnector(KVConnectorBase_V1):
         is_load = False
         num_loaded_block = 0
         request_to_load_blocks: dict[str, int] = {}
+        # Share one compute-stream event across all sync loads in this step.
+        # Do not gate on needs_kv_cache_zeroing: under MRV2 and --async-scheduling,
+        # the compute stream may still have in-flight block zeroing, non-zeroing KV
+        # writes (e.g. copy_kv_cache_blocks_inplace), or prior-step reads/writes on
+        # newly recycled physical blocks (cross-stream WAR/WAW).
+        sync_load_event_handle = 0
+        sync_load_event_acquired = False
         for request_id, request in metadata.request_meta.items():
             if len(request.load_block_ids[0]) == 0:
                 continue
@@ -3245,7 +3253,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
             store_block_ids = self._rank_store_block_ids(ucm_block_ids)
             if request.load_async and request_id in self._pending_load_tasks:
                 logger.warning(
-                    "Ignore duplicate async load metadata for request %s.", request_id
+                    "Ignore duplicate async load metadata for request %s.",
+                    request_id,
                 )
                 continue
             event_handle = 0
@@ -3253,10 +3262,14 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 total_ptrs = self.kv_cache_layout.extract_block_addrs(vllm_block_ids)
                 total_ptrs = total_ptrs.reshape(total_ptrs.shape[0], -1)
                 shard_indexs = [0] * len(ucm_block_ids)
-                if request.load_async and getattr(
-                    self._kv_cache_config, "needs_kv_cache_zeroing", False
-                ):
-                    event_handle = self._acquire_async_load_event()
+                if request.load_async:
+                    if getattr(self._kv_cache_config, "needs_kv_cache_zeroing", False):
+                        event_handle = self._acquire_async_load_event()
+                else:
+                    if not sync_load_event_acquired:
+                        sync_load_event_handle = self._get_event_handle()
+                        sync_load_event_acquired = True
+                    event_handle = sync_load_event_handle
                 task = self._rank_consistency.submit_load(
                     self.store,
                     {request_id: ucm_block_ids},
@@ -3280,7 +3293,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     request_to_task[request_id] = task
                     request_to_load_blocks[request_id] = len(ucm_block_ids)
             except Exception as e:
-                if event_handle:
+                if request.load_async and event_handle:
                     self._release_async_load_event(event_handle)
                 logger.error(
                     f"request {request_id} submit load task error. "
@@ -3318,6 +3331,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 if failure_req_ids is not None:
                     failure_req_ids.add(request_id)
                 num_loaded_block -= request_to_load_blocks.get(request_id, 0)
+        if sync_load_event_handle:
+            self.device.destroy_event_handle(sync_load_event_handle)
 
         load_bytes = num_loaded_block * self.block_data_size
         if is_load:
@@ -3349,6 +3364,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         self._release_bound_async_load_event()
         self._wait_for_save_called = False
+        self._flushed_final_dump_req_ids = set()
         self._dump_batches_reaped_this_step = False
         if getattr(self, "_failure_req_ids", None):
             self._failure_req_ids.clear()
@@ -3479,31 +3495,18 @@ class UCMDirectConnector(KVConnectorBase_V1):
             self._rank_consistency.finish_dump(preempted_req_ids)
             self._async_dump_req_ids.difference_update(preempted_req_ids)
 
-    def wait_for_save(self) -> None:
-        self._wait_for_save_called = True
-        metadata = self._get_connector_metadata()
-        assert isinstance(metadata, UCMConnectorMetadata)
-        if not self._pending_dump_tasks and not metadata.request_meta:
-            return
-        wait_for_save_start_ms = time.perf_counter() * 1000
-        if self._pending_dump_tasks:
-            self._poll_pending_dump_tasks()
-        if not metadata.request_meta:
-            return
-        metadata_dump_request_ids = {
-            request_id
-            for request_id, request in metadata.request_meta.items()
-            if len(request.dump_block_ids[0]) > 0
-        }
-        self._async_dump_req_ids.update(metadata_dump_request_ids)
-
+    def _submit_dump_requests(
+        self,
+        req_items: list[tuple[str, "RequestDispatchMeta"]],
+        wait_for_save_start_ms: float,
+    ) -> None:
         is_save = False
         num_saved_block = 0
         total_ucm_block_ids, total_vllm_block_ids = [], []
         dump_request_ids: set[str] = set()
         block_ids_by_request: dict[str, set[bytes]] = {}
         failed_reqs = getattr(self, "_failure_req_ids", ())
-        for request_id, request in metadata.request_meta.items():
+        for request_id, request in req_items:
             if request_id in failed_reqs or len(request.dump_block_ids[0]) == 0:
                 continue
 
@@ -3518,39 +3521,79 @@ class UCMDirectConnector(KVConnectorBase_V1):
             total_ucm_block_ids.extend(store_block_ids)
             total_vllm_block_ids.extend(vllm_block_ids)
 
-        if is_save:
-            event_handle = 0
-            try:
-                total_ptrs = self.kv_cache_layout.extract_block_addrs(
-                    total_vllm_block_ids
-                )
-                total_ptrs = total_ptrs.reshape(total_ptrs.shape[0], -1)
-                shard_indexs = [0] * len(total_ucm_block_ids)
-                event_handle = self._get_event_handle()
-                task = self._rank_consistency.submit_dump(
-                    self.store,
-                    block_ids_by_request,
-                    total_ucm_block_ids,
-                    shard_indexs,
-                    total_ptrs,
-                    event_handle,
-                )
-            except Exception as e:
-                logger.error(f"dump kv cache failed. {type(e).__name__}: {e}")
-                if self.enable_event_sync and event_handle and self.device is not None:
-                    self.device.destroy_event_handle(event_handle)
-                return
+        if not is_save:
+            return
 
-            save_bytes = num_saved_block * self.block_data_size
-            ucmmetrics.update_stats({"save_bytes_total": save_bytes})
-            self._pending_dump_tasks.append(
-                PendingDumpTask(
-                    task=task,
-                    request_ids=set(dump_request_ids),
-                    event_handle=event_handle,
-                    wait_for_save_start_ms=wait_for_save_start_ms,
-                )
+        event_handle = 0
+        try:
+            total_ptrs = self.kv_cache_layout.extract_block_addrs(total_vllm_block_ids)
+            total_ptrs = total_ptrs.reshape(total_ptrs.shape[0], -1)
+            shard_indexs = [0] * len(total_ucm_block_ids)
+            event_handle = self._get_event_handle()
+            task = self._rank_consistency.submit_dump(
+                self.store,
+                block_ids_by_request,
+                total_ucm_block_ids,
+                shard_indexs,
+                total_ptrs,
+                event_handle,
             )
+        except Exception as e:
+            logger.error(f"dump kv cache failed. {type(e).__name__}: {e}")
+            if self.enable_event_sync and event_handle and self.device is not None:
+                self.device.destroy_event_handle(event_handle)
+            return
+
+        save_bytes = num_saved_block * self.block_data_size
+        ucmmetrics.update_stats({"save_bytes_total": save_bytes})
+        self._pending_dump_tasks.append(
+            PendingDumpTask(
+                task=task,
+                request_ids=set(dump_request_ids),
+                event_handle=event_handle,
+                wait_for_save_start_ms=wait_for_save_start_ms,
+            )
+        )
+
+    def _flush_finished_req_dumps(
+        self,
+        metadata: "UCMConnectorMetadata",
+        target_req_ids: set[str],
+    ) -> None:
+        """Flush final dumps only for already-finished requests.
+
+        Leaves ``_wait_for_save_called`` False so active requests are not dumped
+        before ``speculator.propose()`` finishes under ``defer_kv_finalize=True``.
+        """
+        self._flushed_final_dump_req_ids.update(target_req_ids)
+        self._async_dump_req_ids.update(target_req_ids)
+        req_items = [
+            (req_id, req)
+            for req_id, req in metadata.request_meta.items()
+            if req_id in target_req_ids
+        ]
+        self._submit_dump_requests(req_items, time.perf_counter() * 1000)
+
+    def wait_for_save(self) -> None:
+        self._wait_for_save_called = True
+        metadata = self._get_connector_metadata()
+        assert isinstance(metadata, UCMConnectorMetadata)
+        if not self._pending_dump_tasks and not metadata.request_meta:
+            return
+        wait_for_save_start_ms = time.perf_counter() * 1000
+        if self._pending_dump_tasks:
+            self._poll_pending_dump_tasks()
+        if not metadata.request_meta:
+            return
+        req_items = [
+            (req_id, req)
+            for req_id, req in metadata.request_meta.items()
+            if req_id not in self._flushed_final_dump_req_ids
+        ]
+        self._async_dump_req_ids.update(
+            req_id for req_id, req in req_items if len(req.dump_block_ids[0]) > 0
+        )
+        self._submit_dump_requests(req_items, wait_for_save_start_ms)
 
     @staticmethod
     def _non_negative_ms(value: float) -> float:
@@ -4068,14 +4111,20 @@ class UCMDirectConnector(KVConnectorBase_V1):
             and getattr(self, "_connector_metadata", None) is not None
             and finished_req_ids
         ):
-            # kv_connector_no_forward skips wait_for_save(); flush pending final
-            # dumps for finished requests before draining completion below.
+            # Both V1 kv_connector_no_forward and V2 post_forward(..., defer_finalize=True)
+            # call get_finished() before wait_for_save(). Flush only already-finished
+            # requests so active requests are not dumped before speculator.propose().
             metadata = self._get_connector_metadata()
-            if isinstance(metadata, UCMConnectorMetadata) and any(
-                req_id in finished_req_ids and len(req.dump_block_ids[0]) > 0
-                for req_id, req in metadata.request_meta.items()
-            ):
-                self.wait_for_save()
+            if isinstance(metadata, UCMConnectorMetadata):
+                final_dump_req_ids = {
+                    req_id
+                    for req_id, req in metadata.request_meta.items()
+                    if req_id in finished_req_ids
+                    and req_id not in self._flushed_final_dump_req_ids
+                    and len(req.dump_block_ids[0]) > 0
+                }
+                if final_dump_req_ids:
+                    self._flush_finished_req_dumps(metadata, final_dump_req_ids)
 
         finished_recving = self._poll_pending_load_tasks()
         async_finished_req_ids = (
@@ -4138,6 +4187,7 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         # This state is reset at the start of every connector batch.
         self._dumped_layer_ids: set[int] = set()
         self._layerwise_load_start_by_layer: dict[int, float] = {}
+        self._layerwise_load_event_handle: int = 0
         self._layerwise_layer_load_duration_sum_ms = 0.0
         self._layerwise_layer_load_wait_duration_sum_ms = 0.0
         self._layerwise_load_bytes = 0
@@ -4153,16 +4203,20 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         return True
 
     def _get_step_dump_plan(
-        self, metadata: "UCMConnectorMetadata"
+        self,
+        metadata: "UCMConnectorMetadata",
+        *,
+        target_req_ids: set[str] | None = None,
     ) -> tuple[list[bytes], list[int], set[str], dict[str, set[bytes]]] | tuple[()]:
         """Build and cache this rank's layerwise dump plan once per step."""
         failed_reqs = self._failure_req_ids
-        if not failed_reqs:
+        use_cache = target_req_ids is None and not failed_reqs
+        if use_cache:
             cached = getattr(self, "_step_dump_plan", None)
             if cached is not None:
                 return cached
         if not metadata.request_meta:
-            if not failed_reqs:
+            if use_cache:
                 self._step_dump_plan = ()
             return ()
         total_ucm_block_ids: list[bytes] = []
@@ -4173,7 +4227,15 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             not self.is_mla and self.tp_rank % getattr(self, "tp_size", 1) != 0
         )
         for request_id, request in metadata.request_meta.items():
-            if request_id in failed_reqs or not request.dump_block_ids[0]:
+            if (
+                request_id in failed_reqs
+                or not request.dump_block_ids[0]
+                or (
+                    request_id not in target_req_ids
+                    if target_req_ids is not None
+                    else request_id in self._flushed_final_dump_req_ids
+                )
+            ):
                 continue
             ucm_block_ids, vllm_block_ids = self._get_rank_dump_blocks(request)
             if not ucm_block_ids:
@@ -4199,7 +4261,8 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             if dump_request_ids
             else ()
         )
-        self._step_dump_plan = None if failed_reqs else plan
+        if target_req_ids is None:
+            self._step_dump_plan = plan if use_cache else None
         return plan
 
     def _submit_layerwise_dump_task(
@@ -4208,22 +4271,12 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         total_ucm_block_ids: list[bytes],
         total_vllm_block_ids: list[int],
         dump_request_ids: set[str],
+        block_ids_by_request: dict[str, set[bytes]],
     ) -> bool:
         """Submit a layerwise dump and attach it to the existing async lifecycle."""
         if not dump_request_ids:
             return False
 
-        plan = getattr(self, "_step_dump_plan", None)
-        if plan and plan[2] == dump_request_ids:
-            block_ids_by_request = plan[3]
-        else:
-            metadata = self._get_connector_metadata()
-            block_ids_by_request = {
-                request_id: set(
-                    self._get_rank_dump_blocks(metadata.request_meta[request_id])[0]
-                )
-                for request_id in dump_request_ids
-            }
         local_layer_id = layer_id - self.first_layer_id
         # Failed requests change the batch address order after earlier layers saved.
         if self._failure_req_ids:
@@ -4291,6 +4344,23 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                     self.device.destroy_event_handle(event_handle)
             return False
 
+    def _release_layerwise_load_event(self, *, drain_loads: bool = False) -> None:
+        if drain_loads and self.load_tasks:
+            for layer_id in list(self.load_tasks):
+                layer_tasks = self.load_tasks.pop(layer_id, {})
+                for request_id, task in layer_tasks.items():
+                    try:
+                        self._rank_consistency.wait_load(task)
+                    except Exception as e:
+                        logger.error(
+                            f"request {request_id} drain load task for layer "
+                            f"{layer_id} failed. {type(e).__name__}: {e}"
+                        )
+        if self._layerwise_load_event_handle:
+            event_handle = self._layerwise_load_event_handle
+            self._layerwise_load_event_handle = 0
+            self.device.destroy_event_handle(event_handle)
+
     def _submit_request_load_tasks_for_layer(
         self,
         layer_id: int,
@@ -4301,6 +4371,7 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         if load_start is None:
             load_start = time.perf_counter()
         submitted = False
+        event_handle = self._layerwise_load_event_handle
         for (
             request_id,
             ucm_block_ids,
@@ -4322,6 +4393,7 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                     # DCP workers request different key lists. Cache2's index-based
                     # filler selection requires every rank to request the same keys.
                     distribute_backend_load=self.is_mla and self.cp_world_size == 1,
+                    event_handle=event_handle,
                 )
                 self.load_tasks[layer_id][request_id] = task
                 submitted = True
@@ -4341,6 +4413,8 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             self._layerwise_load_start_by_layer[layer_id] = load_start
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        if self._layerwise_load_event_handle or self.load_tasks:
+            self._release_layerwise_load_event(drain_loads=True)
         super().bind_connector_metadata(connector_metadata)
         # vLLM may defer start_load_kv until after forward on steps without
         # synchronous loads. Reset batch state before any attention hooks run.
@@ -4359,6 +4433,14 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         self._layerwise_save_bytes = 0
         self.dump_total_ptrs = None
         self._step_dump_plan = None
+
+    def clear_connector_metadata(self) -> None:
+        self._release_layerwise_load_event(drain_loads=True)
+        super().clear_connector_metadata()
+
+    def shutdown(self) -> None:
+        self._release_layerwise_load_event(drain_loads=True)
+        super().shutdown()
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         metadata = self._get_connector_metadata()
@@ -4385,12 +4467,23 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             )
 
         if self.need_load:
+            if self._layerwise_load_event_handle:
+                self._release_layerwise_load_event(drain_loads=True)
+            # Unconditionally fence the first layer's H2D load behind prior
+            # compute-stream work (block zeroing, in-place KV writes, and
+            # cross-step reused blocks under --async-scheduling).
+            self._layerwise_load_event_handle = self._get_event_handle()
             self._submit_request_load_tasks_for_layer(
                 self.first_layer_id,
                 0,
                 metadata,
                 first_layer_load_start,
             )
+            if (
+                not self.load_tasks.get(self.first_layer_id)
+                and self._layerwise_load_event_handle
+            ):
+                self._release_layerwise_load_event()
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         if not self._connector_metadata:
@@ -4426,6 +4519,11 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                     len(metadata.request_meta[request_id].load_block_ids[0])
                     * self.kv_cache_layout.shard_size
                 )
+
+        # All first-layer tasks have finished waiting (so MRV2 zeroing ordered
+        # before the event has completed and no task still references the handle).
+        if self._layerwise_load_event_handle:
+            self._release_layerwise_load_event()
 
         wait_end = time.perf_counter()
         self._layerwise_layer_load_wait_duration_sum_ms += self._non_negative_ms(
@@ -4479,12 +4577,18 @@ class UCMLayerWiseConnector(UCMDirectConnector):
 
         plan = self._get_step_dump_plan(metadata)
         if plan:
-            total_ucm_block_ids, total_vllm_block_ids, dump_request_ids, _ = plan
+            (
+                total_ucm_block_ids,
+                total_vllm_block_ids,
+                dump_request_ids,
+                block_ids_by_request,
+            ) = plan
             submitted = self._submit_layerwise_dump_task(
                 layer_id,
                 total_ucm_block_ids,
                 total_vllm_block_ids,
                 dump_request_ids,
+                block_ids_by_request,
             )
             if submitted:
                 self._dumped_layer_ids.add(layer_id)
@@ -4510,6 +4614,88 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             if self.load_tasks.get(layer_id):
                 self.wait_for_layer_load(name)
 
+    def _flush_undumped_layers(
+        self,
+        plan: tuple[list[bytes], list[int], set[str], dict[str, set[bytes]]],
+        *,
+        mark_dumped: bool,
+    ) -> None:
+        """Submit all undumped layers for ``plan`` using one shared stream event."""
+        total_ucm, total_vllm, dump_reqs, req_blocks = plan
+        undumped_layer_ids = sorted(
+            {
+                layer_id
+                for layer_id in self.layer_name_to_id.values()
+                if layer_id not in self._dumped_layer_ids
+            }
+        )
+        if not undumped_layer_ids:
+            return
+        # Share one stream event across all catch-up layers (decode-only
+        # graph replay or scoped final-dump flush on defer_finalize).
+        shared_event = self._get_event_handle()
+        event_refs = None
+        if shared_event:
+            event_refs = getattr(self, "_dump_event_refs", None)
+            if event_refs is None:
+                event_refs = self._dump_event_refs = {}
+            event_refs[shared_event] = event_refs.get(shared_event, 0) + 1
+        self._shared_dump_event_handle = shared_event
+        try:
+            for layer_id in undumped_layer_ids:
+                submitted = self._submit_layerwise_dump_task(
+                    layer_id,
+                    total_ucm,
+                    total_vllm,
+                    dump_reqs,
+                    req_blocks,
+                )
+                if mark_dumped and submitted:
+                    self._dumped_layer_ids.add(layer_id)
+        finally:
+            self._shared_dump_event_handle = None
+            if shared_event and event_refs is not None:
+                remaining = event_refs.get(shared_event, 1) - 1
+                if remaining > 0:
+                    event_refs[shared_event] = remaining
+                else:
+                    event_refs.pop(shared_event, None)
+                    if getattr(self, "device", None) is not None:
+                        self.device.destroy_event_handle(shared_event)
+
+    def _flush_finished_req_dumps(
+        self,
+        metadata: "UCMConnectorMetadata",
+        target_req_ids: set[str],
+    ) -> None:
+        """Flush undumped layers only for already-finished requests.
+
+        Leaves ``_wait_for_save_called`` False and ``_dumped_layer_ids``
+        unchanged so active requests still run their own ``save_kv_layer``
+        hooks (e.g. MTP layers during ``speculator.propose()``).
+        """
+        self._flushed_final_dump_req_ids.update(target_req_ids)
+        self._async_dump_req_ids.update(target_req_ids)
+        # Force active requests to rebuild their dump plan/ptrs without target_req_ids.
+        self._step_dump_plan = None
+        self.dump_total_ptrs = None
+        flush_start_ms = time.perf_counter() * 1000
+        plan = self._get_step_dump_plan(metadata, target_req_ids=target_req_ids)
+        if plan:
+            try:
+                self._flush_undumped_layers(plan, mark_dumped=False)
+            finally:
+                self.dump_total_ptrs = None
+        for pending_dump_task in self._pending_dump_tasks:
+            if (
+                pending_dump_task.wait_for_save_start_ms <= 0
+                and pending_dump_task.request_ids & target_req_ids
+            ):
+                pending_dump_task.wait_for_save_start_ms = flush_start_ms
+        if self._layerwise_save_bytes > 0:
+            ucmmetrics.update_stats({"save_bytes_total": self._layerwise_save_bytes})
+            self._layerwise_save_bytes = 0
+
     def wait_for_save(self) -> None:
         self._wait_for_save_called = True
         metadata = self._get_connector_metadata() if self._connector_metadata else None
@@ -4524,35 +4710,7 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         if self.use_decode_offload and has_request_meta:
             plan = self._get_step_dump_plan(metadata)
             if plan:
-                undumped_layers = [
-                    layer_name
-                    for layer_name, layer_id in self.layer_name_to_id.items()
-                    if layer_id not in self._dumped_layer_ids
-                ]
-                if undumped_layers:
-                    # A decode-only step replays a captured graph and skips the
-                    # per-layer hooks. Share one stream event across all layers.
-                    shared_event = self._get_event_handle()
-                    event_refs = None
-                    if shared_event:
-                        event_refs = getattr(self, "_dump_event_refs", None)
-                        if event_refs is None:
-                            event_refs = self._dump_event_refs = {}
-                        event_refs[shared_event] = event_refs.get(shared_event, 0) + 1
-                    self._shared_dump_event_handle = shared_event
-                    try:
-                        for layer_name in undumped_layers:
-                            self.save_kv_layer(layer_name, None, None)
-                    finally:
-                        self._shared_dump_event_handle = None
-                        if shared_event and event_refs is not None:
-                            remaining = event_refs.get(shared_event, 1) - 1
-                            if remaining > 0:
-                                event_refs[shared_event] = remaining
-                            else:
-                                event_refs.pop(shared_event, None)
-                                if getattr(self, "device", None) is not None:
-                                    self.device.destroy_event_handle(shared_event)
+                self._flush_undumped_layers(plan, mark_dumped=True)
         elif has_request_meta:
             # ModelRunner V2 defers final saves until after DSpark has populated its
             # context KV. These layers have no save_kv_layer attention hooks.
@@ -4573,7 +4731,16 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             # Mirror the scheduler's completion tracking even when a load failed.
             # _get_step_dump_plan skips failed writes; get_finished still drains
             # any earlier layer writes before acknowledging the request.
-            self._track_async_dump_requests(metadata.request_meta)
+            if self._flushed_final_dump_req_ids:
+                self._track_async_dump_requests(
+                    {
+                        req_id: req
+                        for req_id, req in metadata.request_meta.items()
+                        if req_id not in self._flushed_final_dump_req_ids
+                    }
+                )
+            else:
+                self._track_async_dump_requests(metadata.request_meta)
 
         self.dump_total_ptrs = None
 
@@ -4902,6 +5069,14 @@ class UCMCPConnector(UCMLayerWiseConnector):
             super().save_kv_layer(layer_name, kv_layer, attn_metadata, **kwargs)
         else:
             pass
+
+    def _flush_finished_req_dumps(self, metadata, target_req_ids):
+        if self.use_layerwise:
+            super()._flush_finished_req_dumps(metadata, target_req_ids)
+        else:
+            super(UCMLayerWiseConnector, self)._flush_finished_req_dumps(
+                metadata, target_req_ids
+            )
 
     def wait_for_save(self):
         if self.use_layerwise:

@@ -387,6 +387,8 @@ def test_dense_to_sparse_load_chain_reaches_every_layer(runtime, connector_symbo
     connector._get_connector_metadata = lambda: metadata
     connector._dumped_layer_ids = set()
     connector._layerwise_load_start_by_layer = {}
+    connector._layerwise_load_event_handle = 0
+    connector._get_event_handle = Mock(return_value=0)
     connector._record_layerwise_load_duration = Mock(return_value=False)
     connector.load_tasks = defaultdict(dict)
     connector.request_data = []
