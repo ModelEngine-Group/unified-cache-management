@@ -398,8 +398,7 @@ class UCMConnectorScheduler:
             return
         keys: list[bytes] = []
         for policy in self.shards_by_policy:
-            policy_hashes = hashes if policy is RestorePolicy.FA else hashes[-1:]
-            keys.extend(self._lookup_keys(policy_hashes, policy))
+            keys.extend(self._lookup_keys(hashes, policy))
         if not keys:
             return
         try:

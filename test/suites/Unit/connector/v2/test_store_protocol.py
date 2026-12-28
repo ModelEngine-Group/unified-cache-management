@@ -2296,7 +2296,7 @@ def _lookup_scheduler(shards_by_policy):
 
 
 @pytest.mark.parametrize("threshold, expected", [(0, 128), (128, 0)])
-def test_touch_covers_hbm_and_final_shared_prefix_before_load_threshold(
+def test_touch_covers_all_policies_through_shared_prefix_before_load_threshold(
     threshold, expected
 ):
     from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
@@ -2325,8 +2325,8 @@ def test_touch_covers_hbm_and_final_shared_prefix_before_load_threshold(
     assert scheduler.get_num_new_matched_tokens(request, 128) == (expected, False)
     store.touch.assert_called_once_with(
         scheduler._lookup_keys(hashes[:2], fa)
-        + scheduler._lookup_keys(hashes[1:2], wa)
-        + scheduler._lookup_keys(hashes[1:2], state)
+        + scheduler._lookup_keys(hashes[:2], wa)
+        + scheduler._lookup_keys(hashes[:2], state)
     )
     store.prepare_prefetch.assert_not_called()
 
@@ -2335,16 +2335,18 @@ def test_touch_covers_hbm_and_final_shared_prefix_before_load_threshold(
 def test_touch_complete_hbm_chunks_on_miss_unless_lookup_skipped(skip):
     from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
 
-    fa = RestorePolicy.FA
-    scheduler = _lookup_scheduler({fa: ((0, 0, 0),)})
+    fa, wa, state = RestorePolicy
+    scheduler = _lookup_scheduler(
+        {fa: ((0, 0, 0),), wa: ((1, 0, 0),), state: ((2, 0, 0),)}
+    )
     scheduler.context.use_prefetch = True
-    hashes = (b"a" * 16, b"b" * 16)
+    hashes = (b"a" * 16, b"b" * 16, b"c" * 16)
     scheduler._chunk_hasher = Mock(return_value=hashes)
     scheduler._request_states = {}
     request = NS(
         request_id="r",
         num_preemptions=0,
-        all_token_ids=range(257),
+        all_token_ids=range(385),
         skip_reading_external_kv=skip,
     )
     scheduler.on_new_request(request)
@@ -2352,12 +2354,16 @@ def test_touch_complete_hbm_chunks_on_miss_unless_lookup_skipped(skip):
     store.lookup_on_prefix.return_value = (-1, False)
     assert scheduler.get_num_new_matched_tokens(request, 64) == (0, False)
     store.touch.assert_not_called()
-    assert scheduler.get_num_new_matched_tokens(request, 192) == (0, False)
+    assert scheduler.get_num_new_matched_tokens(request, 320) == (0, False)
     if skip:
         store.lookup_on_prefix.assert_not_called()
         store.touch.assert_not_called()
     else:
-        store.touch.assert_called_once_with(scheduler._lookup_keys(hashes[:1], fa))
+        store.touch.assert_called_once_with(
+            scheduler._lookup_keys(hashes[:2], fa)
+            + scheduler._lookup_keys(hashes[:2], wa)
+            + scheduler._lookup_keys(hashes[:2], state)
+        )
 
 
 def test_dcp_prefix_stops_at_first_incomplete_chunk_before_eagle_drop():
