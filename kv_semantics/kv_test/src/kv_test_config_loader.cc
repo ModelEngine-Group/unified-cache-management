@@ -332,6 +332,8 @@ Status KvTestConfigLoader::MergeCommandOptions(const CommandOptions& options,
         std::string kvns;
         for (const auto& [name, bytes] : config.asuClientConfig.namespaceValueSizes) {
             if (bytes != size) { continue; }
+            // NOTE: kv-test selects a namespace by value size. Merge namespaces with the
+            // same value size into a single entry in the kv-test configuration.
             if (!kvns.empty()) {
                 return Status::Error(kExitInvalidArgument,
                                      "multiple namespaces match " + std::to_string(size));
