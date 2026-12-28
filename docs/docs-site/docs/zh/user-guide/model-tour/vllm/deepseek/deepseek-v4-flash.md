@@ -8,12 +8,12 @@
 
 | 硬件平台 | 推理引擎镜像版本 | 权重 / 量化版本 |
 | --- | --- | --- |
-| A2 | `vLLM-Ascend 0.30.0 / 0.32.0rc1 / 0.34.0rc1` | [DeepSeek-V4-Flash-w8a8-mtp](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp) / `DeepSeek-V4-Flash-w8a8` |
+| A2 | `vLLM-Ascend 0.30.0 / 0.32.0rc1 / 0.34.0rc1 / 0.35.0rc1` | [DeepSeek-V4-Flash-w8a8-mtp](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp) / `DeepSeek-V4-Flash-w8a8` |
 | A3 | `vLLM-Ascend 0.34.0rc1` | [DeepSeek-V4-Flash-w8a8-mtp](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp) |
 | A5 | `vLLM-Ascend 0.34.0rc1 / 0.35.0rc1` | [DeepSeek-V4-Flash-0731](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4-Flash-0731) |
 | H100 | `vLLM 0.33.0 / 0.34.0 / 0.35.0` | [DeepSeek-V4-Flash-0731](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4-Flash-0731) |
 
-<div class="ucm-model-selector" data-ucm-model-selector data-catalog='[{"device": "a2", "versions": ["0.30.0", "0.32.0rc1", "0.34.0rc1"]}, {"device": "a3", "versions": ["0.34.0rc1"]}, {"device": "a5", "versions": ["0.34.0rc1", "0.35.0rc1"]}, {"device": "h100", "versions": ["0.33.0", "0.34.0", "0.35.0"]}]'></div>
+<div class="ucm-model-selector" data-ucm-model-selector data-catalog='[{"device": "a2", "versions": ["0.30.0", "0.32.0rc1", "0.34.0rc1", "0.35.0rc1"]}, {"device": "a3", "versions": ["0.34.0rc1"]}, {"device": "a5", "versions": ["0.34.0rc1", "0.35.0rc1"]}, {"device": "h100", "versions": ["0.33.0", "0.34.0", "0.35.0"]}]'></div>
 
 ## 1. 支持特性与限制
 
@@ -32,6 +32,12 @@
 <div class="ucm-variant" data-device="a2" data-version="0.34.0rc1" markdown>
 
 *待补充 — **A2 / vLLM-Ascend 0.34.0rc1** 的支持特性与限制将在此补充。*
+
+</div>
+
+<div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
+
+*待补充 — **A2 / vLLM-Ascend 0.35.0rc1** 的支持特性与限制将在此补充。*
 
 </div>
 
@@ -413,7 +419,7 @@ EOF
 
 ## 4. 启动推理服务
 
-<div class="ucm-variant" data-device="a2" markdown>
+<div class="ucm-variant" data-device="a2" data-version="0.30.0,0.32.0rc1,0.34.0rc1" markdown>
 
 ### 4.1 单机部署（W8A8，MTP）
 
@@ -815,6 +821,59 @@ Prefill 侧通过 `MultiConnector` 将 `UCMConnector` 与 `MooncakeHybridConnect
 
 </div>
 
+<div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
+
+### 4.1 单机部署（W8A8，DP2/TP4）
+
+在单个 Atlas 800 A2 节点上通过 DP2/TP4 部署 DeepSeek-V4-Flash，并接入 UCM（vLLM-Ascend 0.35.0rc1）。
+
+在**容器内**执行：
+
+```bash
+export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-w8a8
+
+export OMP_NUM_THREADS=10
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_BUFFSIZE=1024
+export TASK_QUEUE_ENABLE=1
+export HCCL_OP_EXPANSION_MODE=AIV
+export VLLM_SERVER_DEV_MODE=1
+export ENABLE_UCM_PATCH=1
+export VLLM_CPU_AFFINITY=1
+
+vllm serve "$MODEL_PATH" \
+    --host 0.0.0.0 \
+    --port 10045 \
+    --max-model-len 131072 \
+    --max-num-batched-tokens 8192 \
+    --served-model-name dsv4 \
+    --gpu-memory-utilization 0.9 \
+    --data-parallel-size 2 \
+    --tensor-parallel-size 4 \
+    --enable-expert-parallel \
+    --tokenizer-mode deepseek_v4 \
+    --tool-call-parser deepseek_v4 \
+    --enable-auto-tool-choice \
+    --reasoning-parser deepseek_v4 \
+    --no-disable-hybrid-kv-cache-manager \
+    --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 128}' \
+    --quantization ascend \
+    --block-size 128 \
+    --attention_config.indexer_kv_dtype int8 \
+    --speculative-config '{"method": "dspark", "num_speculative_tokens": 7, "enforce_eager": true}' \
+    --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+    --kv-transfer-config '{
+        "kv_connector": "UCMConnector",
+        "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
+        }
+    }'
+```
+
+</div>
+
 <div class="ucm-variant" data-device="a3" markdown>
 
 服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4-Flash.html)。
@@ -1053,13 +1112,42 @@ vllm serve /mnt/model/DeepSeek-V4-Flash-0731 \
 
 ## 5. 调用 API
 
-<div class="ucm-variant" data-device="a2" markdown>
+<div class="ucm-variant" data-device="a2" data-version="0.30.0,0.32.0rc1,0.34.0rc1" markdown>
 
 按你实际启动的部署方式选择 endpoint：单机模式使用端口 7800；2P2D 使用代理端口 18590。
 
 ```bash
 export SERVICE_URL="http://<HOST_OR_PROXY>:<PORT>"
 
+curl --fail "$SERVICE_URL/v1/models"
+
+curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
+    -H 'Content-Type: application/json' \
+    -d '{
+        "model": "dsv4",
+        "messages": [
+            {
+                "role": "user",
+                "content": "Explain the role of KV cache in large language model inference."
+            }
+        ],
+        "max_completion_tokens": 1024,
+        "temperature": 0
+    }'
+```
+
+预期返回 HTTP 200，模型列表包含 `dsv4`，Chat Completions 响应包含 `choices` 字段。
+
+</div>
+
+<div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
+
+使用 vLLM-Ascend 0.35.0rc1 单机部署的端口 10045：
+
+```bash
+export SERVICE_URL="http://<HOST>:10045"
+
+curl --fail "$SERVICE_URL/health"
 curl --fail "$SERVICE_URL/v1/models"
 
 curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
