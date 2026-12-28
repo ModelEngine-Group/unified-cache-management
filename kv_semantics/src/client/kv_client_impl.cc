@@ -34,7 +34,6 @@
 #include "kv_offset_map.h"
 #include "kv_types.h"
 #include "logger.h"
-#include "parser_common.h"
 #include "router/config.h"
 #include "router/router.h"
 #include "trans_types.h"
@@ -122,16 +121,11 @@ Status KvClientImpl::Init(const KvClientConfig& config)
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "at least one transport config is required");
     }
-    const auto namespaceAttr = config.transportConfigs.front().attrs.find("kv_ns_id");
-    const auto configuredNamespaceId = namespaceAttr == config.transportConfigs.front().attrs.end()
-                                           ? 0U
-                                           : ParseConfigUint32(namespaceAttr->second, 0);
-
     auto layoutStatus =
         InitModelLayout(config, valueSizesByGnsid_, offsetMaps_, namespaceRemapper_);
     if (!layoutStatus.ok()) { return layoutStatus; }
     config_ = config;
-    keyResolver_ = CreateDefaultKeyResolver(config.keyResolution, configuredNamespaceId);
+    keyResolver_ = CreateDefaultKeyResolver(config.keyResolution);
     viewServer_ = viewServerFactory_(config);
     if (viewServer_ == nullptr) {
         return Status::Error(StatusCode::NOT_INITIALIZED, "view server factory returned null");
