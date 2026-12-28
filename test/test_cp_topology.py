@@ -668,6 +668,7 @@ class LayerLoadWaitTests(unittest.TestCase):
             ),
             _rank_consistency=SimpleNamespace(wait_load=wait),
             _layerwise_load_bytes=0,
+            _layerwise_load_event_handle=0,
             _layerwise_layer_load_wait_duration_sum_ms=0.0,
             kv_cache_layout=SimpleNamespace(shard_size=128),
             _record_layerwise_load_duration=lambda *args: False,
