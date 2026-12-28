@@ -82,6 +82,7 @@ def hla():
         "is_mamba_align_kv_cache_spec",
         "participates_in_prefix_caching",
         "extend_non_null",
+        "_detect_engine_keeps_decode_mamba_state",
         "kv_cache_layout_name",
         "is_cuda_blhnc_layout",
         "uses_packed_hla_layout",
@@ -142,10 +143,7 @@ def hla():
             "_setup_stage_scoping",
             "_make_other_rank_hashers",
             "_append_mamba_align_state_block",
-            "_defer_state_checkpoint",
-            "_release_deferred_state_checkpoints",
             "_on_missing_load_fallback",
-            "_on_req_meta_discarded",
             "get_block_size",
             "_append_partial_tail_attention_dump",
             "_reconcile_retained_hbm_partial_hit",
@@ -4608,3 +4606,455 @@ def test_partial_multimodal_hash_rejects_changed_image(hla):
 
     assert external == 8
     assert selected == {}
+
+
+class _InMemoryHLAStore:
+    def __init__(self):
+        self.keys: set[bytes] = set()
+        self.dumps: list[list[bytes]] = []
+
+    def lookup(self, block_ids: list[bytes]) -> list[bool]:
+        return [b in self.keys for b in block_ids]
+
+    def lookup_on_prefix(self, block_ids: list[bytes], start_index: int = 0) -> int:
+        idx = -1
+        for i in range(start_index, len(block_ids)):
+            if block_ids[i] in self.keys:
+                idx = i
+            else:
+                break
+        return idx
+
+    def record_dump(self, block_ids: list[bytes]) -> None:
+        if block_ids:
+            self.dumps.append(list(block_ids))
+            self.keys.update(block_ids)
+
+
+def _make_decode_state_connector(
+    hla,
+    store,
+    *,
+    block_size: int,
+    use_decode_offload: bool = True,
+    engine_keeps_decode_state: bool = False,
+):
+    kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            group(FullAttentionSpec(block_size=block_size), "fa"),
+            group(MambaSpec(block_size=block_size, mamba_cache_mode="align"), "mamba"),
+        ],
+        kv_cache_tensors=[],
+        hash_block_size=block_size,
+    )
+    hasher = runpy.run_path(ROOT / "ucm/integration/vllm/request_hasher.py")[
+        "RequestHasher"
+    ]("hla-decode-state-test")
+    manager = hla.KVCacheGroupManager(
+        kv_cache_config, _cp_vllm_config(), hasher, b"base-seed"
+    )
+    conn = hla.UCMHybridLinearAttentionConnector()
+    conn.group_manager = manager
+    conn.block_size = block_size
+    conn.hash_block_size = block_size
+    conn.persist_token_threshold = 0
+    conn.enable_record_traces = False
+    conn.is_mla = True
+    conn.tp_size = 1
+    conn.tp_rank = 0
+    conn.pp_size = 1
+    conn.pp_rank = 0
+    conn.dcp_world_size = 1
+    conn.dcp_rank = 0
+    conn.pcp_world_size = 1
+    conn.pcp_rank = 0
+    conn._is_pp = False
+    conn._stage_hasher = None
+    conn._stage_hashers = {}
+    conn._dcp_shard_hasher = None
+    conn._is_kv_consumer = False
+    conn.use_decode_offload = use_decode_offload
+    conn._engine_keeps_decode_state = engine_keeps_decode_state
+    conn.decode_dump_step_interval = 8
+    conn._decode_dump_cooldown = 0
+    conn.use_prefetch = False
+    conn.use_layerwise = False
+    conn.requests_meta = {}
+    conn._async_load_req_ids = set()
+    conn._pending_async_load_dispatches = {}
+    conn._pending_final_dump_dispatches = {}
+    conn._async_dump_req_ids = set()
+    conn._delay_free_req_ids = set()
+    conn._load_failed_req_ids = set()
+    conn._stage_id_cache = {}
+    conn._resumed_req_ids = set()
+    conn._use_boundary_state_offloads = False
+    conn.store = store
+    conn.request_hasher = hasher
+    conn._rank_consistency = SimpleNamespace(
+        lookup=lambda s, ids: s.lookup(ids),
+        lookup_on_prefix=lambda s, ids: s.lookup_on_prefix(ids),
+        lookup_on_reverse=lambda s, ids: s.lookup(ids),
+        lookup_all=lambda s, ids: s.lookup(ids),
+    )
+    conn._get_full_hit_recompute_tokens = lambda: 1
+    conn._prefetch_direct_hit_key_hotness = lambda *a, **kw: None
+    conn._update_hit_key_hotness = lambda *a, **kw: None
+    conn._skip_failed_load = lambda req_id: False
+    conn._clear_load_failure = lambda req_id: None
+    conn._record_meta_preemptions = lambda out: (set(), set())
+    conn._should_defer_decode_dump = lambda pending_final: (
+        conn.use_decode_offload
+        and conn.decode_dump_step_interval > 1
+        and conn._decode_dump_cooldown > 0
+        and not pending_final
+    )
+    conn._update_decode_dump_cooldown = lambda deferred, emitted: None
+    conn.pinned_calls: list[list[int]] = []
+    conn._pin_dump_blocks = lambda block_ids: (
+        conn.pinned_calls.append(list(block_ids)) or len(conn.pinned_calls)
+    )
+    conn._queue_final_dump_dispatch = lambda req_id, dispatch=None: (
+        (
+            conn._pending_final_dump_dispatches.__setitem__(req_id, dispatch)
+            if dispatch is not None
+            else None
+        ),
+        conn._delay_free_req_ids.add(req_id),
+    )
+    conn._retire_finished_req_id = lambda req_id, resumed: conn.requests_meta.pop(
+        req_id, None
+    )
+    conn._reconcile_retained_hbm_partial_hit = lambda *a, **kw: None
+    return conn
+
+
+def _run_hla_decode_lifecycle(
+    hla,
+    *,
+    block_size: int,
+    prompt_len: int,
+    output_len: int,
+    use_boundary_offloads: bool,
+    engine_keeps_decode_state: bool,
+    async_sched: bool = False,
+    step_tokens: int = 1,
+    use_decode_offload: bool = True,
+    zero_live_mamba_on_decode: bool = False,
+    zero_final_mamba: bool = False,
+):
+    store = _InMemoryHLAStore()
+    conn = _make_decode_state_connector(
+        hla,
+        store,
+        block_size=block_size,
+        use_decode_offload=use_decode_offload,
+        engine_keeps_decode_state=engine_keeps_decode_state,
+    )
+    prompt_tokens = list(range(1, prompt_len + 1))
+    gen_tokens = list(range(100001, 100001 + output_len))
+    req1 = SimpleNamespace(
+        request_id="req1",
+        all_token_ids=list(prompt_tokens),
+        num_tokens=prompt_len,
+        num_prompt_tokens=prompt_len,
+        max_tokens=output_len,
+        num_computed_tokens=0,
+        num_output_placeholders=0,
+        status=SimpleNamespace(name="RUNNING"),
+        mm_features=[],
+        lora_request=None,
+        cache_salt=None,
+        prompt_embeds=None,
+    )
+    assert conn.get_num_new_matched_tokens(req1, 0) == (0, False)
+    num_prefill_blocks = (prompt_len + block_size - 1) // block_size
+    fa_blocks = list(range(1, num_prefill_blocks + 1))
+    mamba_blocks = [0] * (num_prefill_blocks - 1) + [1000 + num_prefill_blocks]
+    prefill_cp_pos = ((prompt_len - 1) // block_size) * block_size
+    prefill_offloads = {}
+    if prefill_cp_pos > 0:
+        cp_idx = prefill_cp_pos // block_size - 1
+        mamba_blocks[cp_idx] = 1000 + cp_idx + 1
+        if use_boundary_offloads:
+            prefill_offloads["req1"] = [(1, mamba_blocks[cp_idx], prefill_cp_pos)]
+    conn.update_state_after_alloc(
+        req1, SimpleNamespace(get_block_ids=lambda: (fa_blocks, mamba_blocks)), 0
+    )
+
+    block_state_0 = (
+        SimpleNamespace(
+            boundary_state_offloads=prefill_offloads,
+            resolve_block_ids=lambda rid: (list(fa_blocks), list(mamba_blocks)),
+        )
+        if use_boundary_offloads
+        else None
+    )
+    meta0 = conn.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(
+                    req_id="req1",
+                    block_ids=(fa_blocks, mamba_blocks),
+                    num_computed_tokens=0,
+                )
+            ],
+            scheduled_cached_reqs=[],
+            num_scheduled_tokens={"req1": prompt_len},
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+            kv_connector_block_state=block_state_0,
+        )
+    )
+    if "req1" in meta0.request_meta:
+        store.record_dump(meta0.request_meta["req1"].dump_block_ids[0])
+
+    req1.num_computed_tokens = prompt_len
+    req1.all_token_ids.append(gen_tokens[0])
+    req1.num_tokens = len(req1.all_token_ids)
+    next_fa_id = 500
+    next_mamba_id = 2000
+    decode_state_dumps = 0
+    emitted_gen = 1
+
+    while emitted_gen < output_len:
+        computed_before = req1.num_computed_tokens
+        sched_n = min(step_tokens, output_len - emitted_gen)
+        computed_after = computed_before + sched_n
+        new_fa = []
+        new_mamba = []
+        while len(fa_blocks) * block_size < computed_after:
+            next_fa_id += 1
+            fa_blocks.append(next_fa_id)
+            new_fa.append(next_fa_id)
+            next_mamba_id += 1
+            mamba_blocks.append(next_mamba_id)
+            new_mamba.append(next_mamba_id)
+        if async_sched:
+            req1.num_output_placeholders = 1
+        live_mamba = (
+            [0 if i >= num_prefill_blocks else b for i, b in enumerate(mamba_blocks)]
+            if zero_live_mamba_on_decode
+            else list(mamba_blocks)
+        )
+        block_state_s = (
+            SimpleNamespace(
+                boundary_state_offloads={},
+                resolve_block_ids=lambda rid, lm=live_mamba: (
+                    list(fa_blocks),
+                    list(lm),
+                ),
+            )
+            if use_boundary_offloads
+            else None
+        )
+        meta_s = conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=[
+                    SimpleNamespace(
+                        req_id="req1",
+                        new_block_ids=(new_fa, new_mamba),
+                        resumed_from_preemption=False,
+                        num_computed_tokens=computed_before,
+                    )
+                ],
+                num_scheduled_tokens={"req1": sched_n},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+                kv_connector_block_state=block_state_s,
+            )
+        )
+        if "req1" in meta_s.request_meta:
+            dispatch = meta_s.request_meta["req1"]
+            decode_state_dumps += sum(1 for gid in dispatch.dump_group_ids if gid == 1)
+            store.record_dump(dispatch.dump_block_ids[0])
+        req1.num_computed_tokens = computed_after
+        for k in range(sched_n):
+            req1.all_token_ids.append(gen_tokens[emitted_gen + k])
+        emitted_gen += sched_n
+        req1.num_tokens = len(req1.all_token_ids)
+        req1.num_output_placeholders = 0
+
+    req1.status = SimpleNamespace(name="FINISHED_LENGTH_CAPPED")
+    final_mamba = [0] * len(mamba_blocks) if zero_final_mamba else list(mamba_blocks)
+    delay_free, _ = conn.request_finished_all_groups(req1, (fa_blocks, final_mamba))
+    decode_pins_before_finish = len(conn.pinned_calls)
+    meta_fin = conn.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=[],
+            num_scheduled_tokens={},
+            finished_req_ids={"req1"},
+            preempted_req_ids=set(),
+            kv_connector_block_state=(
+                SimpleNamespace(boundary_state_offloads={}, resolve_block_ids=None)
+                if use_boundary_offloads
+                else None
+            ),
+        )
+    )
+    final_state_dumps = 0
+    if "req1" in meta_fin.request_meta:
+        dispatch = meta_fin.request_meta["req1"]
+        final_state_dumps = sum(1 for gid in dispatch.dump_group_ids if gid == 1)
+        store.record_dump(dispatch.dump_block_ids[0])
+
+    # Simulate cleared HBM: lookup full prompt + output from empty local HBM.
+    req2_tokens = prompt_tokens + gen_tokens
+    req2 = SimpleNamespace(
+        request_id="req2",
+        all_token_ids=req2_tokens,
+        num_tokens=len(req2_tokens),
+        num_prompt_tokens=len(req2_tokens),
+        max_tokens=16,
+        num_computed_tokens=0,
+        status=SimpleNamespace(name="WAITING"),
+        mm_features=[],
+        lora_request=None,
+        cache_salt=None,
+        prompt_embeds=None,
+    )
+    hit_tokens, _ = conn.get_num_new_matched_tokens(req2, 0)
+    return SimpleNamespace(
+        hit_blocks=hit_tokens // block_size,
+        delay_free=delay_free,
+        decode_state_dumps=decode_state_dumps,
+        final_state_dumps=final_state_dumps,
+        decode_pins_before_finish=decode_pins_before_finish,
+        store_keys=len(store.keys),
+    )
+
+
+@pytest.mark.parametrize(
+    "block_size,prompt_len,output_len,expected_hits",
+    [
+        (1024, 1024, 10240, 10),
+        (1024, 8192, 2048, 9),
+        (640, 640, 2048, 4),
+    ],
+)
+def test_v035_defers_decode_mamba_state_to_finish_without_decode_pin(
+    hla, block_size, prompt_len, output_len, expected_hits
+):
+    res = _run_hla_decode_lifecycle(
+        hla,
+        block_size=block_size,
+        prompt_len=prompt_len,
+        output_len=output_len,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=True,
+    )
+    assert res.decode_state_dumps == 0
+    assert res.final_state_dumps == 1
+    assert res.delay_free is True
+    assert res.hit_blocks == expected_hits
+
+
+def test_v035_skips_null_final_mamba_block(hla):
+    res = _run_hla_decode_lifecycle(
+        hla,
+        block_size=640,
+        prompt_len=640,
+        output_len=2048,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=True,
+        zero_final_mamba=True,
+    )
+    assert res.decode_state_dumps == 0
+    assert res.final_state_dumps == 0
+    assert res.hit_blocks == 0
+
+
+@pytest.mark.parametrize(
+    "async_sched,step_tokens",
+    [(False, 1), (True, 1), (False, 3)],
+)
+def test_v034_dumps_each_crossed_decode_mamba_boundary(hla, async_sched, step_tokens):
+    res = _run_hla_decode_lifecycle(
+        hla,
+        block_size=640,
+        prompt_len=640,
+        output_len=2048,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=False,
+        async_sched=async_sched,
+        step_tokens=step_tokens,
+    )
+    assert res.decode_state_dumps == 3
+    assert res.final_state_dumps == 0
+    assert res.hit_blocks == 4
+
+
+def test_v034_skips_freed_zero_mamba_block_from_resolve_block_ids(hla):
+    res = _run_hla_decode_lifecycle(
+        hla,
+        block_size=640,
+        prompt_len=640,
+        output_len=2048,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=False,
+        zero_live_mamba_on_decode=True,
+    )
+    assert res.decode_state_dumps == 0
+    assert res.hit_blocks == 0
+
+
+def test_legacy_no_block_state_dumps_decode_mamba_boundaries(hla):
+    res = _run_hla_decode_lifecycle(
+        hla,
+        block_size=640,
+        prompt_len=640,
+        output_len=2048,
+        use_boundary_offloads=False,
+        engine_keeps_decode_state=False,
+    )
+    assert res.decode_state_dumps == 3
+    assert res.final_state_dumps == 0
+    assert res.hit_blocks == 4
+
+
+def test_decode_offload_disabled_skips_decode_dumps(hla):
+    res = _run_hla_decode_lifecycle(
+        hla,
+        block_size=640,
+        prompt_len=640,
+        output_len=2048,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=True,
+        use_decode_offload=False,
+    )
+    assert res.decode_state_dumps == 0
+    assert res.final_state_dumps == 0
+    assert res.hit_blocks == 0
+
+
+@pytest.mark.parametrize(
+    "has_hook,prefix_caching,kv_retention,cfg_retention,expected",
+    [
+        (True, True, 0, None, True),
+        (True, True, None, 0, True),
+        (True, True, None, None, False),
+        (True, False, 0, 0, False),
+        (False, True, 0, 0, False),
+    ],
+)
+def test_detect_engine_keeps_decode_mamba_state(
+    hla, monkeypatch, has_hook, prefix_caching, kv_retention, cfg_retention, expected
+):
+    fake_mamba = types.SimpleNamespace()
+    if has_hook:
+        fake_mamba.cache_blocks_on_free = lambda self, request: None
+    fake_mod = types.ModuleType("vllm.v1.core.single_type_kv_cache_manager")
+    fake_mod.MambaManager = fake_mamba
+    monkeypatch.setitem(
+        sys.modules, "vllm.v1.core.single_type_kv_cache_manager", fake_mod
+    )
+    vllm_cfg = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=prefix_caching,
+            prefix_cache_retention_interval=cfg_retention,
+        )
+    )
+    kv_cfg = SimpleNamespace(prefix_cache_retention_interval=kv_retention)
+    assert hla._detect_engine_keeps_decode_mamba_state(vllm_cfg, kv_cfg) is expected
