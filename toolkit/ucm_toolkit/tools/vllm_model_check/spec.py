@@ -90,13 +90,12 @@ class VllmCaseConfig:
 class UcmCaseConfig:
     """The case's ucm block: UCM's own kv_connector_extra_config.
 
-    The three model-check keys are typed; every other key is UCM's and passes
+    The two model-check keys are typed; every other key is UCM's and passes
     through untouched in extra, hierarchy included.
     """
 
     connector: str = _spec("choice", "v1", ("v1", "v2"))
     ucm_config: Path | None = _spec("path")
-    enable_ucm_patch: bool | None = _spec("optbool")
     extra: dict = _passthrough()
 
 
@@ -183,10 +182,6 @@ def _coerce(name: str, kind: str, value, choices):
         if not isinstance(value, bool):
             raise SpecError(f"{name} must be true or false")
         return value
-    if kind == "optbool":
-        if value is not None and not isinstance(value, bool):
-            raise SpecError(f"{name} must be true, false or null")
-        return value
     if kind == "int":
         if isinstance(value, bool) or not isinstance(value, int):
             raise SpecError(f"{name} must be an integer")
@@ -220,9 +215,15 @@ def _coerce_block(cls, raw: dict, path: Path, where: str) -> tuple[dict, dict]:
     """Coerce the keys of one YAML block into the fields of its config class.
 
     An unknown key is an error, except in the ucm block, whose unknown keys are
-    UCM's own and pass through untouched.
+    UCM's own and pass through untouched. The one retired ucm key is refused
+    instead, so an old spec fails loudly rather than silently doing nothing.
     """
     rules = spec_fields(cls)
+    if cls is UcmCaseConfig and "enable_ucm_patch" in raw:
+        raise SpecError(
+            f"{path}: {where} no longer accepts enable_ucm_patch; "
+            "set ENABLE_UCM_PATCH in the environment instead"
+        )
     unknown = sorted(set(raw) - set(rules))
     if unknown and cls is not UcmCaseConfig:
         raise SpecError(f"{path}: {where} has unknown keys {unknown}")

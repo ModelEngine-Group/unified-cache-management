@@ -50,11 +50,15 @@ export PYTHONPATH="$PWD/toolkit:$PWD${PYTHONPATH:+:$PYTHONPATH}"
 
 ## Deployment cases
 
-Each entry in [test_parallel_model_check.py](example/test_parallel_model_check.py)
-represents one selected deployment command. Read its parallel sizes, EP flag,
-PP partition, layout, KV options and optional `speculative_config` together.
-An omitted `speculative_config` runs only the target. The `speculative` marker
-filters existing entries. It never generates a second run.
+Every deployment is one case of an `example/*.yaml` spec, one spec per
+platform profile. Read its parallel sizes, EP flag, PP partition, layout, KV
+options and optional `speculative_config` together. An omitted
+`speculative_config` runs only the target.
+
+| Spec | Status |
+| --- | --- |
+| `ascend-a2.yaml` | Verified gate baseline; the PR gate runs it. |
+| `ascend-a3.yaml`, `ascend-950dt.yaml`, `cuda-9.0.yaml`, `cuda-10.0.yaml`, `cuda-10.3.yaml` | Template: every `repo` is `TODO`, and none of them was re-verified on the current code. |
 
 Each fixed case models **one DP replica with at most eight local ranks**
 (`TP × PP × PCP`). For larger deployments the case keeps PP and the stage
@@ -111,8 +115,7 @@ the recipe when explicit.
 ### CUDA
 
 Select the CUDA capability matching the chosen v0.34.0 recipe in
-`vllm/recipes/models/`. The IDs use the local checkpoint aliases in
-`CUDA_CASES`. The DeepSeek entries use `single_node_tp` and Kimi-K3 uses
+`vllm/recipes/models/`. The case ids use the model names declared in the spec. The DeepSeek entries use `single_node_tp` and Kimi-K3 uses
 `multi_node_tp_pp`. Optional speculative examples outside the selected
 command stay disabled.
 
@@ -237,9 +240,9 @@ A phase fails only when the request stops making progress for
 a hang. `--phase-timeout` (default 0) adds an optional total budget per phase;
 0 disables it. The drain loop after a phase uses the same stall window.
 
-For a run with UCM runtime patches disabled, set `enable_ucm_patch: false` on
-the case or `ENABLE_UCM_PATCH=0` in the environment. The case field takes
-precedence over the environment variable.
+For a run with UCM runtime patches disabled, set `ENABLE_UCM_PATCH=0` in the
+environment. The tool defaults it to `1` and hands it to every case process
+and its workers.
 
 
 ## CLI flags
@@ -331,8 +334,8 @@ cases:
   `disable_hybrid_kv_cache_manager`, `mamba_ssm_cache_dtype`, `mamba_cache_mode`,
   `use_replayssm`, `speculative_config`, `trust_remote_code`,
   `enable_expert_parallel`, `pp_partition`, `kv_layout`, `ssm_layout`
-- `ucm`: UCM's own `kv_connector_extra_config`, hierarchy included. `connector`,
-  `ucm_config` and `enable_ucm_patch` pick what the run builds;
+- `ucm`: UCM's own `kv_connector_extra_config`, hierarchy included. `connector`
+  and `ucm_config` pick what the run builds;
   everything else (`ucm_connectors`, `use_layerwise`, `enable_event_sync`,
   `load_tokens_threshold`, ...) is passed through untouched. The run fills in
   only what the spec leaves out: `store_pipeline` and `posix_capacity_gb`; a

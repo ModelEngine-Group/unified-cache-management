@@ -12,9 +12,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
+import tempfile
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from uuid import uuid4
 
 from .spec import SpecError, load_cases_spec
 
@@ -113,6 +116,26 @@ def _download_via_http(repo_id: str, target_dir: Path, revision: str) -> None:
         raise RuntimeError(f"No metadata files downloaded from ModelScope {repo_id}")
 
 
+def _is_provisioned(
+    entry: dict[str, object] | None, repo_id: str, revision: str, model_dir: Path
+) -> bool:
+    """Whether the manifest entry still matches this repository and its files."""
+    if (
+        not entry
+        or entry.get("repo_id") != repo_id
+        or entry.get("revision") != revision
+    ):
+        return False
+    files = entry.get("files_sha256") or {}
+    if "config.json" not in files:
+        return False
+    for rel, digest in files.items():
+        path = model_dir / rel
+        if not path.is_file() or _sha256_file(path) != digest:
+            return False
+    return True
+
+
 def fetch_one(
     model_id: str,
     repo_id: str,
@@ -122,38 +145,60 @@ def fetch_one(
     revision: str,
     use_http_only: bool,
 ) -> dict[str, object]:
-    target_dir = out_root / platform / model_id
-    target_dir.mkdir(parents=True, exist_ok=True)
+    """Provision one model in a staging directory and swap it in when complete.
 
-    used_sdk = False
-    if not use_http_only:
+    A download that does not deliver config.json leaves the previous snapshot
+    in place, so a reused --out never mixes one version's files into another's
+    manifest.
+    """
+    final_dir = out_root / platform / model_id
+    final_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{model_id}-", dir=final_dir.parent))
+    previous = None
+    try:
+        used_sdk = False
+        if not use_http_only:
+            try:
+                _download_via_modelscope_sdk(repo_id, staging, revision)
+                used_sdk = True
+            except ImportError:
+                used_sdk = False
+        if not used_sdk:
+            _download_via_http(repo_id, staging, revision)
+
+        files_sha256: dict[str, str] = {}
+        for file_path in sorted(staging.rglob("*")):
+            if not file_path.is_file():
+                continue
+            rel = file_path.relative_to(staging).as_posix()
+            if rel.startswith(".") or not _is_metadata_file(rel):
+                continue
+            files_sha256[rel] = _sha256_file(file_path)
+
+        if "config.json" not in files_sha256:
+            raise RuntimeError(f"{repo_id} did not provide config.json")
+
+        if final_dir.exists():
+            previous = final_dir.with_name(f".{model_id}-previous-{uuid4().hex[:8]}")
+            final_dir.rename(previous)
         try:
-            _download_via_modelscope_sdk(repo_id, target_dir, revision)
-            used_sdk = True
-        except ImportError:
-            used_sdk = False
-    if not used_sdk:
-        _download_via_http(repo_id, target_dir, revision)
-
-    files_sha256: dict[str, str] = {}
-    for file_path in sorted(target_dir.rglob("*")):
-        if not file_path.is_file():
-            continue
-        rel = file_path.relative_to(target_dir).as_posix()
-        if rel.startswith(".") or not _is_metadata_file(rel):
-            continue
-        files_sha256[rel] = _sha256_file(file_path)
-
-    if "config.json" not in files_sha256:
-        raise RuntimeError(f"{repo_id} did not provide config.json in {target_dir}")
-    return {
-        "path": str(target_dir.resolve()),
-        "resolved_path": str(target_dir.resolve()),
-        "source": "modelscope",
-        "repo_id": repo_id,
-        "revision": revision,
-        "files_sha256": files_sha256,
-    }
+            staging.rename(final_dir)
+        except Exception:
+            if previous is not None and previous.exists():
+                previous.rename(final_dir)
+            raise
+        return {
+            "path": str(final_dir.resolve()),
+            "resolved_path": str(final_dir.resolve()),
+            "source": "modelscope",
+            "repo_id": repo_id,
+            "revision": revision,
+            "files_sha256": files_sha256,
+        }
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+        if previous is not None:
+            shutil.rmtree(previous, ignore_errors=True)
 
 
 _MODELSCOPE_PREFIXES = (
@@ -238,9 +283,13 @@ def main(argv: list[str] | None = None) -> None:
 
     failures: list[tuple[str, str]] = []
     for (platform, model_id), (repo_id, revision) in sorted(plan.items()):
-        print(
-            f"Fetching {platform}/{model_id} <- {repo_id} ({revision})...", flush=True
-        )
+        key = f"{platform}/{model_id}"
+        if _is_provisioned(
+            manifest.get(key), repo_id, revision, out_root / platform / model_id
+        ):
+            print(f"Up to date: {key}", flush=True)
+            continue
+        print(f"Fetching {key} <- {repo_id} ({revision})...", flush=True)
         try:
             manifest[f"{platform}/{model_id}"] = fetch_one(
                 model_id,

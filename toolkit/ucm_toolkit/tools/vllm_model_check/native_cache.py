@@ -118,7 +118,8 @@ def _install_metadata_only_dspark_header_fallback(stack: ExitStack) -> None:
     )
 
 
-def make_engine(args: ModelCheckConfig, store_root: Path):
+def make_vllm_config(args: ModelCheckConfig, store_root: Path):
+    """Build the VllmConfig of one case; case.run() starts the EngineCore."""
     from vllm.config import AttentionConfig
     from vllm.engine.arg_utils import EngineArgs
 
@@ -185,20 +186,20 @@ def make_engine(args: ModelCheckConfig, store_root: Path):
                 # so Ascend's DCP interleave equality check sees the model's real
                 # padded block_size (e.g. Mamba/KDA or DeepSeek-V4) instead of 1.
                 probe_kwargs = dict(engine_kwargs, kv_transfer_config=None)
-                probe_engine = EngineArgs(**probe_kwargs).create_engine_config()
+                probe_vllm_config = EngineArgs(**probe_kwargs).create_engine_config()
                 engine_kwargs["cp_kv_cache_interleave_size"] = int(
-                    probe_engine.cache_config.block_size
+                    probe_vllm_config.cache_config.block_size
                 )
         elif args.vllm.cp_kv_cache_interleave_size is not None:
             engine_kwargs["cp_kv_cache_interleave_size"] = (
                 args.vllm.cp_kv_cache_interleave_size
             )
 
-        engine = EngineArgs(**engine_kwargs).create_engine_config()
-    return engine
+        vllm_config = EngineArgs(**engine_kwargs).create_engine_config()
+    return vllm_config
 
 
-def install_ascend_worker(engine) -> None:
+def install_ascend_worker(vllm_config) -> None:
     from vllm_ascend.ascend_config import init_ascend_config
 
     # Register Ascend KV-cache dtypes (int8, mxfp8, native fp8) in this process.
@@ -210,15 +211,15 @@ def install_ascend_worker(engine) -> None:
         set_potential_max_tokens,
     )
 
-    set_potential_max_tokens(engine)
+    set_potential_max_tokens(vllm_config)
     adapt_patch()
     from vllm_ascend import ops
     from vllm_ascend.patch.worker.patch_kda_recoverssm import patch_kda_recoverssm
 
-    patch_kda_recoverssm(engine)
+    patch_kda_recoverssm(vllm_config)
     ops.register_dummy_fusion_op()
-    register_ascend_customop(engine)
-    init_ascend_config(engine)
+    register_ascend_customop(vllm_config)
+    init_ascend_config(vllm_config)
 
 
 class _HostBackendStub:
@@ -266,7 +267,7 @@ class _HostCoordinatorProxy:
         return getattr(self._coordinator, name)
 
 
-def make_model(engine, *, allow_kpool_host_stub: bool = False):
+def make_model(vllm_config, *, allow_kpool_host_stub: bool = False):
     import torch
     from vllm.model_executor.model_loader.utils import initialize_model
     from vllm.utils.torch_utils import set_default_torch_dtype
@@ -295,14 +296,14 @@ def make_model(engine, *, allow_kpool_host_stub: bool = False):
             return func(*args, **kwargs)
 
     with (
-        set_default_torch_dtype(engine.model_config.dtype),
+        set_default_torch_dtype(vllm_config.model_config.dtype),
         torch.device("meta"),
         MetaPlacement(),
         ExitStack() as model_patches,
     ):
-        architectures = engine.model_config.architectures or ()
+        architectures = vllm_config.model_config.architectures or ()
         if any(name.startswith("DeepseekV41") for name in architectures):
-            if engine.device_config.device_type == "npu":
+            if vllm_config.device_config.device_type == "npu":
                 if (
                     importlib.util.find_spec(
                         "vllm_ascend.models.deepseek_v41.engram.embedding"
@@ -347,7 +348,7 @@ def make_model(engine, *, allow_kpool_host_stub: bool = False):
                 patch.object(EngramEmbedding, "_allocate_weights", meta_engram_weights)
             )
 
-        if engine.device_config.device_type == "cuda" and any(
+        if vllm_config.device_config.device_type == "cuda" and any(
             name.startswith("Qwen4Exp") for name in architectures
         ):
             from vllm.models.qwen4_exp.nvidia import ngram_embedding
@@ -360,7 +361,7 @@ def make_model(engine, *, allow_kpool_host_stub: bool = False):
                 )
             )
 
-        if engine.device_config.device_type == "npu":
+        if vllm_config.device_config.device_type == "npu":
             from vllm_ascend.distributed import parallel_state as ascend_ps
 
             if any(name.startswith("Qwen4Exp") for name in architectures):
@@ -463,13 +464,13 @@ def make_model(engine, *, allow_kpool_host_stub: bool = False):
                     )
             else:
                 spec_tokens = getattr(
-                    getattr(engine, "speculative_config", None),
+                    getattr(vllm_config, "speculative_config", None),
                     "num_speculative_tokens",
                     0,
                 )
                 set_mc2_tokens_capacity(
-                    engine,
-                    engine.scheduler_config.max_num_seqs,
+                    vllm_config,
+                    vllm_config.scheduler_config.max_num_seqs,
                     1 + int(spec_tokens or 0),
                 )
 
@@ -499,27 +500,27 @@ def make_model(engine, *, allow_kpool_host_stub: bool = False):
                     )
                 )
 
-        model = initialize_model(engine)
-        if engine.speculative_config is not None:
+        model = initialize_model(vllm_config)
+        if vllm_config.speculative_config is not None:
             from vllm.distributed import get_pp_group
             from vllm.model_executor.model_loader import (
                 base_loader,
             )
             from vllm.model_executor.model_loader import utils as loader_utils
 
-            use_pp = engine.parallel_config.pipeline_parallel_size > 1
-            if getattr(engine.speculative_config, "uses_aux_hidden_states", False):
+            use_pp = vllm_config.parallel_config.pipeline_parallel_size > 1
+            if getattr(vllm_config.speculative_config, "uses_aux_hidden_states", False):
                 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
                     set_eagle3_aux_hidden_state_layers,
                 )
 
                 set_eagle3_aux_hidden_state_layers(
-                    model, engine.speculative_config, use_pp
+                    model, vllm_config.speculative_config, use_pp
                 )
 
             is_last_pp_rank = (not use_pp) or get_pp_group().is_last_rank
             if is_last_pp_rank:
-                if engine.device_config.device_type == "npu":
+                if vllm_config.device_config.device_type == "npu":
                     from vllm_ascend.worker.v2.spec_decode import init_speculator
                 else:
                     from vllm.v1.worker.gpu.spec_decode import init_speculator
@@ -540,7 +541,7 @@ def make_model(engine, *, allow_kpool_host_stub: bool = False):
                     model_patches.enter_context(
                         patch.object(base_loader, "finalize_layerwise_processing", noop)
                     )
-                if engine.device_config.device_type == "npu":
+                if vllm_config.device_config.device_type == "npu":
                     # Ascend DSpark/DFlash2 post_process() loads optional/quarot.safetensors
                     # to rotate draft weights; metadata-only snapshots omit weight shards
                     # and QuaRot rotation does not change KV cache geometry.
@@ -566,7 +567,7 @@ def make_model(engine, *, allow_kpool_host_stub: bool = False):
                                 patch.object(mod, "align_draft_weights", noop)
                             )
 
-                speculator = init_speculator(engine, torch.device("cpu"), None)
+                speculator = init_speculator(vllm_config, torch.device("cpu"), None)
                 speculator.load_model(model)
                 draft_layers = speculator.draft_attn_layer_names
                 if not draft_layers:
@@ -580,7 +581,7 @@ def make_model(engine, *, allow_kpool_host_stub: bool = False):
     return model
 
 
-def native_kv_head_partitions(engine, model, specs) -> dict[str, int]:
+def native_kv_head_partitions(vllm_config, model, specs) -> dict[str, int]:
     """Read GQA partition counts from the cache layer's owning QKV module."""
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
@@ -588,7 +589,7 @@ def native_kv_head_partitions(engine, model, specs) -> dict[str, int]:
         SlidingWindowMLASpec,
     )
 
-    layers = engine.compilation_config.static_forward_context
+    layers = vllm_config.compilation_config.static_forward_context
     modules = dict(model.named_modules())
     speculator = getattr(model, "_ucm_test_speculator", None)
     draft_model = getattr(speculator, "model", None)
@@ -597,7 +598,7 @@ def native_kv_head_partitions(engine, model, specs) -> dict[str, int]:
             prefixed = f"__draft__.{name}" if name else "__draft__"
             modules[prefixed] = module
     module_names = {id(module): name for name, module in modules.items()}
-    tp_size = engine.parallel_config.tensor_parallel_size
+    tp_size = vllm_config.parallel_config.tensor_parallel_size
     if tp_size == 1:
         return {}
     partitions = {}
@@ -650,10 +651,10 @@ def native_kv_head_partitions(engine, model, specs) -> dict[str, int]:
     return partitions
 
 
-def collect_specs(engine, model, connector_version):
+def collect_specs(vllm_config, model, connector_version):
     from vllm.v1.worker.gpu import model_runner
 
-    specs = model_runner.get_kv_cache_spec(engine)
+    specs = model_runner.get_kv_cache_spec(vllm_config)
     # Only the last PP stage constructs a speculator. Use its actual module
     # names, including draft layers that share the target's naming scheme.
     speculator = getattr(model, "_ucm_test_speculator", None)
@@ -663,7 +664,7 @@ def collect_specs(engine, model, connector_version):
         # GPUModelRunner.get_kv_cache_spec applies this after the module-level
         # collector when a DCP target uses a replicated draft.
         if (
-            engine.parallel_config.decode_context_parallel_size > 1
+            vllm_config.parallel_config.decode_context_parallel_size > 1
             and speculator.dcp_size == 1
         ):
             for name in draft_layer_names & specs.keys():
@@ -673,7 +674,7 @@ def collect_specs(engine, model, connector_version):
     if any(getattr(spec, "non_causal", False) for spec in specs.values()):
         raise ValueError("Non-causal prefill disables native prefix caching")
     head_partitions = (
-        native_kv_head_partitions(engine, model, specs)
+        native_kv_head_partitions(vllm_config, model, specs)
         if connector_version == "v1"
         else {}
     )
@@ -681,17 +682,17 @@ def collect_specs(engine, model, connector_version):
     return specs, head_partitions, draft_layer_names
 
 
-def allocate_views(engine, worker_config, kv_device):
+def allocate_views(vllm_config, worker_config, kv_device):
     """Bind the per-rank cache plan supplied by EngineCore to native MRV2 views."""
     from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
     from vllm.v1.worker.gpu import attn_utils, model_runner
     from vllm.v1.worker.utils import AttentionGroup
 
-    is_ascend = engine.device_config.device_type == "npu"
+    is_ascend = vllm_config.device_config.device_type == "npu"
     if is_ascend:
         from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 
-        cache_builder = get_kv_cache_config_builder(engine)
+        cache_builder = get_kv_cache_config_builder(vllm_config)
         live = (
             model_runner.get_kv_cache_spec,
             model_runner.init_kv_cache.__globals__["allocate_kv_cache"],
@@ -705,7 +706,7 @@ def allocate_views(engine, worker_config, kv_device):
                     f"Expected Ascend MRV2 implementation at {fn.__name__}"
                 )
 
-    layers = engine.compilation_config.static_forward_context
+    layers = vllm_config.compilation_config.static_forward_context
     physical = deepcopy(worker_config)
     if is_ascend:
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -717,15 +718,15 @@ def allocate_views(engine, worker_config, kv_device):
                 plan_layerwise_cache_reuse,
             )
 
-            reuse_layout = plan_layerwise_cache_reuse(physical, engine)
+            reuse_layout = plan_layerwise_cache_reuse(physical, vllm_config)
             if reuse_layout is not None:
                 physical = apply_layerwise_kv_cache_plan(
-                    physical, engine.kv_transfer_config, reuse_layout
+                    physical, vllm_config.kv_transfer_config, reuse_layout
                 )
         else:
-            apply_layerwise_kv_cache_plan(physical, engine)
+            apply_layerwise_kv_cache_plan(physical, vllm_config)
     attn_utils.add_kv_sharing_layers_to_kv_cache_groups(
-        attn_utils.get_shared_kv_cache_layers(engine), physical.kv_cache_groups
+        attn_utils.get_shared_kv_cache_layers(vllm_config), physical.kv_cache_groups
     )
     attn_groups = []
     for group_id, group in enumerate(physical.kv_cache_groups):
@@ -748,7 +749,7 @@ def allocate_views(engine, worker_config, kv_device):
         )
     kernel_sizes = attn_utils.prepare_kernel_block_sizes(physical, attn_groups)
     views = model_runner.init_kv_cache(
-        layers, physical, kv_device, kernel_sizes, engine
+        layers, physical, kv_device, kernel_sizes, vllm_config
     )
     for name, view in views.items():
         tensors = view if isinstance(view, (tuple, list)) else (view,)

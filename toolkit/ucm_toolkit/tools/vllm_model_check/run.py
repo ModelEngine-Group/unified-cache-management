@@ -132,6 +132,16 @@ def _restore_signal_handlers(previous: dict) -> None:
             continue
 
 
+def _print_log_tail(log_path: Path, name: str) -> None:
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    print(f"--- {name} log tail ({log_path}) ---", flush=True)
+    for line in lines[-FAILURE_TAIL_LINES:]:
+        print(line, flush=True)
+
+
 def _run_case(
     name: str,
     case: dict,
@@ -178,16 +188,6 @@ def _run_case(
     if returncode != 0:
         return "failed", elapsed, f"exit code {returncode}"
     return "passed", elapsed, ""
-
-
-def _print_log_tail(log_path: Path, name: str) -> None:
-    try:
-        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return
-    print(f"--- {name} log tail ({log_path}) ---", flush=True)
-    for line in lines[-FAILURE_TAIL_LINES:]:
-        print(line, flush=True)
 
 
 def run_cases(

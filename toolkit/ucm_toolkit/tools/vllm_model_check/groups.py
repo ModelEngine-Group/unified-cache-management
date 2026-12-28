@@ -26,7 +26,7 @@ class RankCoords:
     dcp_size: int
 
 
-def init_groups(engine, rank, local_rank, rendezvous, cleanup):
+def init_groups(vllm_config, rank, local_rank, rendezvous, cleanup):
     """Use host collectives for local NPU, CUDA and CPU KV buffers."""
     from vllm.distributed import (
         init_distributed_environment,
@@ -34,9 +34,9 @@ def init_groups(engine, rank, local_rank, rendezvous, cleanup):
         parallel_state,
     )
 
-    parallel = engine.parallel_config
+    parallel = vllm_config.parallel_config
     world = parallel.world_size
-    is_ascend = engine.device_config.device_type == "npu"
+    is_ascend = vllm_config.device_config.device_type == "npu"
     coordinator = parallel_state.GroupCoordinator
 
     def host_group(**kwargs):
@@ -73,7 +73,7 @@ def init_groups(engine, rank, local_rank, rendezvous, cleanup):
                 init_ascend_model_parallel,
             )
 
-            engram_cfg = getattr(engine, "engram_config", None)
+            engram_cfg = getattr(vllm_config, "engram_config", None)
             if (
                 hasattr(parallel_state, "get_engram_dp_group")
                 and parallel_state.get_engram_dp_group() is not None

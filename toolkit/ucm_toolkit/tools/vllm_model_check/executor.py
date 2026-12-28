@@ -38,18 +38,18 @@ class ModelCheckExecutor(MultiprocExecutor):
         args = worker_options()
         if args.vllm.kv_mib is not None:
             return [args.vllm.kv_mib << 20] * len(self.specs)
-        engine = self.vllm_config
+        vllm_config = self.vllm_config
         pristine = getattr(self, "pristine_specs", self.specs)
-        groups = planning.get_global_kv_cache_groups(engine, pristine)
-        builder = get_kv_cache_config_builder(engine)
+        groups = planning.get_global_kv_cache_groups(vllm_config, pristine)
+        builder = get_kv_cache_config_builder(vllm_config)
         budgets = []
         for specs in pristine:
             local = planning._project_kv_cache_groups_to_worker(groups, specs)
             per_request = planning._max_memory_usage_bytes_from_groups(
-                builder, engine, local
+                builder, vllm_config, local
             )
             block_bytes = planning._pool_bytes_per_block_from_builder(
-                builder, engine, local
+                builder, vllm_config, local
             )
             budgets.append(per_request * 2 + block_bytes * 4)
         return budgets

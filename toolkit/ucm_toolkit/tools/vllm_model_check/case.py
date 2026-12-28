@@ -8,6 +8,7 @@ import gc
 import json
 import os
 import sys
+import traceback
 from contextlib import ExitStack
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -221,7 +222,9 @@ def _step(core):
     core.post_step(executed)
 
 
-def _run_phase(core, args: ModelCheckConfig, phase, prompt, expected_hit):
+def _run_phase(
+    core, args: ModelCheckConfig, phase, prompt, expected_hit, prediction_note=""
+):
     import time
 
     if phase != protocol.Phase.COLD and not core.reset_prefix_cache(
@@ -272,9 +275,13 @@ def _run_phase(core, args: ModelCheckConfig, phase, prompt, expected_hit):
     local = stats.num_local_cached_tokens
     expected = expected_hit if phase == protocol.Phase.HOT else 0
     if local != 0 or external != expected:
-        raise AssertionError(
-            f"{phase} hit mismatch: local={local}, external={external}, expected={expected}"
+        message = (
+            f"{phase} hit mismatch: local={local}, external={external}, "
+            f"expected={expected}"
         )
+        if prediction_note:
+            message += "\nstep prediction had failed earlier:\n" + prediction_note
+        raise AssertionError(message)
     core.abort_requests([request.request_id])
 
     # Drain finished ids, async Store completions and already dispatched batches.
@@ -305,14 +312,14 @@ def _scheduler_drops_eagle_checkpoint(scheduler) -> bool:
 def _roundtrip(core, args: ModelCheckConfig, cleanup):
     from math import lcm
 
-    engine = core.vllm_config
+    vllm_config = core.vllm_config
     scheduler = core.scheduler
     config = scheduler.kv_cache_config
     if getattr(scheduler, "need_mamba_block_aligned_split", False):
         splitter = scheduler._mamba_block_aligned_split
         print(
             f"Mamba prefill splitter: {splitter.__code__.co_filename}, "
-            f"kv_role={engine.kv_transfer_config.kv_role}, "
+            f"kv_role={vllm_config.kv_transfer_config.kv_role}, "
             f"ucm_patched={getattr(splitter, '_ucm_prefill_alignment_patched', False)}",
             flush=True,
         )
@@ -331,26 +338,26 @@ def _roundtrip(core, args: ModelCheckConfig, cleanup):
         requested_batch=args.vllm.max_num_batched_tokens,
         hit_alignment=alignment,
         prefix_percent=args.model_check.prefix_percent,
-        max_model_len=engine.model_config.max_model_len,
-        num_hash_lookahead_tokens=engine.num_hash_lookahead_tokens,
+        max_model_len=vllm_config.model_config.max_model_len,
+        num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
         drop_eagle_block=bool(config.has_mamba_layers)
         and _scheduler_drops_eagle_checkpoint(scheduler),
     )
-    expected_hit, _predicted_ends = _snap_expected_hit(
+    expected_hit, _predicted_ends, prediction_note = _snap_expected_hit(
         scheduler,
         core,
         shared,
         batch,
         alignment,
         expected_hit,
-        engine.model_config.get_vocab_size(),
+        vllm_config.model_config.get_vocab_size(),
     )
     if scheduler.max_num_scheduled_tokens != batch:
         raise AssertionError(
             f"Scheduler budget {scheduler.max_num_scheduled_tokens} differs from "
             f"batch {batch} (alignment={alignment})"
         )
-    world_size = engine.parallel_config.world_size
+    world_size = vllm_config.parallel_config.world_size
 
     _observe_schedule(core, cleanup, None)
     print(
@@ -358,9 +365,11 @@ def _roundtrip(core, args: ModelCheckConfig, cleanup):
         f"expected_hit={expected_hit}, alignment={alignment}",
         flush=True,
     )
-    vocab = engine.model_config.get_vocab_size()
+    vocab = vllm_config.model_config.get_vocab_size()
     cold = [(index * 17 + 3) % vocab for index in range(shared)]
-    ends, results = _run_phase(core, args, protocol.Phase.COLD, cold, expected_hit)
+    ends, results = _run_phase(
+        core, args, protocol.Phase.COLD, cold, expected_hit, prediction_note
+    )
     verify_prefill_steps(
         ends,
         total_tokens=shared,
@@ -372,10 +381,14 @@ def _roundtrip(core, args: ModelCheckConfig, cleanup):
 
     negative = list(cold)
     negative[0] = (negative[0] + 1) % vocab
-    _run_phase(core, args, protocol.Phase.NEGATIVE, negative, expected_hit)
+    _run_phase(
+        core, args, protocol.Phase.NEGATIVE, negative, expected_hit, prediction_note
+    )
 
     hot = cold + [(index * 31 + 11) % vocab for index in range(tokens - shared)]
-    hot_ends, results = _run_phase(core, args, protocol.Phase.HOT, hot, expected_hit)
+    hot_ends, results = _run_phase(
+        core, args, protocol.Phase.HOT, hot, expected_hit, prediction_note
+    )
     verified = sum(item["verified_bytes"] for item in results)
     if not verified:
         raise AssertionError("No KV bytes were verified")
@@ -458,12 +471,12 @@ def _check_store_runtime(kv_device):
 
 
 def run(args: ModelCheckConfig, cleanup):
-    from .native_cache import make_engine
+    from .native_cache import make_vllm_config
 
     scratch = Path(args.scratch)
     root = scratch / "shared_store"
     root.mkdir()
-    config = make_engine(args, root)
+    config = make_vllm_config(args, root)
     if args.platform.startswith("ascend"):
         from vllm_ascend.ascend_config import init_ascend_config
 
@@ -526,8 +539,6 @@ def main(argv: list[str] | None = None) -> None:
     except SpecError as exc:
         print(f"error: {exc}", file=sys.stderr)
         raise SystemExit(2)
-    if args.ucm.enable_ucm_patch is not None:
-        os.environ["ENABLE_UCM_PATCH"] = "1" if args.ucm.enable_ucm_patch else "0"
     os.environ.setdefault("ENABLE_UCM_PATCH", "1")
     if args.kv_device == "cpu":
         # Releasing a large CPU Cache can exceed vLLM's five-second grace period.
@@ -556,7 +567,11 @@ def main(argv: list[str] | None = None) -> None:
 
 
 def _snap_expected_hit(scheduler, core, tokens, batch, alignment, expected_hit, vocab):
-    """Lower the expected hit to a boundary the scheduler will actually reach."""
+    """Lower the expected hit to a boundary the scheduler will actually reach.
+
+    A prediction that cannot run is reported and returned as a note, so a later
+    hit mismatch names it instead of hiding an engine change behind the fallback.
+    """
     prompt = [(index * 17 + 3) % vocab for index in range(tokens)]
     ends = []
     try:
@@ -571,18 +586,20 @@ def _snap_expected_hit(scheduler, core, tokens, batch, alignment, expected_hit, 
             if reserve is not None:
                 num_new = reserve(request, computed, num_new)
             if num_new <= 0:
-                return expected_hit, ends
+                return expected_hit, ends, ""
             computed += num_new
             request.num_computed_tokens = computed
             ends.append(computed)
-    except Exception as exc:
-        print("EngineCore: step prediction failed: " + str(exc), flush=True)
-        return expected_hit, ends
+    except Exception:
+        note = traceback.format_exc()
+        print("EngineCore: step prediction failed:", flush=True)
+        print(note, flush=True)
+        return expected_hit, ends, note
     if expected_hit in ends:
-        return expected_hit, ends
+        return expected_hit, ends, ""
     reachable = [end for end in ends if end <= expected_hit and end % alignment == 0]
     if not reachable:
-        return expected_hit, ends
+        return expected_hit, ends, ""
     snapped = max(reachable)
     print(
         "EngineCore: expected_hit "
@@ -593,7 +610,7 @@ def _snap_expected_hit(scheduler, core, tokens, batch, alignment, expected_hit, 
         + str(snapped),
         flush=True,
     )
-    return snapped, ends
+    return snapped, ends, ""
 
 
 if __name__ == "__mp_main__" and "UCM_MODEL_CHECK_LAUNCH" in os.environ:

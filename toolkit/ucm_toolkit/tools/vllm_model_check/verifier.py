@@ -36,10 +36,10 @@ def _prefix_cacheable_group_ids(worker_config):
 class NativePrefill:
     """Generate KV at the native block-table locations written by each cold step."""
 
-    def __init__(self, views, config, coords, engine, head_partitions):
+    def __init__(self, views, config, coords, vllm_config, head_partitions):
         self.num_blocks = int(config.num_blocks)
         self.coords = coords
-        self.interleave = int(engine.parallel_config.cp_kv_cache_interleave_size)
+        self.interleave = int(vllm_config.parallel_config.cp_kv_cache_interleave_size)
         self.layers = {}
         for gid in _prefix_cacheable_group_ids(config):
             group = config.kv_cache_groups[gid]
@@ -53,7 +53,7 @@ class NativePrefill:
                 parts = _unwrap_parts(
                     views[name],
                     is_state=is_state,
-                    device_type=engine.device_config.device_type,
+                    device_type=vllm_config.device_config.device_type,
                 )
                 self.layers[name] = (
                     gid,

@@ -30,7 +30,7 @@ class _WorkerKVRuntime:
 
 
 def _build_worker_kv_runtime(
-    engine,
+    vllm_config,
     worker_config,
     views: dict,
     *,
@@ -46,11 +46,11 @@ def _build_worker_kv_runtime(
     if connector_version == "v2":
         worker.connector_worker._device = None
 
-    runner_kv = get_kv_connector(engine, views)
+    runner_kv = get_kv_connector(vllm_config, views)
 
     pending_mamba_copy: list[Any] = []
     copy_mamba_after_load = False
-    if engine.device_config.device_type == "npu":
+    if vllm_config.device_config.device_type == "npu":
         from vllm_ascend.worker.v2.kv_connector import (
             MambaCopyKVConnector,
             needs_mamba_state_copy_after_load,
@@ -67,7 +67,7 @@ def _build_worker_kv_runtime(
                     worker_config,
                     views,
                     requests,
-                    device_type=engine.device_config.device_type,
+                    device_type=vllm_config.device_config.device_type,
                 )
 
             runner_kv = MambaCopyKVConnector(runner_kv, _copy_mamba_state)

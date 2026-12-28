@@ -124,8 +124,6 @@ def _load(tmp_path, text):
         ("pp_partition", "20,20", "20,20"),
         ("enable_expert_parallel", True, True),
         ("trust_remote_code", True, True),
-        ("enable_ucm_patch", False, False),
-        ("enable_ucm_patch", None, None),
     ],
 )
 def test_known_values_are_coerced(name, value, expected):
@@ -148,7 +146,6 @@ def test_known_values_are_coerced(name, value, expected):
         ("speculative_config", [1, 2]),
         ("mamba_cache_mode", "sometimes"),
         ("enable_expert_parallel", 1),
-        ("enable_ucm_patch", "yes"),
     ],
 )
 def test_unknown_values_are_rejected(name, value):
@@ -229,6 +226,16 @@ def test_the_ucm_block_passes_unknown_keys_through():
     )
     assert values == {"connector": "v1"}
     assert passthrough == {"use_layerwise": True, "ucm_connectors": [{"a": 1}]}
+
+
+def test_the_ucm_block_refuses_the_retired_patch_key():
+    with pytest.raises(spec.SpecError):
+        spec._coerce_block(
+            spec.UcmCaseConfig,
+            {"enable_ucm_patch": False},
+            Path("s.yaml"),
+            "case 0 ucm",
+        )
 
 
 def test_load_cases_spec_fills_defaults_and_platform_fields(tmp_path):
