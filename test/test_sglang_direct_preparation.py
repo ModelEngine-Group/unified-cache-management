@@ -1363,7 +1363,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
             ("A2", 20),
             ("A3", 10),
             ("A5", 40),
-            ("CUDA", 20),
+            ("CUDA", 30),
             ("unknown", 20),
         ):
             for explicit_none in (False, True):

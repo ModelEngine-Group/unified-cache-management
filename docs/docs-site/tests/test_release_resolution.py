@@ -49,7 +49,9 @@ def test_exact_tag_uses_its_own_completed_stable_or_rc_manifest(
     ]
 
 
-def test_latest_selects_highest_completed_release_including_rc_not_api_order(monkeypatch):
+def test_latest_selects_highest_completed_release_including_rc_not_api_order(
+    monkeypatch,
+):
     newest_legacy = published_release("0.9.7")
     newest_legacy[1]["schema_version"] = 6
     newer_legacy = published_release("0.9.6rc2", prerelease=True)

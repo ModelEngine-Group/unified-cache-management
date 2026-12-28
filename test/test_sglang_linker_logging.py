@@ -104,6 +104,9 @@ def init_linker(linker, monkeypatch, load_mode, async_lookup):
     linker.adapter.register_device_pools = Mock()
     linker.adapter.close = Mock()
     params = Mock(page_size=64, attn_cp_rank=0, attn_cp_size=1)
+    params.token_to_kv_pool_allocator.get_kvcache.return_value.layer_shard_enabled = (
+        False
+    )
     linker.__init__(None, params, components=[], adapter=linker.adapter)
     parse.assert_called_once_with(config)
 
@@ -218,6 +221,7 @@ def test_lookup_failure_does_not_report_success(linker, caplog):
         .startswith("[dp_rank=1 attn_dp_rank=2 tp_rank=3] [CacheLookup]")
     )
     assert "lookup_failed request_id=request-a" in caplog.records[0].getMessage()
+    assert "error=RuntimeError('lookup failed')" in caplog.messages[0]
     assert not linker._lookup_progress
 
 
@@ -260,6 +264,7 @@ def test_load_resolution_failure_preserves_exception(linker, caplog):
     assert record.levelno == logging.ERROR and record.exc_info
     assert "load_failed request_id=request-a" in record.getMessage()
     assert "stage=" not in record.getMessage()
+    assert "error=RuntimeError('bad transfers')" in record.getMessage()
     assert str(record.exc_info[1]) == "bad transfers"
 
 
@@ -298,3 +303,4 @@ def test_load_only_logs_failures_after_cleanup(monkeypatch, caplog, failure):
         )
         assert f"layer={next(iter(failure.values()))}" in errors[0].getMessage()
         assert "load_batch_id=0" in errors[0].getMessage()
+        assert f"error={errors[0].exc_info[1]!r}" in errors[0].getMessage()

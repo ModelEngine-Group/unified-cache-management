@@ -281,7 +281,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 self._lookup_thread.start()
             self._load_thread.start()
             self._offload_thread.start()
-        except Exception:
+        except Exception as exc:
             for thread_name, queue in (
                 ("_lookup_thread", self._lookup_queue),
                 ("_load_thread", self._load_queue),
@@ -297,11 +297,12 @@ class UcmDirectLinker(UnifiedCacheLinker):
             finally:
                 shutdown_metrics_logger(self._metrics_logger)
             logger.exception(
-                "UCM linker initialization failed: layers=%d tp=%d/%d replicated=%s.",
+                "UCM linker initialization failed: layers=%d tp=%d/%d replicated=%s error=%r",
                 self.num_layers,
                 self._tp_rank,
                 self._tp_size,
                 self.pool_group.rank_replicated,
+                exc,
             )
             raise
 
@@ -876,15 +877,16 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 resume_from_pages=resume_from_pages,
             )
             lookup_succeeded = True
-        except Exception:
+        except Exception as exc:
             logger.exception(
                 "[dp_rank=%d attn_dp_rank=%d tp_rank=%d] "
-                "[CacheLookup] lookup_failed request_id=%s external_query_tokens=%d",
+                "[CacheLookup] lookup_failed request_id=%s external_query_tokens=%d error=%r",
                 self._dp_rank,
                 self._attn_dp_rank,
                 self._tp_rank,
                 rid,
                 len(page_keys) * self.page_size,
+                exc,
             )
             raise
         finally:
@@ -917,14 +919,15 @@ class UcmDirectLinker(UnifiedCacheLinker):
             expanded = self._expand(
                 transfers, allow_partial=True, allow_missing_kv=True
             )
-        except Exception:
+        except Exception as exc:
             logger.exception(
                 "[dp_rank=%d attn_dp_rank=%d tp_rank=%d] "
-                "[CacheLoad] load_failed request_id=%s",
+                "[CacheLoad] load_failed request_id=%s error=%r",
                 self._dp_rank,
                 self._attn_dp_rank,
                 self._tp_rank,
                 rid,
+                exc,
             )
             raise
         if not expanded:
@@ -1151,17 +1154,18 @@ class UcmDirectLinker(UnifiedCacheLinker):
                         for drain_layer, tasks in in_flight.items():
                             try:
                                 self.adapter.wait(tasks)
-                            except Exception:
+                            except Exception as drain_error:
                                 logger.exception(
                                     "[dp_rank=%d attn_dp_rank=%d tp_rank=%d] "
                                     "[CacheLoad] cleanup_failed request_ids=%s "
-                                    "load_batch_id=%d layer=%d",
+                                    "load_batch_id=%d layer=%d error=%r",
                                     self._dp_rank,
                                     self._attn_dp_rank,
                                     self._tp_rank,
                                     list(pending),
                                     counter_index,
                                     drain_layer,
+                                    drain_error,
                                 )
                             finally:
                                 finish_timing(
@@ -1176,7 +1180,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                     logger.exception(
                         "[dp_rank=%d attn_dp_rank=%d tp_rank=%d] "
                         "[CacheLoad] load_failed load_batch_id=%d "
-                        "layer=%d requests=%d request_ids=%s",
+                        "layer=%d requests=%d request_ids=%s error=%r",
                         self._dp_rank,
                         self._attn_dp_rank,
                         self._tp_rank,
@@ -1184,6 +1188,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                         active_layer,
                         len(pending),
                         list(pending),
+                        error,
                     )
                 finally:
                     finish_timing(timings, prepare_metric)
@@ -1305,15 +1310,16 @@ class UcmDirectLinker(UnifiedCacheLinker):
             pending.tasks = self.adapter.submit_offload(
                 pending.transfers, prerequisite_handle=prerequisite_handle
             )
-        except BaseException:
+        except BaseException as exc:
             finish_timing(timings, "offload_prepare_duration_ms")
             finish_timing(timings, "offload_io_duration_ms")
             if observation is not None:
                 observation.finish(False)
             logger.exception(
-                "UCM offload submit failed tp_rank=%d node=%d",
+                "UCM offload submit failed tp_rank=%d node=%d error=%r",
                 self._tp_rank,
                 pending.sequence,
+                exc,
             )
             pending.result = False
         else:
@@ -1323,11 +1329,12 @@ class UcmDirectLinker(UnifiedCacheLinker):
     def _poll_node_offload(self, pending: _PendingOffload) -> None:
         try:
             completed = all(self.adapter.check(t) for t in pending.tasks)
-        except BaseException:
+        except BaseException as exc:
             logger.exception(
-                "UCM offload check failed tp_rank=%d node=%d",
+                "UCM offload check failed tp_rank=%d node=%d error=%r",
                 self._tp_rank,
                 pending.sequence,
+                exc,
             )
             # An error may leave native tasks active. Wait reaps
             # every handle before tree locks are released.
@@ -1341,11 +1348,12 @@ class UcmDirectLinker(UnifiedCacheLinker):
             # Check does not consume a task handle. Wait obtains its
             # final status and releases it after Check reports done.
             self.adapter.wait(pending.tasks)
-        except BaseException:
+        except BaseException as exc:
             logger.exception(
-                "UCM offload failed tp_rank=%d node=%d",
+                "UCM offload failed tp_rank=%d node=%d error=%r",
                 self._tp_rank,
                 pending.sequence,
+                exc,
             )
             pending.result = False
         finish_timing(pending.timings, "offload_io_duration_ms")
@@ -1589,9 +1597,11 @@ class UcmLayerWiseLinker(UcmDirectLinker):
                     plan.transfers, for_io=True, lazy_addresses=True
                 )
                 plan.prepared = self.adapter.prepare_offload(transfers)
-            except Exception:
+            except Exception as exc:
                 logger.exception(
-                    "UCM layerwise address preparation failed batch=%d", work.save_index
+                    "UCM layerwise address preparation failed batch=%d error=%r",
+                    work.save_index,
+                    exc,
                 )
                 plan.prepared = {}
         if work.layer_id not in plan.prepared:
@@ -1606,19 +1616,21 @@ class UcmLayerWiseLinker(UcmDirectLinker):
             tasks, error = self.adapter.submit_prepared_offload_layer(
                 plan.prepared, work.layer_id, prerequisite_handle=handle
             )
-        except Exception:
+        except Exception as exc:
             logger.exception(
-                "UCM layerwise PUT failed batch=%d layer=%d",
+                "UCM layerwise PUT failed batch=%d layer=%d error=%r",
                 work.save_index,
                 work.layer_id,
+                exc,
             )
             self._finish_save_layer(work.save_index, False)
             return True
         if error is not None:
             logger.error(
-                "UCM layerwise PUT submit failed batch=%d layer=%d",
+                "UCM layerwise PUT submit failed batch=%d layer=%d error=%r",
                 work.save_index,
                 work.layer_id,
+                error,
                 exc_info=error,
             )
         if tasks:
@@ -1706,11 +1718,12 @@ class UcmLayerWiseLinker(UcmDirectLinker):
             work, tasks, success = item
             try:
                 self.adapter.wait(tasks)
-            except Exception:
+            except Exception as exc:
                 logger.exception(
-                    "UCM layerwise PUT wait failed batch=%d layer=%d",
+                    "UCM layerwise PUT wait failed batch=%d layer=%d error=%r",
                     work.save_index,
                     work.layer_id,
+                    exc,
                 )
                 success = False
             self._finish_save_layer(work.save_index, success)
