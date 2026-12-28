@@ -1,0 +1,14 @@
+# All engine processes must resolve this path to the same empty V2 namespace.
+enable_early_prefetch: true
+use_prefetch: true
+use_layerwise: true
+ucm_connectors:
+  - ucm_connector_name: UCMConnectorV2
+    ucm_connector_config:
+      store_pipeline: "Cache|Posix"
+      cache_buffer_capacity_gb: 1
+      cache_prefetch_window_ratio: 0.25
+      storage_backends:
+        - "./ucm-v2-cache"
+      posix_capacity_gb: 1
+      posix_io_engine: psync

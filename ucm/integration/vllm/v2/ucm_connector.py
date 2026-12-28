@@ -55,13 +55,14 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             recompute_tokens = 2 + (
                 speculative.num_speculative_tokens if speculative is not None else 0
             )
+        scheduler_cls, worker_cls = self._component_classes(vllm_config)
         self.connector_scheduler = (
-            UCMConnectorScheduler(self.context, recompute_tokens=recompute_tokens)
+            scheduler_cls(self.context, recompute_tokens=recompute_tokens)
             if role == KVConnectorRole.SCHEDULER
             else None
         )
         self.connector_worker = (
-            UCMConnectorWorker(
+            worker_cls(
                 self.context,
                 kv_cache_config,
                 num_hidden_layers=vllm_config.model_config.hf_text_config.num_hidden_layers,
@@ -69,6 +70,12 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             if role == KVConnectorRole.WORKER
             else None
         )
+
+    def _component_classes(
+        self, vllm_config: VllmConfig
+    ) -> tuple[type[UCMConnectorScheduler], type[UCMConnectorWorker]]:
+        """Select the implementations before constructing the role's Store owner."""
+        return UCMConnectorScheduler, UCMConnectorWorker
 
     @classmethod
     def supports_lookahead_block_hashes(
