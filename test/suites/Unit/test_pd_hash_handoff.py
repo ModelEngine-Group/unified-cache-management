@@ -1,4 +1,4 @@
-"""Unit tests for PD prompt hash handoff, auto ucm_dump_wa, and rolling WA pin."""
+"""Unit tests for PD prompt hash handoff, auto ucm_dump_wa, and decode WA liveness."""
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -142,7 +142,14 @@ class _FakeBlockPool:
             assert b.ref_cnt >= 0, f"double-free on block {b.block_id}"
 
 
-def _build_fawa_stub(gpu_pool=None, window_group_ids=(1,), is_kv_consumer=False):
+def _build_fawa_stub(
+    gpu_pool=None,
+    window_group_ids=(1,),
+    is_kv_consumer=False,
+    group_metas=None,
+    decode_dump_step_interval=1,
+    hash_block_size=4,
+):
     import ast
     import types
 
@@ -156,7 +163,6 @@ def _build_fawa_stub(gpu_pool=None, window_group_ids=(1,), is_kv_consumer=False)
         n for n in hma_tree.body if getattr(n, "name", None) == "UCMFAWAConnector"
     )
     hma_method_names = {
-        "_wa_tail_is_live",
         "_slice_group_block_ids",
         "_generate_dispatch_meta",
         "build_connector_meta",
@@ -234,26 +240,36 @@ def _build_fawa_stub(gpu_pool=None, window_group_ids=(1,), is_kv_consumer=False)
     hasher_cls.configure(0)
     req_hasher = hasher_cls("meta:fawa-stub")
 
+    if group_metas is None:
+        group_metas = {
+            0: SimpleNamespace(
+                group_id=0,
+                token_block_size=hash_block_size,
+                tail_blocks=1,
+                tail_tokens=hash_block_size,
+            ),
+            1: SimpleNamespace(
+                group_id=1,
+                token_block_size=hash_block_size,
+                tail_blocks=2,
+                tail_tokens=hash_block_size * 2,
+            ),
+        }
+
     stub = SimpleNamespace(
         _is_kv_consumer=is_kv_consumer,
         use_decode_offload=True,
         decode_dump_state_on_finish_only=True,
-        decode_dump_step_interval=1,
+        decode_dump_step_interval=decode_dump_step_interval,
+        _decode_dump_cooldown=0,
         wa_dump_block_wise=True,
         persist_token_threshold=0,
-        hash_block_size=4,
+        hash_block_size=hash_block_size,
         prefix_replay_tokens=0,
         fa_group_ids=[0],
         window_group_ids=list(window_group_ids),
         transient_group_ids=set(),
-        group_metas={
-            0: SimpleNamespace(
-                group_id=0, token_block_size=4, tail_blocks=1, tail_tokens=4
-            ),
-            1: SimpleNamespace(
-                group_id=1, token_block_size=4, tail_blocks=2, tail_tokens=8
-            ),
-        },
+        group_metas=group_metas,
         requests_meta={},
         _pending_async_load_dispatches={},
         _async_load_req_ids=set(),
@@ -263,22 +279,113 @@ def _build_fawa_stub(gpu_pool=None, window_group_ids=(1,), is_kv_consumer=False)
         _num_workers=1,
         _gpu_block_pool=gpu_pool,
         request_hasher=req_hasher,
-        request_block_hasher=req_hasher.make_request_block_hasher(4),
+        request_block_hasher=req_hasher.make_request_block_hasher(hash_block_size),
     )
     for name in hma_method_names | ucm_method_names:
         setattr(stub, name, types.MethodType(ns[name], stub))
     return stub, ns
 
 
-def test_swa_decode_dumps_tail_wa_alongside_fa_before_eviction():
-    stub, ns = _build_fawa_stub(gpu_pool=None, window_group_ids=(1,))
-    tokens = list(range(20))
+def test_swa_decode_dumps_tail_wa_using_resolve_block_ids():
+    pool = _FakeBlockPool(num_blocks=400)
+    # Mirror DS V4 Ascend bs=32 C4 state cache geometry (small block_size=2):
+    # under async scheduling + MTP/DSpark, computed_end easily exceeds B + 1,
+    # while SlidingWindowManager still keeps the blocks live in resolve_block_ids.
+    group_metas = {
+        0: SimpleNamespace(
+            group_id=0, token_block_size=128, tail_blocks=1, tail_tokens=128
+        ),
+        1: SimpleNamespace(
+            group_id=1, token_block_size=2, tail_blocks=2, tail_tokens=4
+        ),
+    }
+    stub, ns = _build_fawa_stub(
+        gpu_pool=pool,
+        window_group_ids=(1,),
+        group_metas=group_metas,
+        hash_block_size=128,
+    )
+    tokens = list(range(520))
     req = _make_request(
         tokens,
         request_id="req-swa",
+        num_prompt_tokens=384,
+        num_tokens=520,
+        num_computed_tokens=513,
+        status="RUNNING",
+    )
+    fa_stale = [1, 2, 3, 4, 5]
+    wa_stale = list(range(10, 270))
+    wa_live = [0] * 250 + [300 + i for i in range(20)]
+    meta = ns["FAWARequestMeta"](
+        ucm_block_ids=stub.request_block_hasher(req),
+        hbm_hit_block_num=3,
+        total_hit_block_num=3,
+        num_token_ids=384,
+        vllm_block_ids=(fa_stale, wa_stale),
+        token_processed=513,
+        request=req,
+        next_dump_block=3,
+        dump_wa=True,
+        last_wa_dump_block=3,
+    )
+    stub.requests_meta["req-swa"] = meta
+    resolved_calls = []
+
+    def resolve_block_ids(rid):
+        resolved_calls.append(rid)
+        return (fa_stale, wa_live)
+
+    output = SimpleNamespace(
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=["req-swa"],
+            new_block_ids=[None],
+            resumed_req_ids=set(),
+            num_computed_tokens=[513],
+        ),
+        num_scheduled_tokens={"req-swa": 5},
+        finished_req_ids=set(),
+        kv_connector_block_state=SimpleNamespace(resolve_block_ids=resolve_block_ids),
+    )
+    conn_meta = stub.build_connector_meta(output)
+    dispatch = conn_meta.request_meta["req-swa"]
+    assert resolved_calls == ["req-swa"]
+    assert dispatch.dump_wa is True
+    assert dispatch.dump_wa_tail_only is True
+    assert dispatch.dump_hash_end == 4
+    # Token 511 -> block index 255; tail_blocks=2 -> indices [254, 255].
+    expected_wa = wa_live[254:256]
+    assert dispatch.dump_vllm_block_ids[1] == expected_wa
+    assert conn_meta.dump_batch_id is not None
+    assert [
+        b.block_id for b in stub._pinned_dump_batches[conn_meta.dump_batch_id][0]
+    ] == expected_wa
+    assert all(pool.blocks[bid].ref_cnt == 2 for bid in expected_wa)
+    assert meta.last_wa_dump_block == 4
+
+    # When request finishes later with those WA blocks evicted to 0, block 4's WA
+    # was already dumped so request_finished_all_groups does not queue a
+    # duplicate final dump (delay_free is True only for the in-flight async dump).
+    meta.token_processed = 520
+    delay_free, _ = stub.request_finished_all_groups(
+        req, (fa_stale, [0] * len(wa_live))
+    )
+    assert delay_free is True
+    assert not getattr(stub, "_pending_final_dump_dispatches", None)
+
+
+def test_swa_decode_skips_evicted_or_unresolved_wa_blocks():
+    pool = _FakeBlockPool()
+    stub, ns = _build_fawa_stub(gpu_pool=pool, window_group_ids=(1,))
+    tokens = list(range(20))
+    req = _make_request(
+        tokens,
+        request_id="req-evicted",
         num_prompt_tokens=12,
         num_tokens=20,
-        num_computed_tokens=19,
+        num_computed_tokens=16,
         status="RUNNING",
     )
     meta = ns["FAWARequestMeta"](
@@ -287,36 +394,198 @@ def test_swa_decode_dumps_tail_wa_alongside_fa_before_eviction():
         total_hit_block_num=3,
         num_token_ids=12,
         vllm_block_ids=([1, 2, 3, 4], [10, 11, 12, 13]),
-        token_processed=12,
+        token_processed=16,
         request=req,
         next_dump_block=3,
         dump_wa=True,
         last_wa_dump_block=3,
     )
-    stub.requests_meta["req-swa"] = meta
-
-    # Decode step completes block 4 (computed_end_token=16 < 4*4 + 4 - 1 = 19):
-    # dumps one WA tail alongside FA while the sliding window is still live.
-    dispatch = stub._generate_dispatch_meta(
-        meta,
-        new_tokens=4,
-        new_vllm_block_ids=([], []),
-        need_load=False,
-        computed_tokens=12,
+    stub.requests_meta["req-evicted"] = meta
+    evicted_output = SimpleNamespace(
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=["req-evicted"],
+            new_block_ids=[None],
+            resumed_req_ids=set(),
+            num_computed_tokens=[16],
+        ),
+        num_scheduled_tokens={"req-evicted": 1},
+        finished_req_ids=set(),
+        kv_connector_block_state=SimpleNamespace(
+            resolve_block_ids=lambda _rid: ([1, 2, 3, 4], [0, 0, 0, 13])
+        ),
     )
+    evicted_meta = stub.build_connector_meta(evicted_output)
+    dispatch = evicted_meta.request_meta["req-evicted"]
+    assert dispatch.dump_keys == [meta.ucm_block_ids[3]]
+    assert dispatch.dump_wa is False
+    assert dispatch.dump_vllm_block_ids[1] == []
+    assert evicted_meta.dump_batch_id is None
+    assert meta.last_wa_dump_block == 3
+
+    # Missing resolve_block_ids must fail closed instead of reading stale req_meta ids.
+    meta.next_dump_block = 3
+    meta.token_processed = 16
+    no_state_output = SimpleNamespace(
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=["req-evicted"],
+            new_block_ids=[None],
+            resumed_req_ids=set(),
+            num_computed_tokens=[16],
+        ),
+        num_scheduled_tokens={"req-evicted": 1},
+        finished_req_ids=set(),
+        kv_connector_block_state=None,
+    )
+    no_state_meta = stub.build_connector_meta(no_state_output)
+    dispatch_no_state = no_state_meta.request_meta["req-evicted"]
+    assert dispatch_no_state.dump_wa is False
+    assert dispatch_no_state.dump_vllm_block_ids[1] == []
+    assert no_state_meta.dump_batch_id is None
+    assert meta.last_wa_dump_block == 3
+
+
+def test_swa_decode_wa_not_deferred_by_cooldown():
+    pool = _FakeBlockPool()
+    stub, ns = _build_fawa_stub(
+        gpu_pool=pool, window_group_ids=(1,), decode_dump_step_interval=8
+    )
+    stub._decode_dump_cooldown = 5
+    tokens = list(range(20))
+    req_wa = _make_request(
+        tokens,
+        request_id="req-wa",
+        num_prompt_tokens=12,
+        num_tokens=20,
+        num_computed_tokens=16,
+        status="RUNNING",
+    )
+    req_fa_only = _make_request(
+        tokens,
+        request_id="req-fa",
+        num_prompt_tokens=12,
+        num_tokens=20,
+        num_computed_tokens=16,
+        status="RUNNING",
+    )
+    hashes = stub.request_block_hasher(req_wa)
+    stub.requests_meta["req-wa"] = ns["FAWARequestMeta"](
+        ucm_block_ids=list(hashes),
+        hbm_hit_block_num=3,
+        total_hit_block_num=3,
+        num_token_ids=12,
+        vllm_block_ids=([1, 2, 3, 4], [10, 11, 12, 13]),
+        token_processed=16,
+        request=req_wa,
+        next_dump_block=3,
+        dump_wa=True,
+        last_wa_dump_block=3,
+    )
+    stub.requests_meta["req-fa"] = ns["FAWARequestMeta"](
+        ucm_block_ids=list(hashes),
+        hbm_hit_block_num=3,
+        total_hit_block_num=3,
+        num_token_ids=12,
+        vllm_block_ids=([21, 22, 23, 24], [30, 31, 32, 33]),
+        token_processed=16,
+        request=req_fa_only,
+        next_dump_block=3,
+        dump_wa=False,
+        last_wa_dump_block=3,
+    )
+    output = SimpleNamespace(
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=["req-wa", "req-fa"],
+            new_block_ids=[None, None],
+            resumed_req_ids=set(),
+            num_computed_tokens=[16, 16],
+        ),
+        num_scheduled_tokens={"req-wa": 1, "req-fa": 1},
+        finished_req_ids=set(),
+        kv_connector_block_state=SimpleNamespace(
+            resolve_block_ids=lambda rid: (
+                ([1, 2, 3, 4], [0, 0, 12, 13])
+                if rid == "req-wa"
+                else ([21, 22, 23, 24], [0, 0, 32, 33])
+            )
+        ),
+    )
+    conn_meta = stub.build_connector_meta(output)
+    assert "req-wa" in conn_meta.request_meta
+    assert conn_meta.request_meta["req-wa"].dump_wa is True
+    assert conn_meta.request_meta["req-wa"].dump_vllm_block_ids[1] == [12, 13]
+    # FA-only request stays deferred during cooldown.
+    assert "req-fa" not in conn_meta.request_meta
+
+
+def test_zero_tail_window_group_does_not_suppress_live_wa_group():
+    pool = _FakeBlockPool()
+    group_metas = {
+        0: SimpleNamespace(
+            group_id=0, token_block_size=4, tail_blocks=1, tail_tokens=4
+        ),
+        1: SimpleNamespace(
+            group_id=1, token_block_size=4, tail_blocks=2, tail_tokens=8
+        ),
+        2: SimpleNamespace(
+            group_id=2, token_block_size=4, tail_blocks=1, tail_tokens=0
+        ),
+    }
+    stub, ns = _build_fawa_stub(
+        gpu_pool=pool, window_group_ids=(1, 2), group_metas=group_metas
+    )
+    tokens = list(range(20))
+    req = _make_request(
+        tokens,
+        request_id="req-c128",
+        num_prompt_tokens=12,
+        num_tokens=20,
+        num_computed_tokens=16,
+        status="RUNNING",
+    )
+    meta = ns["FAWARequestMeta"](
+        ucm_block_ids=stub.request_block_hasher(req),
+        hbm_hit_block_num=3,
+        total_hit_block_num=3,
+        num_token_ids=12,
+        vllm_block_ids=([1, 2, 3, 4], [10, 11, 12, 13], [0, 0, 0, 0]),
+        token_processed=16,
+        request=req,
+        next_dump_block=3,
+        dump_wa=True,
+        last_wa_dump_block=3,
+    )
+    stub.requests_meta["req-c128"] = meta
+    output = SimpleNamespace(
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=["req-c128"],
+            new_block_ids=[None],
+            resumed_req_ids=set(),
+            num_computed_tokens=[16],
+        ),
+        num_scheduled_tokens={"req-c128": 1},
+        finished_req_ids=set(),
+        kv_connector_block_state=SimpleNamespace(
+            resolve_block_ids=lambda _rid: (
+                [1, 2, 3, 4],
+                [0, 0, 12, 13],
+                [0, 0, 0, 0],
+            )
+        ),
+    )
+    conn_meta = stub.build_connector_meta(output)
+    dispatch = conn_meta.request_meta["req-c128"]
     assert dispatch.dump_wa is True
-    assert dispatch.dump_wa_tail_only is True
-    assert dispatch.dump_hash_end == 4
     assert dispatch.dump_vllm_block_ids[1] == [12, 13]
+    assert dispatch.dump_vllm_block_ids[2] == []
     assert meta.last_wa_dump_block == 4
-
-    # When request finishes at token 19 with block 12 evicted to 0, block 4's WA
-    # was already dumped so request_finished_all_groups does not duplicate or fail.
-    meta.token_processed = 19
-    delay_free, _ = stub.request_finished_all_groups(
-        req, ([1, 2, 3, 4, 5], [0, 0, 0, 13, 14])
-    )
-    assert delay_free is False
 
 
 def test_auto_ucm_dump_wa_handoff_from_p_to_d():
