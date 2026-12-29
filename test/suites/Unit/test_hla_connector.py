@@ -1359,6 +1359,9 @@ def state_connector(hla):
             ),
         ],
         compute_mamba_align_state_hash=MagicMock(return_value=b"checkpoint"),
+        primary_hash_available=lambda seq_len, ids: (
+            seq_len > 0 and seq_len % 4 == 0 and 0 <= seq_len // 4 - 1 < len(ids[0])
+        ),
     )
     connector._pending_async_load_dispatches = {}
     connector._async_load_req_ids = set()
@@ -1430,7 +1433,7 @@ def test_state_restore_without_checkpoint_slot_appends_nothing(
         state_connector.group_manager.compute_mamba_align_state_hash.return_value = None
     req_meta = hla.HLARequestMeta(
         group_vllm_block_ids=[[], tables[failure]],
-        group_ucm_block_ids=[[], []],
+        group_ucm_block_ids=[[b"a", b"b"], []],
     )
     keys, blocks, groups = [b"existing"], [7], [0]
     state_connector._append_mamba_align_state_block(
@@ -1438,6 +1441,22 @@ def test_state_restore_without_checkpoint_slot_appends_nothing(
     )
     assert (keys, blocks, groups) == ([b"existing"], [7], [0])
     assert hla.logger.error.called
+
+
+def test_state_restore_without_primary_hash_is_silent(hla, state_connector):
+    # A boundary in the request's lookahead tail has no primary hash yet and
+    # no reproducible key, so it is skipped without an error.
+    state_connector.group_manager.compute_mamba_align_state_hash.return_value = None
+    req_meta = hla.HLARequestMeta(
+        group_vllm_block_ids=[[], [21, 22, 23]],
+        group_ucm_block_ids=[[], []],
+    )
+    keys, blocks, groups = [b"existing"], [7], [0]
+    state_connector._append_mamba_align_state_block(
+        keys, blocks, groups, req_meta, "req", 1, 8, "load", 1
+    )
+    assert (keys, blocks, groups) == ([b"existing"], [7], [0])
+    assert not hla.logger.error.called
 
 
 def test_state_restore_tolerates_missing_running_slot(hla, state_connector):
@@ -5069,7 +5088,8 @@ def test_decode_offload_disabled_skips_decode_dumps(hla):
     )
     assert res.decode_state_dumps == 0
     assert res.final_state_dumps == 0
-    assert res.hit_blocks == 0
+    # The prompt boundary state dumped at the prefill step is reusable.
+    assert res.hit_blocks == 1
 
 
 @pytest.mark.parametrize(

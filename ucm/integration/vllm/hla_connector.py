@@ -901,6 +901,16 @@ class KVCacheGroupManager:
             )
         return partial_hashes
 
+    def primary_hash_available(
+        self, seq_len: int, group_block_ids: list[list[bytes]]
+    ) -> bool:
+        """Whether the primary block ending at ``seq_len`` has a hash yet."""
+        if seq_len <= 0 or seq_len % self.lcm_block_size != 0:
+            return False
+        primary = self.full_attn_groups[0]
+        prefix_idx = seq_len // primary.block_size - 1
+        return 0 <= prefix_idx < len(group_block_ids[primary.group_id])
+
     def compute_mamba_align_state_hash_at_boundary(
         self,
         group: GroupInfo,
@@ -936,20 +946,12 @@ class KVCacheGroupManager:
             return None
         primary = self.full_attn_groups[0]
         prefix_idx = seq_len // primary.block_size - 1
-        if prefix_idx < 0:
+        primary_ids = group_block_ids[primary.group_id]
+        if prefix_idx < 0 or prefix_idx >= len(primary_ids):
+            # The block ending at seq_len needs lookahead tokens this request
+            # does not have, so it has no reproducible key. Skip by design.
             return None
-        try:
-            prefix_hash = group_block_ids[primary.group_id][prefix_idx]
-        except IndexError:
-            logger.error(
-                "mamba-align state hash missing primary prefix hash: "
-                f"group_id={group.group_id}, seq_len={seq_len}, "
-                f"primary_group_id={primary.group_id}, "
-                f"prefix_idx={prefix_idx}, "
-                f"num_primary_hashes="
-                f"{len(group_block_ids[primary.group_id])}"
-            )
-            return None
+        prefix_hash = primary_ids[prefix_idx]
         if not prefix_hash:
             return None
         return self.request_hasher(
@@ -3321,6 +3323,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 group, seq_len, req_meta.group_ucm_block_ids
             )
         if ucm_block_id is None:
+            if not self.group_manager.primary_hash_available(
+                seq_len, req_meta.group_ucm_block_ids
+            ):
+                return  # lookahead tail: no reproducible key yet
             logger.error(
                 "HLA mamba-align state hash missing: "
                 f"request_id={request_id}, group_id={gid}, reason={reason}, "
@@ -3390,6 +3396,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         request_id: str = "",
         incoming_block_ids_are_full: bool = False,
         use_boundary_state_offloads: bool = False,
+        engine_offered_boundaries: frozenset[tuple[int, int]] = frozenset(),
         computed_tokens: Optional[int] = None,
     ) -> HLARequestDispatchMeta:
         """Build a flat (ucm, vllm) block id pair list across all groups."""
@@ -3664,16 +3671,18 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 dump_tok_end,
             )
             dump_full_attn_count = len(dump_ucm_block_ids) if self.is_mla else 0
-            # Legacy Mamba and PLE state only when this step ends exactly on
-            # an LCM boundary. The state at last_lcm_b is then the running
-            # state. A step that merely crosses a boundary leaves that slot
-            # overwritten by the partial block, so it is not dumped.
+            # The state at last_lcm_b is the running state only when this step
+            # ends exactly on an LCM boundary. Engine boundary_state_offloads
+            # cover just the retained replay boundaries, so mamba-align groups
+            # are dumped here too, except where the engine offers the boundary.
             if dump_tok_end == last_lcm_b and last_lcm_b >= first_lcm_b:
                 for gid, group in enumerate(groups_by_id):
                     if not group.is_state_hash:
                         continue
-                    if use_boundary_state_offloads and group.is_mamba_align:
+                    if last_lcm_b <= req_meta.last_dumped_state_boundary.get(gid, 0):
                         continue
+                    if (gid, last_lcm_b) in engine_offered_boundaries:
+                        continue  # the engine's own checkpoint block wins
                     before_len = len(dump_ucm_block_ids)
                     self._append_mamba_align_state_block(
                         dump_ucm_block_ids,
@@ -3717,6 +3726,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         resolve_block_ids = getattr(block_state, "resolve_block_ids", None)
         use_boundary_state_offloads = boundary_offloads is not None
         self._use_boundary_state_offloads = use_boundary_state_offloads
+        offered_boundaries = {
+            req_id: frozenset((gid, boundary) for gid, _block_id, boundary in offers)
+            for req_id, offers in (boundary_offloads or {}).items()
+        }
 
         preempted_req_ids, resumed_req_ids = self._record_meta_preemptions(
             scheduler_output
@@ -3743,6 +3756,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 request_id=request_id,
                 incoming_block_ids_are_full=True,
                 use_boundary_state_offloads=use_boundary_state_offloads,
+                engine_offered_boundaries=offered_boundaries.get(
+                    request_id, frozenset()
+                ),
                 computed_tokens=getattr(request, "num_computed_tokens", None),
             )
             if (
@@ -3869,6 +3885,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 request_id=request_id,
                 incoming_block_ids_are_full=incoming_block_ids_are_full,
                 use_boundary_state_offloads=use_boundary_state_offloads,
+                engine_offered_boundaries=offered_boundaries.get(
+                    request_id, frozenset()
+                ),
                 computed_tokens=computed,
             )
             if (
