@@ -200,8 +200,7 @@ def make_hla_scheduler(
         ]
     elif pcp_world_size > 1:
         connector._other_rank_hashers = [
-            RequestHasher(f"pcp={pcp_rank}")
-            for pcp_rank in range(1, pcp_world_size)
+            RequestHasher(f"pcp={pcp_rank}") for pcp_rank in range(1, pcp_world_size)
         ]
     else:
         connector._other_rank_hashers = []
@@ -569,9 +568,7 @@ def test_hla_pp_records_stage_scoped_lookup_keys():
 
 
 def test_hla_tp1_pcp_records_other_pcp_rank_state_keys():
-    connector = make_hla_scheduler(
-        is_mla=True, tp_size=1, pcp_world_size=2
-    )
+    connector = make_hla_scheduler(is_mla=True, tp_size=1, pcp_world_size=2)
     pcp1 = connector._other_rank_hashers[0]
     _record_hla_dump_keys(connector, "req-a", [b"fa-key", b"state-key"], 1, [0, 1])
     recorded_keys = {key for _, key in connector._step_dump_keys["req-a"]}
@@ -582,9 +579,7 @@ def test_hla_tp1_pcp_records_other_pcp_rank_state_keys():
 
 
 def test_hla_tp1_pcp_pp_records_stage_scoped_pcp_state_keys():
-    connector = make_hla_scheduler(
-        is_mla=True, tp_size=1, pcp_world_size=2, pp_size=2
-    )
+    connector = make_hla_scheduler(is_mla=True, tp_size=1, pcp_world_size=2, pp_size=2)
     pcp1 = RequestHasher("pcp=1")
     stage1 = connector._stage_hashers[1]
     _record_hla_dump_keys(connector, "req-a", [b"fa-key", b"state-key"], 1, [0, 1])
@@ -794,9 +789,7 @@ def test_missing_recorded_dump_keys_are_not_invented():
 
 
 def test_later_lookup_misses_masked_dump_key_even_if_store_hits():
-    manager = RankConsistencyManager(
-        is_scheduler=True, use_consistency_manager=False
-    )
+    manager = RankConsistencyManager(is_scheduler=True, use_consistency_manager=False)
     failed = FailedDumpKeySet(capacity=8)
     failed.add("bad", [("0", b"b7")])
     manager.bind_failed_dump_keys(failed)
@@ -808,9 +801,7 @@ def test_later_lookup_misses_masked_dump_key_even_if_store_hits():
 
 def test_fawa_reverse_lookup_skips_masked_dump_key():
     connector = make_fawa_scheduler(is_mla=True, tp_size=2)
-    manager = RankConsistencyManager(
-        is_scheduler=True, use_consistency_manager=False
-    )
+    manager = RankConsistencyManager(is_scheduler=True, use_consistency_manager=False)
     failed = FailedDumpKeySet(capacity=8)
     failed.add("bad", [("shared", b"b7")])
     manager.bind_failed_dump_keys(failed)
@@ -836,9 +827,7 @@ def test_fawa_reverse_lookup_skips_masked_dump_key():
         b"b6",
         b"b7",
     ]
-    assert connector.wa_store.lookup_on_reverse.call_args_list[1].args[0] == [
-        b"b6"
-    ]
+    assert connector.wa_store.lookup_on_reverse.call_args_list[1].args[0] == [b"b6"]
 
     connector.fa_store = Mock()
     connector.wa_store = Mock()
@@ -883,9 +872,7 @@ def test_pp_lookup_uses_filtered_stage_lookup():
 
 def test_hla_lookup_all_hides_masked_state_key():
     connector = make_hla_scheduler(is_mla=True, tp_size=2)
-    manager = RankConsistencyManager(
-        is_scheduler=True, use_consistency_manager=False
-    )
+    manager = RankConsistencyManager(is_scheduler=True, use_consistency_manager=False)
     failed = FailedDumpKeySet(capacity=8)
     failed.add("bad", [("shared", b"fa7"), ("0", b"state")])
     manager.bind_failed_dump_keys(failed)
@@ -901,9 +888,7 @@ def test_hla_lookup_all_hides_masked_state_key():
         state_hits = lookup_all([b"state"])
         return fa_hit, state_hits
 
-    connector.group_manager = NS(
-        lookup_external_hit_tokens=lookup_external_hit_tokens
-    )
+    connector.group_manager = NS(lookup_external_hit_tokens=lookup_external_hit_tokens)
     fa_hit, state_hits = connector._lookup_all_stages(
         0, [[b"fa6", b"fa7"], [b"state"]], "req-a"
     )

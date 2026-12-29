@@ -2878,9 +2878,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
     def _hla_fa_keys_are_shared(self) -> bool:
         # MLA latent is TP-replicated. TP=1 full attention, including PCP
         # gathered GQA, keeps the Scheduler key. TP>1 non-MLA FA is per-rank.
-        return bool(getattr(self, "is_mla", False)) or int(
-            getattr(self, "tp_size", 1) or 1
-        ) == 1
+        return (
+            bool(getattr(self, "is_mla", False))
+            or int(getattr(self, "tp_size", 1) or 1) == 1
+        )
 
     def _hla_stage_dump_keys(self, stage: int, keys: list[bytes]) -> list[bytes]:
         hasher = (getattr(self, "_stage_hashers", None) or {}).get(stage)
@@ -2941,9 +2942,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     add(str(rank), hasher(key))
 
         for stage in range(pp_size):
-            stage_fa = self._hla_dcp_fa_keys(
-                self._hla_stage_dump_keys(stage, fa_keys)
-            )
+            stage_fa = self._hla_dcp_fa_keys(self._hla_stage_dump_keys(stage, fa_keys))
             stage_state = self._hla_stage_dump_keys(stage, state_keys)
             if fa_shared:
                 for key in stage_fa:
