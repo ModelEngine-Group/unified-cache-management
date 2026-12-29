@@ -389,6 +389,8 @@ def test_fawa_preempted_request_finished_before_next_schedule(owns_dump):
         _async_load_req_ids=set(),
         _async_dump_req_ids={"aborted"},
         _gpu_block_pool=None,
+        _begin_step_dump_keys=lambda: None,
+        _record_step_dump_keys=lambda *_args, **_kwargs: None,
     )
     for name in (
         "request_finished",
@@ -479,6 +481,8 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
         _async_load_req_ids={"resumed"},
         _async_dump_req_ids=set(old_dump_ids),
         _gpu_block_pool=None,
+        _begin_step_dump_keys=lambda: None,
+        _record_step_dump_keys=lambda *_args, **_kwargs: None,
     )
     for name in (
         "request_finished",
