@@ -283,7 +283,7 @@ docker run --rm -it \
 
 ## 3. 配置 UCM
 
-<div class="ucm-variant" data-device="a2" markdown>
+<div class="ucm-variant" data-device="a2" data-version="0.30.0,0.32.0rc1,0.34.0rc1" markdown>
 
 在**容器内**执行，按所选 Connector 版本创建 UCM 配置文件：
 
@@ -320,6 +320,33 @@ docker run --rm -it \
 - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
 - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB）；预计 KV 缓存用量达到约 70% 时开始垃圾回收。
 - `posix_io_engine: "psync"` 使用同步 I/O。Connector v1 通过 `posix_data_trans_concurrency: 32` 限制并发 Posix 传输任务；Connector v2 通过 `cache_buffer_capacity_gb: 128` 配置主机内存缓存容量（GiB）。
+
+参数定义见[配置参数](../../../../reference/config-parameters.md)。
+
+</div>
+
+<div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
+
+在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`（请按实际存储卷容量调整 `posix_capacity_gb`）：
+
+```bash
+cat > /workspace/ucm_config_example.yaml <<'EOF'
+ucm_connectors:
+  - ucm_connector_name: "UcmPipelineStore"
+    ucm_connector_config:
+      store_pipeline: "Cache|Posix"
+      storage_backends: "/data/ucm/cache"
+      posix_capacity_gb: 1024
+      posix_io_engine: "psync"
+      posix_data_trans_concurrency: 32
+enable_metrics: true
+use_layerwise: false
+EOF
+```
+
+- `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
+- `posix_capacity_gb` 设置 UCM 可使用的文件系统容量（GiB），应小于实际可用存储空间（例如 2 TiB 卷设为 `1024`）。
+- `use_layerwise: false` 为 DeepSeek V4 的推荐配置，`enable_metrics: true` 开启 `/metrics` 指标暴露。
 
 参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
@@ -873,6 +900,69 @@ vllm serve "$MODEL_PATH" \
     }'
 ```
 
+### 4.2 单机部署（W8A8，TP8）
+
+在**容器内**执行：
+
+```bash
+export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-w8a8
+export OMP_NUM_THREADS=10
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_BUFFSIZE=1024
+export TASK_QUEUE_ENABLE=1
+export HCCL_OP_EXPANSION_MODE=AIV
+export ENABLE_UCM_PATCH=1
+export UCM_LOG_PATH=/data/ucm/log
+export UC_LOGGER_LEVEL=info
+export VLLM_RPC_TIMEOUT=3600000
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+export HCCL_EXEC_TIMEOUT=3600
+export HCCL_CONNECT_TIMEOUT=1200
+export VLLM_ENGINE_READY_TIMEOUT_S=3600
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+
+vllm serve "$MODEL_PATH" \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --max-model-len 800000 \
+    --max-num-batched-tokens 8192 \
+    --served-model-name dsv4 \
+    --gpu-memory-utilization 0.95 \
+    --max-num-seqs 32 \
+    --data-parallel-size 1 \
+    --tensor-parallel-size 8 \
+    --enable-expert-parallel \
+    --tokenizer-mode deepseek_v4 \
+    --tool-call-parser deepseek_v4 \
+    --enable-auto-tool-choice \
+    --reasoning-parser deepseek_v4 \
+    --no-disable-hybrid-kv-cache-manager \
+    --model-loader-extra-config='{"enable_multithread_load": true, "num_threads": 128}' \
+    --quantization ascend \
+    --block-size 128 \
+    --attention_config.indexer_kv_dtype int8 \
+    --speculative-config '{"method": "dspark", "num_speculative_tokens": 7, "enforce_eager": true}' \
+    --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+    --enable-prefix-caching \
+    --kv-transfer-config '{
+        "kv_connector": "UCMConnector",
+        "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
+        }
+    }'
+```
+
+`--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+
+| 字段 | 作用 |
+| --- | --- |
+| `kv_connector` | 选择 `UCMConnector`。 |
+| `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+| `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+| `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+
 </div>
 
 <div class="ucm-variant" data-device="a3" markdown>
@@ -1368,10 +1458,10 @@ curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
 
 <div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
 
-使用 vLLM-Ascend 0.35.0rc1 单机部署的端口 10045：
+按你实际启动的部署方式选择端口：4.1 使用端口 `10045`，4.2 使用端口 `8000`：
 
 ```bash
-export SERVICE_URL="http://<HOST>:10045"
+export SERVICE_URL="http://<HOST>:<PORT>"
 
 curl --fail "$SERVICE_URL/health"
 curl --fail "$SERVICE_URL/v1/models"
@@ -1391,7 +1481,7 @@ curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
     }'
 ```
 
-预期返回 HTTP 200，模型列表包含 `dsv4`，Chat Completions 响应包含 `choices` 字段。
+预期返回 HTTP 200，模型列表包含 `dsv4`，Chat Completions 响应包含 `choices` 字段。可按[验证外部缓存](../../../observability/verify-cache.md)检查 UCM 命中。
 
 </div>
 
