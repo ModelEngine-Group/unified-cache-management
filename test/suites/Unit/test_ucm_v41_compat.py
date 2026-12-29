@@ -35,6 +35,7 @@ def _load_hash_helpers():
         (HASHER_PATH, "RequestHasher"),
         (UCM_PATH, "_get_sparse_c8_flags"),
         (UCM_PATH, "build_kv_hash_meta"),
+        (HMA_PATH, "_get_compress_ratios"),
         (HMA_PATH, "_build_v41_hash_meta"),
     ):
         tree = ast.parse(path.read_text(encoding="utf-8-sig"))
@@ -69,6 +70,7 @@ def _load_hma_methods(names):
         for n in tree.body
         if getattr(n, "name", None)
         in (
+            "_get_compress_ratios",
             "_v41_whole_page_sizes",
             "_ascend_v41_whole_page_sizes",
             "select_transfer_views",
