@@ -1852,15 +1852,17 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     def _merge_dump_key_step_id(self, other: "UCMWorkerMetadata") -> None:
         other_id = int(getattr(other, "dump_key_step_id", 0) or 0)
         self_id = int(getattr(self, "dump_key_step_id", 0) or 0)
+        present_ids = [step_id for step_id in (self_id, other_id) if step_id]
+        if not present_ids:
+            return
+        kept_id = min(present_ids)
         if self_id and other_id and self_id != other_id:
             logger.warning(
                 "Mismatched dump_key_step_id across ranks: kept=%s other=%s",
-                self_id,
-                other_id,
+                kept_id,
+                other_id if kept_id == self_id else self_id,
             )
-            return
-        if not self_id and other_id:
-            self.dump_key_step_id = other_id
+        self.dump_key_step_id = kept_id
 
     def aggregate(self, other: Any) -> Any:
         assert isinstance(other, UCMWorkerMetadata)
@@ -2254,14 +2256,31 @@ class UCMDirectConnector(KVConnectorBase_V1):
         # including DCP shards already present in the Scheduler key list.
         return [("0", key) for key in dump_keys]
 
-    def _begin_step_dump_keys(self) -> int:
+    def _prepare_step_dump_keys(self) -> None:
+        self._step_dump_keys = {}
+
+    def _commit_step_dump_keys(self) -> int:
+        recorded = getattr(self, "_step_dump_keys", None)
+        if not recorded:
+            self._step_dump_keys = {}
+            return 0
         pending = getattr(self, "_pending_step_dump_keys", None)
         if not isinstance(pending, dict):
             pending = self._pending_step_dump_keys = {}
         step_id = int(getattr(self, "_dump_key_step_seq", 0)) + 1
         self._dump_key_step_seq = step_id
         self._current_dump_key_step_id = step_id
-        self._step_dump_keys = {}
+        pending[step_id] = recorded
+        return step_id
+
+    def _begin_step_dump_keys(self) -> int:
+        self._prepare_step_dump_keys()
+        pending = getattr(self, "_pending_step_dump_keys", None)
+        if not isinstance(pending, dict):
+            pending = self._pending_step_dump_keys = {}
+        step_id = int(getattr(self, "_dump_key_step_seq", 0)) + 1
+        self._dump_key_step_seq = step_id
+        self._current_dump_key_step_id = step_id
         pending[step_id] = self._step_dump_keys
         return step_id
 
@@ -3350,10 +3369,11 @@ class UCMDirectConnector(KVConnectorBase_V1):
             ),
         )
 
-        step_id = self._begin_step_dump_keys()
+        self._prepare_step_dump_keys()
         for request_id, dispatch in requests_dispatch_meta.items():
             if self._should_record_step_dump_keys(request_id, dispatch):
                 self._record_step_dump_keys(request_id, dispatch.dump_block_ids[0])
+        step_id = self._commit_step_dump_keys()
 
         return UCMConnectorMetadata(
             requests_dispatch_meta, preempted_req_ids, step_id=step_id

@@ -48,6 +48,8 @@ def connector(layerwise=False):
         "_clear_load_failure",
         "_expand_dump_keys_for_all_ranks",
         "_begin_step_dump_keys",
+        "_prepare_step_dump_keys",
+        "_commit_step_dump_keys",
         "_dispatch_dump_keys",
         "_dispatch_has_load",
         "_should_record_step_dump_keys",

@@ -2802,10 +2802,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 for block_id in group_block_ids
             )
             dump_batch_id = self._pin_dump_blocks(window_block_ids)
-        step_id = self._begin_step_dump_keys()
+        self._prepare_step_dump_keys()
         for request_id, dispatch in requests_dispatch_meta.items():
             if self._should_record_step_dump_keys(request_id, dispatch):
                 self._record_step_dump_keys(request_id, dispatch.dump_keys)
+        step_id = self._commit_step_dump_keys()
         return UCMFAWAConnectorMetadata(
             requests_dispatch_meta,
             preempted_req_ids,

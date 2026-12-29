@@ -63,6 +63,8 @@ def _direct_connector_cls():
             {
                 "_expand_dump_keys_for_all_ranks",
                 "_begin_step_dump_keys",
+                "_prepare_step_dump_keys",
+                "_commit_step_dump_keys",
                 "_step_dump_key_maps_for_mask",
                 "_retire_step_dump_keys",
                 "_record_step_dump_keys",
@@ -124,14 +126,10 @@ def _hla_connector_cls(direct_cls):
             {
                 "_stage_ids",
                 "_expand_dump_keys_for_all_ranks",
-                "_record_step_dump_keys",
                 "_split_hla_dump_keys",
                 "_hla_fa_keys_are_shared",
                 "_hla_stage_dump_keys",
-                "_hla_dcp_fa_keys",
-                "_hla_rank_hashers_for_stage",
                 "_refresh_hla_state_group_ids",
-                "_ensure_hla_dcp_shard_hashers",
                 "_lookup_all_stages",
             },
             bases=(direct_cls,),
@@ -1314,10 +1312,63 @@ def test_hla_split_uses_group_manager_state_groups_after_pp_handshake():
     assert state_keys == [b"state"]
 
 
-def test_hla_dcp_fa_keys_reuse_cached_hashers():
-    connector = make_hla_scheduler(is_mla=True, tp_size=1, dcp_world_size=2)
-    connector._ensure_hla_dcp_shard_hashers()
-    first = connector._hla_dcp_fa_keys([b"fa"])
-    second = connector._hla_dcp_fa_keys([b"fa"])
-    assert first == second
-    assert 1 in connector._dcp_shard_hashers
+def _worker_metadata_cls():
+    try:
+        from ucm.integration.vllm.ucm_connector import UCMWorkerMetadata
+
+        return UCMWorkerMetadata
+    except ModuleNotFoundError:
+        return _load_class_methods(
+            "UCMWorkerMetadata",
+            {"_merge_dump_key_step_id", "aggregate"},
+        )
+
+
+def test_commit_step_dump_keys_returns_zero_when_nothing_recorded():
+    connector = make_direct_scheduler(is_mla=False, tp_size=2)
+    connector._pending_step_dump_keys = {}
+    connector._prepare_step_dump_keys()
+    dispatch = NS(load_block_ids=([], []), dump_block_ids=([b"decode"], [1]))
+    if connector._should_record_step_dump_keys("req-a", dispatch):
+        connector._record_step_dump_keys("req-a", dispatch.dump_block_ids[0])
+    step_id = connector._commit_step_dump_keys()
+    assert step_id == 0
+    assert connector._pending_step_dump_keys == {}
+    assert connector._step_dump_keys == {}
+
+
+def test_commit_step_dump_keys_assigns_id_when_load_dump_recorded():
+    connector = make_direct_scheduler(is_mla=False, tp_size=2)
+    connector._pending_step_dump_keys = {}
+    connector._prepare_step_dump_keys()
+    dispatch = NS(load_block_ids=([b"load"], [1]), dump_block_ids=([b"dump"], [2]))
+    if connector._should_record_step_dump_keys("req-a", dispatch):
+        connector._record_step_dump_keys("req-a", dispatch.dump_block_ids[0])
+    step_id = connector._commit_step_dump_keys()
+    assert step_id == 1
+    assert connector._pending_step_dump_keys[step_id] is connector._step_dump_keys
+    assert connector._step_dump_keys["req-a"]["dump_keys"] == [b"dump"]
+
+
+def test_merge_dump_key_step_id_keeps_smaller_nonzero_id():
+    meta_cls = _worker_metadata_cls()
+    current = meta_cls()
+    current.is_mla = True
+    current.dump_key_step_id = 6
+    other = meta_cls()
+    other.is_mla = True
+    other.dump_key_step_id = 5
+    current._merge_dump_key_step_id(other)
+    assert current.dump_key_step_id == 5
+
+
+def test_merge_dump_key_step_id_treats_zero_as_missing():
+    meta_cls = _worker_metadata_cls()
+    current = meta_cls()
+    current.is_mla = True
+    current.dump_key_step_id = 0
+    other = meta_cls()
+    other.is_mla = True
+    other.dump_key_step_id = 5
+    current._merge_dump_key_step_id(other)
+    assert current.dump_key_step_id == 5

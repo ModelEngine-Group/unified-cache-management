@@ -259,6 +259,8 @@ def _build_fawa_stub(
         "_queue_final_dump_dispatch",
         "_should_defer_decode_dump",
         "_update_decode_dump_cooldown",
+        "_prepare_step_dump_keys",
+        "_commit_step_dump_keys",
     }
     ucm_nodes = [
         n for n in ucm_cls.body if getattr(n, "name", None) in ucm_method_names
@@ -350,6 +352,8 @@ def _build_fawa_stub(
         request_hasher=req_hasher,
         request_block_hasher=req_hasher.make_request_block_hasher(hash_block_size),
         _begin_step_dump_keys=lambda: 1,
+        _prepare_step_dump_keys=lambda: None,
+        _commit_step_dump_keys=lambda: 1,
         _should_record_step_dump_keys=lambda *_args, **_kwargs: True,
         _record_step_dump_keys=lambda *_args, **_kwargs: None,
     )
