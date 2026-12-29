@@ -59,6 +59,7 @@ public:
     Status MkDir();
     Status RmDir();
     Status Rename(const std::string& newName);
+    Status Link(const std::string& newName);
     Status Access(const int32_t mode);
     Status Open(const uint32_t flags);
     Status Close();
