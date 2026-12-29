@@ -69,6 +69,7 @@ class UCMConnectorWorker:
     _load_bytes: int | None = None
     _save_bytes: int | None = None
     _load_start: float | None = None
+    _load_end: float | None = None
     _wait_s = 0.0
     _track_span = False
     _track_wait = False
@@ -264,6 +265,7 @@ class UCMConnectorWorker:
         self._step_failed_loads().clear()
         self._sync_loads_finished = False
         self._load_start = None
+        self._load_end = None
         self._wait_s = 0.0
         enabled = self._metrics.enabled if self._metrics is not None else ()
         self._load_bytes = 0 if "load_bytes_total" in enabled else None
@@ -436,22 +438,17 @@ class UCMConnectorWorker:
             else:
                 if self._load_bytes is not None:
                     self._load_bytes += task.load_bytes
-        # The last wait may run in finish_forward for an unhooked layer.
-        last_wait = not self._layer_load_tasks
-        if not self._track_wait and (not last_wait or self._load_start is None):
+        if not self._track_wait and (
+            self._layer_load_tasks or self._load_start is None
+        ):
             return
         end = time.perf_counter()
         if self._track_wait:
             self._wait_s += end - wait_start
-        if last_wait:
-            if self._load_start is not None:
-                self._metrics.record_duration(
-                    "layerwise_batch_load_span_ms", end - self._load_start
-                )
-            if self._track_wait:
-                self._metrics.record_duration(
-                    "layerwise_batch_load_wait_duration_sum_ms", self._wait_s
-                )
+        # A layer-at-a-time worker can empty the queue between submissions.
+        # Keep the last actual wait timestamp, excluding subsequent compute.
+        if not self._layer_load_tasks:
+            self._load_end = end
 
     @property
     def has_layer_loads(self) -> bool:
@@ -503,6 +500,15 @@ class UCMConnectorWorker:
         if getattr(self, "_sync_loads_finished", False):
             return
         self._drain_load_tasks()
+        if self._load_end is not None:
+            if self._load_start is not None:
+                self._metrics.record_duration(
+                    "layerwise_batch_load_span_ms", self._load_end - self._load_start
+                )
+            if self._track_wait:
+                self._metrics.record_duration(
+                    "layerwise_batch_load_wait_duration_sum_ms", self._wait_s
+                )
         if self._load_bytes:
             self._metrics.record("load_bytes_total", self._load_bytes)
             self._load_bytes = 0

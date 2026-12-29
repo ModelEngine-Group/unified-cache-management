@@ -411,21 +411,23 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
                 _complete_step(worker, engine, group, retry)
             else:
                 # The published shared block now owns the sole residency credit.
-                # The private suffix must be left to demand, not prefetched twice.
+                # The private suffix must be recomputed, not loaded on demand.
                 assert not retry.requests
                 assert (engine._retry_attempts, engine._retry_grants) == (1, 0)
             assert engine._resident_windows["candidate"] == keys[:1]
             assert not engine._reserved_prefetch
             assert engine._store_scheduler.lookup_on_prefix(keys) == (1, True)
             demand = scheduler.schedule()
-            assert demand.num_scheduled_tokens == {"candidate": candidate - 32}
+            assert demand.num_scheduled_tokens == {"candidate": candidate - 16}
             assert engine._protected_count == 1
             assert not next(engine._prefetch_windows((b"extra",)), ())
             _complete_step(worker, engine, group, demand.kv_connector_metadata)
             assert next(engine._prefetch_windows((b"extra",)), ()) == (b"extra",)
             assert not engine._load_credits
             plan = demand.kv_connector_metadata.requests["candidate"].load_plans[0]
-            _verify_layers(worker, plan, keys, size, source, tensors)
+            assert plan.all_ucm_keys == keys[:1]
+            _verify_layers(worker, plan, keys[:1], size, source[:size], tensors)
+            # The recomputed suffix can be published by DUMP after the step.
             assert engine._store_scheduler.lookup_on_prefix(keys) == (1, False)
             assert not engine._protection_counts
             assert not engine._capacity_waiters
@@ -591,9 +593,20 @@ def test_native_prefetch_leaves_demand_slots_at_full_ratio(tmp_path):
         scheduler.connector.shutdown()
 
 
-@pytest.mark.parametrize(("budget", "layerwise"), [(1, True), (2, True), (2, False)])
+@pytest.mark.parametrize(
+    ("budget", "layerwise", "held"),
+    [
+        (1, True, False),
+        (2, True, False),
+        (2, False, False),
+        (1, True, True),
+        (2, True, True),
+    ],
+)
 @requires_native
-def test_native_prefetch_backfills_past_pending_demand(tmp_path, budget, layerwise):
+def test_native_prefetch_backfills_past_pending_demand(
+    tmp_path, budget, layerwise, held
+):
     from ucm.integration.vllm.v2.runtime import make_ucm_chunk_ids
 
     if not layerwise:
@@ -607,38 +620,52 @@ def test_native_prefetch_backfills_past_pending_demand(tmp_path, budget, layerwi
     group = layout.kv_cache_groups[0]
     size = 2 * group.kv_cache_spec.page_size_bytes
     cfg = ctx.launch_config.get("store_config", ctx.launch_config)
-    cfg["cache_prefetch_window_ratio"] = budget * size / (1 << 30)
+    # With a separate holder the full prefix fits globally, but the initial
+    # proposal is one slot short. Only then may backfill reach the last key.
+    capacity = budget + int(held)
+    cfg["cache_prefetch_window_ratio"] = capacity * size / (1 << 30)
     req = _request("reader", 16 * (budget + 1) + 1, 9)
     keys = make_ucm_chunk_ids(engine._chunk_hasher(req)[: budget + 1], group_id=0)
-    _seed_lower_tier(ctx, keys, size)
+    holder = _request("holder", 17, 7)
+    extra = make_ucm_chunk_ids(engine._chunk_hasher(holder)[:1], group_id=0)
+    _seed_lower_tier(ctx, keys + extra if held else keys, size)
     tensors = _allocate_cache(layout)
     worker = _make_worker(ctx, layout)
     try:
         worker.register_kv_caches(tensors)
         engine.set_xfer_handshake_metadata({0: worker.get_handshake_metadata()})
-        assert engine._prefetch_budget == budget
+        assert engine._prefetch_budget == capacity
         store = engine._store_scheduler
+        empty = SimpleNamespace(
+            kv_connector_block_state=SimpleNamespace(req_ids=[]),
+            num_scheduled_tokens={},
+        )
+        if held:
+            engine.on_new_request(holder)
+            _complete_step(worker, engine, group, engine.build_connector_meta(empty))
+            assert engine._resident_windows["holder"] == extra
         # Demand leaves the first slot present but unpublished. The early
         # ledger cannot infer this producer from the lower-tier lookup.
         store.prepare_load(keys[:1])
         try:
             assert store.lookup_on_prefix(keys) == (budget, True)
             engine.on_new_request(req)
-            empty = SimpleNamespace(
-                kv_connector_block_state=SimpleNamespace(req_ids=[]),
-                num_scheduled_tokens={},
-            )
             meta = engine.build_connector_meta(empty)
             entry = meta.requests.get("reader")
             job = entry.prefetch_job if entry else None
             _complete_step(worker, engine, group, meta)
-            assert (job.ucm_keys if job else ()) == keys[1:]
+            assert (job.ucm_keys if job else ()) == keys[1:capacity]
             assert engine._request_states["reader"].prefetch_job_id is None
-            assert engine._protected_count == budget
+            assert engine._protected_count == capacity - 1 + int(held)
+            if held:
+                assert engine.get_num_new_matched_tokens(req, 0) == (None, False)
+                engine.request_finished("holder")
             engine.request_finished("reader")
             assert not engine._protected_count
             assert not engine._pending_jobs
-            assert store.lookup_on_prefix(keys[1:]) == (budget - 1, False)
+            assert store.lookup_on_prefix(keys[1:]) == (budget - 1, not held)
+            if capacity > 1:
+                assert store.lookup_on_prefix(keys[1:capacity]) == (capacity - 2, False)
             assert store.lookup_on_prefix(keys[:1]) == (0, True)
         finally:
             store.finish_load(keys[:1], False)
@@ -683,7 +710,11 @@ def test_native_retry_signal_prefetch_to_pin(tmp_path):
         assert engine._resident_windows["first"] == keys[:1]
         engine.update_state_after_alloc(first, 16)
         engine._lookup_hit_tokens = Mock(wraps=engine._lookup_hit_tokens)
-        assert not engine.build_connector_meta(empty).requests
+        busy = SimpleNamespace(
+            kv_connector_block_state=SimpleNamespace(req_ids=[]),
+            num_scheduled_tokens={"first": 1},
+        )
+        assert not engine.build_connector_meta(busy).requests
         engine._lookup_hit_tokens.assert_not_called()
         engine.request_finished("first")
         retry = engine.build_connector_meta(empty)
@@ -698,8 +729,7 @@ def test_native_retry_signal_prefetch_to_pin(tmp_path):
 
 @requires_native
 def test_native_retry_signal_physical_recovery_without_credit_change(tmp_path):
-    from ucm.integration.vllm.v2.connector_scheduler import JobOperation, RequestState
-    from ucm.integration.vllm.v2.early_prefetch import _Offer
+    from ucm.integration.vllm.v2.connector_scheduler import JobOperation
     from ucm.integration.vllm.v2.runtime import ParallelRank, UCMStorageHandshake
     from ucm.integration.vllm.v2.store_client import StoreWorkerClient
 
@@ -726,10 +756,11 @@ def test_native_retry_signal_physical_recovery_without_credit_change(tmp_path):
         job = engine._track_prepared_job(
             engine._allocate_job_id(), JobOperation.DUMP, None, keys[:6]
         )
-        engine._request_states["other"] = RequestState(
-            SimpleNamespace(num_preemptions=0, skip_reading_external_kv=False)
-        )
-        assert not engine._prepare_prefetch("other", keys[6:], 16, 1.0)
+        engine.on_new_request(_request("other", 17, 9))
+        engine._lookup_hit_tokens = Mock(return_value=(16, keys[6:]))
+        engine.prepare_waiting()
+        assert "other" in engine._capacity_waiters
+        assert not engine._reserved_prefetch
         assert not engine._protected_count and not engine._retry_available()
         generation = engine._capacity_generation
         parent = engine._pending_jobs[job.job_id]
@@ -738,9 +769,6 @@ def test_native_retry_signal_physical_recovery_without_credit_change(tmp_path):
         engine._complete_ready_jobs()
         assert engine._capacity_generation == generation
         assert engine._retry_available()
-        engine._offer = lambda key, entered: _Offer(
-            key, entered, 16, keys[6:], keys[6:]
-        )
         engine.prepare_waiting()
         assert engine._reserved_prefetch == set(keys[6:])
         assert engine._retry_grants == 1

@@ -183,6 +183,83 @@ def test_native_resident_hit_can_load_before_ssd_dispatch():
     h.store.prepare_prefetch.assert_not_called()
 
 
+@pytest.mark.parametrize("native", [True, False])
+def test_truncated_resident_prefix_is_ready_during_busy_steps(native):
+    from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
+
+    h = Harness(native=native, budget=1)
+    req = h.add("mixed", 2)
+    keys = h.engine._lookup_keys(req.hashes, RestorePolicy.FA)
+    h.resident.add(keys[0])
+    # The lookup spans SSD, but only the resident first chunk fits the window.
+    if native:
+        assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    else:
+        h.engine.advance(idle=False)
+        assert h.ready == [req]
+    busy = NS(kv_connector_block_state=NS(req_ids=[]), num_scheduled_tokens={"x": 1})
+    assert not h.engine.build_connector_meta(busy).requests
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (128, False)
+    assert not h.engine._capacity_waiters and not h.engine._continuations
+    h.store.prepare_prefetch.assert_not_called()
+    h.store.prepare_load.assert_called_once_with(keys[:1])
+    h.engine.request_finished("mixed")
+    h.store.finish_load.assert_called_once_with(keys[:1], False)
+    assert not h.engine._protected_count
+
+
+def test_shared_retry_counts_attempt_without_another_prefetch_grant():
+    h = Harness(native=True, budget=1)
+    h.add("producer", prefix="shared")
+    job = h.dispatch()["producer"].prefetch_job
+    req = h.add("reader", 2, prefix="shared")
+    assert not h.dispatch()
+    assert "reader" in h.engine._capacity_waiters
+    h.engine.request_finished("producer")
+    h.complete(job)
+
+    # The reader's bounded prefix is now resident. The SSD suffix cannot fit.
+    busy = NS(kv_connector_block_state=NS(req_ids=[]), num_scheduled_tokens={"x": 1})
+    assert not h.engine.build_connector_meta(busy).requests
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (128, False)
+    assert (h.engine._retry_attempts, h.engine._retry_grants) == (1, 0)
+    h.store.prepare_prefetch.assert_called_once_with(job.ucm_keys)
+    h.engine.request_finished("reader")
+    assert not h.engine._protected_count
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_touch_only_the_adopted_prefix_once_per_attempt(native):
+    from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
+
+    h = Harness(native=native)
+    req = h.add("warm", 3)
+    keys = h.engine._lookup_keys(req.hashes, RestorePolicy.FA)
+    h.resident.update(keys)
+    if not native:
+        h.local.return_value = 128
+        h.engine.advance(idle=False)
+    for _ in range(2):
+        assert h.engine.get_num_new_matched_tokens(req, 128) == (256, False)
+    h.store.touch.assert_not_called()
+    # The allocation adopts only one external chunk after the HBM hit.
+    h.engine.update_state_after_alloc(req, 128)
+    h.engine.update_state_after_alloc(req, 128)
+    h.store.touch.assert_called_once_with(keys[:2])
+    h.engine.request_finished("warm")
+
+
+def test_touch_hbm_on_resume_but_not_when_external_reads_are_disabled():
+    h = Harness(native=True)
+    req = h.add("local")
+    for attempt, skip, expected in [(0, False, 1), (1, False, 2), (2, True, 2)]:
+        req.num_preemptions = attempt
+        req.skip_reading_external_kv = skip
+        assert h.engine.get_num_new_matched_tokens(req, 128) == (0, False)
+        h.engine.update_state_after_alloc(req, 0)
+        assert h.store.touch.call_count == expected
+
+
 def test_native_probe_and_metadata_reuse_one_prefetch_after_preemption():
     h = Harness(native=True)
     req = h.add("r", 2)

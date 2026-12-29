@@ -822,15 +822,26 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         self._protect_resident_hits(offer)
         if retry:
             self._retry_attempts += 1
+        # The lookup's lower-tier flag can refer only to a suffix trimmed by
+        # the window limit. A fully pinned prefix needs no producer or retry.
+        state = self._request_states[key]
+        local = state.hbm_hit_tokens
+        if (
+            self._resident_windows.get(key)
+            and state.prefetch_job_id is None
+            and self._covered(state, local + offer.tokens)
+        ):
+            self._stop_waiting(key)
+            self._publish(key, local, local + offer.tokens)
+            return
         if self._prepare_prefetch(key, offer.keys, offer.tokens, offer.entered):
             if retry:
                 self._retry_grants += 1
         elif key not in self._capacity_waiters:
             self._continuations.pop(key, None)
-            if self._request_states[key].prefetch_job_id is None:
+            if state.prefetch_job_id is None:
                 # Prepare failed before any grant. Preserve V2's recompute path.
                 self._release_resident(key)
-                local = self._request_states[key].hbm_hit_tokens
                 self._publish(key, local, local)
 
     def _retry_available(self) -> bool:
@@ -1055,6 +1066,13 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         # demand path supersedes the speculative opportunity.
         super().update_state_after_alloc(request, num_external_tokens)
         key = str(request.request_id)
+        # Only the first allocation consumes a published prefix. Speculative
+        # probes and retries must not inflate the Store's reuse counts.
+        if key in self._ready.prefixes and not request.skip_reading_external_kv:
+            state = self._request_states[key]
+            self._touch_hit_keys(
+                state.chunk_hashes, state.hbm_hit_tokens + num_external_tokens
+            )
         self._stop_waiting(key)
         if not num_external_tokens:
             self._release_resident(key)
