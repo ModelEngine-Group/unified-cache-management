@@ -3345,30 +3345,14 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         if tasks:
             ucmmetrics.update_stats({"load_bytes_total": load_bytes})
 
-    def wait_for_save(self) -> None:
-        self._wait_for_save_called = True
-        metadata = self._get_connector_metadata()
-        if not isinstance(metadata, UCMFAWAConnectorMetadata):
-            raise RuntimeError(f"Unexpected FAWA metadata type: {type(metadata)}")
-
-        if self.fa_store is None:
-            raise RuntimeError("FA store is not initialized.")
-        if self.window_group_ids and self.wa_store is None:
-            raise RuntimeError("WA store is not initialized.")
-
-        if getattr(self, "_dump_batches", None):
-            self._reap_dump_batches()
-            self._dump_batches_reaped_this_step = True
-        if not metadata.request_meta and metadata.dump_batch_id is None:
-            return
-
-        dump_plans = {
-            request_id: request
-            for request_id, request in metadata.request_meta.items()
-            if request.dump_keys
-        }
-        if not dump_plans and metadata.dump_batch_id is None:
-            return
+    def _submit_fawa_dump_plans(
+        self,
+        dump_plans: dict[str, "FAWARequestDispatchMeta"],
+        dump_batch_id: Optional[int],
+        *,
+        has_unpinned_recyclable_blocks: Optional[bool] = None,
+        defer_batch_completion: bool = False,
+    ) -> None:
         # Completion is aggregated across workers, including ranks that own
         # no keys for a given request or skipped dumping after a load error.
         self._async_dump_req_ids.update(dump_plans)
@@ -3525,11 +3509,89 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             self._register_dump_batch(
                 dump_request_ids,
                 dump_tasks,
-                metadata.dump_batch_id,
-                has_unpinned_recyclable_blocks=bool(
-                    wa_dump_keys and metadata.dump_batch_id is None
+                dump_batch_id,
+                has_unpinned_recyclable_blocks=(
+                    bool(wa_dump_keys and dump_batch_id is None)
+                    if has_unpinned_recyclable_blocks is None
+                    else has_unpinned_recyclable_blocks
                 ),
+                defer_batch_completion=defer_batch_completion,
             )
+
+    def _flush_finished_req_dumps(
+        self,
+        metadata: "UCMFAWAConnectorMetadata",
+        target_req_ids: set[str],
+    ) -> None:
+        """Flush final dumps only for already-finished requests.
+
+        Leaves ``_wait_for_save_called`` False so active requests are not dumped
+        before ``speculator.propose()`` finishes under ``defer_kv_finalize=True``.
+        """
+        if self.fa_store is None:
+            raise RuntimeError("FA store is not initialized.")
+        if self.window_group_ids and self.wa_store is None:
+            raise RuntimeError("WA store is not initialized.")
+        flushed = getattr(self, "_flushed_final_dump_req_ids", None)
+        if flushed is None:
+            flushed = self._flushed_final_dump_req_ids = set()
+        flushed.update(target_req_ids)
+        dump_plans = {
+            req_id: req
+            for req_id, req in metadata.request_meta.items()
+            if req_id in target_req_ids and req.dump_keys
+        }
+        has_remaining_dumps = any(
+            req_id not in flushed and req.dump_keys
+            for req_id, req in metadata.request_meta.items()
+        )
+        raw_batch_id = (
+            None
+            if getattr(self, "_reported_dump_batch_id", False)
+            else getattr(metadata, "dump_batch_id", None)
+        )
+        if raw_batch_id is not None and not has_remaining_dumps:
+            self._reported_dump_batch_id = True
+        self._submit_fawa_dump_plans(
+            dump_plans,
+            raw_batch_id,
+            has_unpinned_recyclable_blocks=False,
+            defer_batch_completion=has_remaining_dumps,
+        )
+
+    def wait_for_save(self) -> None:
+        self._wait_for_save_called = True
+        metadata = self._get_connector_metadata()
+        if not isinstance(metadata, UCMFAWAConnectorMetadata):
+            raise RuntimeError(f"Unexpected FAWA metadata type: {type(metadata)}")
+
+        if self.fa_store is None:
+            raise RuntimeError("FA store is not initialized.")
+        if self.window_group_ids and self.wa_store is None:
+            raise RuntimeError("WA store is not initialized.")
+
+        if getattr(self, "_dump_batches", None):
+            self._reap_dump_batches()
+            self._dump_batches_reaped_this_step = True
+        effective_batch_id = (
+            None
+            if getattr(self, "_reported_dump_batch_id", False)
+            else metadata.dump_batch_id
+        )
+        if not metadata.request_meta and effective_batch_id is None:
+            return
+
+        flushed = getattr(self, "_flushed_final_dump_req_ids", ())
+        dump_plans = {
+            request_id: request
+            for request_id, request in metadata.request_meta.items()
+            if request_id not in flushed and request.dump_keys
+        }
+        if not dump_plans and effective_batch_id is None:
+            return
+        if effective_batch_id is not None:
+            self._reported_dump_batch_id = True
+        self._submit_fawa_dump_plans(dump_plans, effective_batch_id)
 
     def handle_preemptions(
         self, kv_connector_metadata: UCMFAWAConnectorMetadata | set[str]
@@ -3561,11 +3623,17 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             and finished_req_ids
         ):
             metadata = self._get_connector_metadata()
-            if isinstance(metadata, UCMFAWAConnectorMetadata) and any(
-                req_id in finished_req_ids and req.dump_keys
-                for req_id, req in metadata.request_meta.items()
-            ):
-                self.wait_for_save()
+            if isinstance(metadata, UCMFAWAConnectorMetadata):
+                flushed = getattr(self, "_flushed_final_dump_req_ids", ())
+                final_dump_req_ids = {
+                    req_id
+                    for req_id, req in metadata.request_meta.items()
+                    if req_id in finished_req_ids
+                    and req_id not in flushed
+                    and req.dump_keys
+                }
+                if final_dump_req_ids:
+                    self._flush_finished_req_dumps(metadata, final_dump_req_ids)
 
         # A request can be reported as finished by the scheduler while its
         # remote FA/WA loads are still in flight (notably on cancellation).
