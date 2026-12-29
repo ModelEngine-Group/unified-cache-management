@@ -137,6 +137,7 @@ def hla():
             "_supports_decode_offload",
             "_scope_blocks",
             "_scope_blocks_pcp",
+            "_pcp_scope_state_ids",
             "_scope_blocks_tp",
             "_scope_blocks_dcp",
             "_setup_cp_scoping",
@@ -2351,18 +2352,28 @@ def test_checkpoint_save_batches_window_and_defers_commit_layers(hla):
 
 
 # ---------------------------------------------------------------------------
-# Pure-PCP scoping: _scope_blocks dump grid and replica dedup.
+# Pure-PCP scoping: _scope_blocks dump grid and state namespaces.
 #
-# PCP policy (see UCMHybridLinearAttentionConnector._scope_blocks_pcp): no
-# hash changes; replicated content spreads across the PCP axis (MLA slice
-# grid widens to tp_size x pcp_world_size, each TP position's KDA / non-MLA
-# shard dump spreads across its PCP ranks), except TP=1 where every PCP
-# rank stores its full KDA section under a pcp_rank namespace; loads are
-# never sliced except for that TP=1 namespace.
+# PCP policy (see UCMHybridLinearAttentionConnector._scope_blocks_pcp):
+# replicated full attention spreads across the PCP axis on dump (MLA slice
+# grid widens to tp_size x pcp_world_size, each TP position's non-MLA shard
+# spreads across its PCP ranks) and is never sliced on load. State is not
+# replicated: every rank stores its FULL section under its own (tp, pcp)
+# namespace on dump and load alike -- the TP key (the scheduler's own ids at
+# TP=1) with the pcp shard hasher on top for pcp ranks above 0. The policy
+# does not depend on tp_size.
 # ---------------------------------------------------------------------------
 
 
-def _cp_scope_connector(hla, tp_rank, tp_size, pcp_rank, pcp_world_size, is_mla=True):
+def _cp_scope_connector(
+    hla,
+    tp_rank,
+    tp_size,
+    pcp_rank,
+    pcp_world_size,
+    is_mla=True,
+    state_group_ids=(1,),
+):
     connector = hla.UCMHybridLinearAttentionConnector()
     connector.tp_rank = tp_rank
     connector.tp_size = tp_size
@@ -2370,7 +2381,9 @@ def _cp_scope_connector(hla, tp_rank, tp_size, pcp_rank, pcp_world_size, is_mla=
     connector.pcp_rank = pcp_rank
     connector.pcp_world_size = pcp_world_size
     connector._stage_hasher = None
+    connector._state_group_ids = set(state_group_ids)
     connector.request_hasher = lambda key: b"rk:" + key
+    connector._pcp_shard_hasher = lambda key, p=pcp_rank: b"pcp%d:" % p + key
     return connector
 
 
@@ -2399,12 +2412,14 @@ def test_scope_blocks_pcp_dump_slices_partition_the_grid(hla):
     assert seen == mla_ids
 
 
-def test_scope_blocks_pcp_spreads_kda_across_pcp_ranks(hla):
-    """KDA shards spread across a TP position's PCP ranks; union = one copy."""
+def test_scope_blocks_pcp_keeps_kda_whole_per_tp_pcp_namespace(hla):
+    """TP>1+PCP: KDA is sharded over the TP x PCP grid, so every rank dumps
+    and loads its FULL section under its own namespace -- pcp rank 0 keeps
+    the TP key, the other pcp ranks hash on top of it; nothing is sliced."""
     ucm, vllm, groups, n = _cp_scope_ids()
+    kda_raw = ucm[n:]
     for tp_rank in (0, 1):
         seen_scoped = set()
-        seen_context = set()
         for pcp_rank in (0, 1):
             connector = _cp_scope_connector(hla, tp_rank, 4, pcp_rank, 2)
             context, scoped, scoped_vllm, scoped_groups = connector._scope_blocks(
@@ -2413,23 +2428,27 @@ def test_scope_blocks_pcp_spreads_kda_across_pcp_ranks(hla):
             grid = 4 * 2
             g = pcp_rank * 4 + tp_rank
             mla_len = n * (g + 1) // grid - n * g // grid
-            kda_raw = ucm[n:]
-            start = len(kda_raw) * pcp_rank // 2
-            end = len(kda_raw) * (pcp_rank + 1) // 2
-            expected_raw = kda_raw[start:end]
-            assert context[mla_len:] == expected_raw
-            if tp_rank == 0:
-                assert scoped[mla_len:] == expected_raw
-            else:
-                assert scoped[mla_len:] == [b"rk:" + key for key in expected_raw]
-            assert scoped_vllm[mla_len:] == vllm[n:][start:end]
-            assert scoped_groups[mla_len:] == groups[n:][start:end]
+            tp_scoped = kda_raw if tp_rank == 0 else [b"rk:" + key for key in kda_raw]
+            expected = (
+                tp_scoped
+                if pcp_rank == 0
+                else [b"pcp%d:" % pcp_rank + key for key in tp_scoped]
+            )
+            assert context[mla_len:] == kda_raw
+            assert scoped[mla_len:] == expected
+            assert scoped_vllm[mla_len:] == vllm[n:]
+            assert scoped_groups[mla_len:] == groups[n:]
             seen_scoped.update(scoped[mla_len:])
-            seen_context.update(context[mla_len:])
-        if tp_rank == 0:
-            assert seen_context == set(ucm[n:])
-        else:
-            assert seen_scoped == {b"rk:" + key for key in ucm[n:]}
+            # Load scopes identically: full MLA set + this rank's section.
+            _, scoped_load, scoped_vllm_load, scoped_groups_load = (
+                connector._scope_blocks(ucm, vllm, groups, n, False)
+            )
+            assert scoped_load[:n] == ucm[:n]
+            assert scoped_load[n:] == expected
+            assert scoped_vllm_load == vllm
+            assert scoped_groups_load == groups
+        # The two PCP ranks never share a state key.
+        assert len(seen_scoped) == 2 * len(kda_raw)
 
 
 def test_scope_blocks_pcp_loads_are_never_sliced(hla):
@@ -2441,7 +2460,12 @@ def test_scope_blocks_pcp_loads_are_never_sliced(hla):
             ucm, vllm, groups, n, False
         )
         assert scoped[:n] == ucm[:n]
-        assert scoped[n:] == [b"rk:" + key for key in ucm[n:]]
+        tp_scoped = [b"rk:" + key for key in ucm[n:]]
+        assert scoped[n:] == (
+            tp_scoped
+            if pcp_rank == 0
+            else [b"pcp%d:" % pcp_rank + key for key in tp_scoped]
+        )
         assert scoped_vllm == vllm
         assert scoped_groups == groups
 
@@ -2476,6 +2500,54 @@ def test_scope_blocks_non_mla_pcp_spreads_dump_across_pcp_ranks(hla):
         connector = _cp_scope_connector(hla, 1, 4, pcp_rank, 2, is_mla=False)
         _, scoped_load, _, _ = connector._scope_blocks(ucm, vllm, groups, 0, False)
         assert scoped_load == [b"rk:" + key for key in ucm]
+
+
+def test_scope_blocks_non_mla_tp_gt_1_pcp_keeps_state_whole_per_rank(hla):
+    """TP>1+PCP non-MLA: GQA is per-TP and PCP-replicated, so the dump spreads
+    it across the PCP ranks; GDN state is sharded over the TP x PCP grid, so
+    each rank keeps its full section under its own namespace, dump and load."""
+    ucm = [b"a", b"b", b"s0", b"s1"]
+    vllm = [10, 11, 20, 21]
+    groups = [0, 0, 1, 1]
+    for tp_rank in (0, 1):
+        for pcp_rank in (0, 1):
+            connector = _cp_scope_connector(hla, tp_rank, 2, pcp_rank, 2, is_mla=False)
+            tp_scoped = ucm if tp_rank == 0 else [b"rk:" + key for key in ucm]
+            state = tp_scoped[2:]
+            if pcp_rank:
+                state = [b"pcp%d:" % pcp_rank + key for key in state]
+            context, scoped, scoped_vllm, scoped_groups = connector._scope_blocks(
+                ucm, vllm, groups, 0, True
+            )
+            assert context == ucm[pcp_rank : pcp_rank + 1] + ucm[2:]
+            assert scoped == tp_scoped[pcp_rank : pcp_rank + 1] + state
+            assert scoped_vllm == vllm[pcp_rank : pcp_rank + 1] + vllm[2:]
+            assert scoped_groups == [0, 1, 1]
+            _, scoped_load, scoped_vllm_load, scoped_groups_load = (
+                connector._scope_blocks(ucm, vllm, groups, 0, False)
+            )
+            assert scoped_load == tp_scoped[:2] + state
+            assert scoped_vllm_load == vllm
+            assert scoped_groups_load == groups
+
+
+def test_scope_blocks_non_mla_pcp_requires_one_group_id_per_block(hla):
+    """The state split reads the group ids, so they must pair with the ids."""
+    for tp_rank, tp_size in ((0, 1), (1, 2)):
+        connector = _cp_scope_connector(hla, tp_rank, tp_size, 1, 2, is_mla=False)
+        with pytest.raises(RuntimeError):
+            connector._scope_blocks([b"a", b"b"], [1, 2], [0], 0, True)
+
+
+def test_scope_blocks_pcp_requires_the_pcp_shard_hasher(hla):
+    """A pcp rank above 0 cannot derive its state keys without the hasher."""
+    ucm, vllm, groups, n = _cp_scope_ids()
+    for tp_rank, tp_size in ((0, 1), (1, 4)):
+        connector = _cp_scope_connector(hla, tp_rank, tp_size, 1, 2)
+        connector._pcp_shard_hasher = None
+        for is_dump in (True, False):
+            with pytest.raises(RuntimeError):
+                connector._scope_blocks(ucm, vllm, groups, n, is_dump)
 
 
 def test_scope_blocks_tp1_pcp_kda_full_section_per_rank_namespace(hla):
@@ -2678,25 +2750,32 @@ def test_setup_cp_scoping_scheduler_tp1_rebuilds_hasher_with_suffix(hla, monkeyp
     assert connector._pcp_shard_hasher is None
 
 
-def test_setup_cp_scoping_scheduler_never_touches_the_pcp_group(hla):
+def test_setup_cp_scoping_scheduler_never_touches_the_pcp_group(hla, monkeypatch):
     """The scheduler process does not initialize the PCP group under the
     multiprocess executor: the pcp size must come from parallel_config.
-    TP>1 needs no hasher rebuild at all."""
+    TP>1 rebuilds its chain with the pcp namespace just like TP=1."""
+    _patch_hasher_modules(monkeypatch)
     connector = _cp_setup_connector(hla, hla.KVConnectorRole.SCHEDULER, tp_size=8)
     connector._setup_cp_scoping(_cp_vllm_config(tp=8, pcp=2))
     assert connector.pcp_world_size == 2
     assert connector.pcp_rank == 0
     assert connector._pcp_shard_hasher is None
+    assert connector.request_hasher.meta_bytes == b"meta:0:pcp=2"
+    assert connector._seed == b"seed:meta:0:pcp=2"
+    assert [h.meta_bytes for h in connector._pcp_shard_hashers] == [b"meta:1:pcp=2"]
 
 
-def test_setup_cp_scoping_accepts_pcp_with_dcp(hla):
+def test_setup_cp_scoping_accepts_pcp_with_dcp(hla, monkeypatch):
     """PCP and DCP together are allowed; the scoping owns the replicas."""
+    _patch_hasher_modules(monkeypatch)
     connector = _cp_setup_connector(hla, hla.KVConnectorRole.SCHEDULER, tp_size=4)
     connector._setup_cp_scoping(_cp_vllm_config(tp=4, pcp=2, dcp=2))
     assert connector.pcp_world_size == 2
     assert connector.dcp_world_size == 2
     assert connector.dcp_rank == 0
     assert connector._dcp_shard_hasher is None
+    assert connector.request_hasher.meta_bytes == b"meta:0:pcp=2"
+    assert [h.meta_bytes for h in connector._pcp_shard_hashers] == [b"meta:1:pcp=2"]
 
 
 def test_setup_cp_scoping_pcp1_scheduler_is_a_noop(hla):
@@ -2705,6 +2784,41 @@ def test_setup_cp_scoping_pcp1_scheduler_is_a_noop(hla):
     assert connector.pcp_world_size == 1
     assert connector.pcp_rank == 0
     assert connector._pcp_shard_hasher is None
+
+
+def test_setup_cp_scoping_worker_tp_gt_1_derives_pcp_shard_hasher(hla, monkeypatch):
+    """TP>1+PCP: state is sharded over the TP x PCP grid, so a worker derives
+    its own pcp namespace on top of its TP key."""
+    _patch_hasher_modules(monkeypatch)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.distributed",
+        SimpleNamespace(get_pcp_group=lambda: SimpleNamespace(rank_in_group=1)),
+    )
+    connector = _cp_setup_connector(
+        hla, hla.KVConnectorRole.WORKER, tp_rank=1, tp_size=4
+    )
+    connector.request_hasher = rank_hasher = object()
+    connector._setup_cp_scoping(_cp_vllm_config(tp=4, pcp=2))
+    assert connector.pcp_rank == 1
+    assert connector._pcp_shard_hasher.meta_bytes == b"meta:1:pcp=2"
+    assert connector._pcp_shard_hashers == []
+    assert connector.request_hasher is rank_hasher
+
+
+def test_setup_cp_scoping_scheduler_tp_gt_1_keeps_one_hasher_per_pcp_shard(
+    hla, monkeypatch
+):
+    """At TP>1 the scheduler keeps one hasher per pcp shard for the heat
+    refresh, next to its own pcp-namespaced chain."""
+    _patch_hasher_modules(monkeypatch)
+    connector = _cp_setup_connector(hla, hla.KVConnectorRole.SCHEDULER, tp_size=4)
+    connector._setup_cp_scoping(_cp_vllm_config(tp=4, pcp=3))
+    assert connector.request_hasher.meta_bytes == b"meta:0:pcp=3"
+    assert [h.meta_bytes for h in connector._pcp_shard_hashers] == [
+        b"meta:1:pcp=3",
+        b"meta:2:pcp=3",
+    ]
 
 
 def test_make_other_rank_hashers_covers_pcp_shards_at_tp1(hla, monkeypatch):
@@ -2923,20 +3037,23 @@ def test_scope_blocks_pcp_dcp_mla_dump_spreads_over_tp_replicas(hla):
             assert scoped[: end - start] == expected
             assert scoped_vllm[: end - start] == vllm[start:end]
             assert scoped_groups[: end - start] == groups[start:end]
-            # State is not dcp-sharded: it still spreads over the PCP ranks.
-            state_slice = state[dcp_rank : dcp_rank + 1]
-            if tp_rank:
-                state_slice = [b"rk:" + key for key in state_slice]
-            assert scoped[end - start :] == state_slice
+            # State is neither dcp-sharded nor pcp-replicated: every rank
+            # writes its whole section under its own (tp, pcp) namespace.
+            expected_state = state if tp_rank == 0 else [b"rk:" + key for key in state]
+            if dcp_rank:
+                expected_state = [b"pcp%d:" % dcp_rank + key for key in expected_state]
+            assert scoped[end - start :] == expected_state
+            assert scoped_vllm[end - start :] == vllm[n:]
+            assert scoped_groups[end - start :] == groups[n:]
             seen.extend(scoped[: end - start])
         assert seen == (
             ucm[:n] if dcp_rank == 0 else [b"dcp%d:" % dcp_rank + k for k in ucm[:n]]
         )
 
 
-def test_scope_blocks_pcp_dcp_non_mla_dumps_only_state_over_pcp(hla):
-    """Non-MLA + DCP: every (TP, dcp) full-attention key has one writer, so
-    only the state entries spread over the PCP ranks."""
+def test_scope_blocks_pcp_dcp_non_mla_keeps_state_per_pcp_namespace(hla):
+    """Non-MLA + DCP: every (TP, dcp) full-attention key has one writer; the
+    state entries keep a full section per (tp, pcp) namespace."""
     ucm = [b"a", b"b", b"s0", b"s1"]
     vllm = [1, 2, 3, 4]
     groups = [0, 0, 1, 1]
@@ -2949,13 +3066,15 @@ def test_scope_blocks_pcp_dcp_non_mla_dumps_only_state_over_pcp(hla):
                 ucm, vllm, groups, 0, True
             )
             fa = ucm[:2] if pcp_rank == 0 else [b"dcp1:" + k for k in ucm[:2]]
-            state = ucm[2:][pcp_rank : pcp_rank + 1]
+            state = list(ucm[2:])
             if tp_rank:
                 fa = [b"rk:" + key for key in fa]
                 state = [b"rk:" + key for key in state]
+            if pcp_rank:
+                state = [b"pcp%d:" % pcp_rank + key for key in state]
             assert scoped == fa + state
-            assert scoped_vllm == vllm[:2] + vllm[2:][pcp_rank : pcp_rank + 1]
-            assert scoped_groups == [0, 0, 1]
+            assert scoped_vllm == vllm
+            assert scoped_groups == groups
 
 
 def test_scope_blocks_pcp_dcp_tp1_keeps_full_attention_whole(hla):
@@ -2992,10 +3111,10 @@ def test_scope_blocks_pcp_dcp_full_grid_has_no_replicas(hla):
                 if dcp_rank == 0
                 else [b"dcp%d:" % dcp_rank + k for k in ucm[:n]]
             )
-            state_slice = state[pcp_rank : pcp_rank + 1]
-            if tp_rank:
-                state_slice = [b"rk:" + key for key in state_slice]
-            assert scoped == expected_fa + state_slice
+            expected_state = state if tp_rank == 0 else [b"rk:" + key for key in state]
+            if pcp_rank:
+                expected_state = [b"pcp%d:" % pcp_rank + key for key in expected_state]
+            assert scoped == expected_fa + expected_state
 
 
 def test_block_size_from_kv_cache_spec_scales_only_sharded_specs(hla):
@@ -3150,6 +3269,84 @@ def test_stage_scoping_scheduler_keeps_tp_rank_hashers(hla, monkeypatch, dcp, is
         b"meta:tp4:3",
     ]
     assert seen == [(4, 1), (4, 2), (4, 3)]
+
+
+def _pcp_worker_state_key(hla, monkeypatch, config, tp_rank, pcp_rank, block):
+    """State key a worker derives for a block, through the real setup code.
+
+    The worker's TP rank hasher is the one the base connector builds: the
+    rank meta without the pcp namespace.
+    """
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.distributed",
+        SimpleNamespace(get_pcp_group=lambda: SimpleNamespace(rank_in_group=pcp_rank)),
+    )
+    worker = _cp_setup_connector(
+        hla, hla.KVConnectorRole.WORKER, tp_rank=tp_rank, tp_size=2
+    )
+    worker.request_hasher = _FakeMetaHasher(f"meta:{tp_rank}")
+    worker.pp_size = 2
+    worker.pp_rank = 1
+    worker._is_pp = True
+    worker._setup_cp_scoping(config)
+    worker._setup_stage_scoping(config)
+    stage_id = worker._stage_hasher(block)
+    tp_key = stage_id if tp_rank == 0 else worker.request_hasher(stage_id)
+    return worker._pcp_scope_state_ids([tp_key])[0]
+
+
+def test_stage_scoping_scheduler_chains_pcp_shards_onto_every_rank(hla, monkeypatch):
+    """TP>1+PCP+PP: a worker's state key is pcp(tp(stage(block))) and the heat
+    refresh derives every tp shard, every pcp shard and their combinations
+    on each PP stage, each one equal to what that worker writes."""
+    _patch_hasher_modules(monkeypatch)
+    config = _cp_vllm_config(tp=2, pcp=2)
+    config.model_config.hf_text_config = SimpleNamespace(num_hidden_layers=4)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.distributed.utils",
+        SimpleNamespace(
+            get_pp_indices=lambda layers, rank, size: (0, 2) if rank == 0 else (2, 4)
+        ),
+    )
+    connector = _cp_setup_connector(hla, hla.KVConnectorRole.SCHEDULER, tp_size=2)
+    connector.pp_size = 2
+    connector._is_pp = True
+    connector.request_hasher = _FakeMetaHasher("meta:0")
+    connector._seed = connector.request_hasher.seed
+    connector._setup_cp_scoping(config)
+    connector._setup_stage_scoping(config)
+    block = b"blk"
+    tp1 = _FakeMetaHasher("meta:1")
+    pcp1 = _FakeMetaHasher("meta:1:pcp=2")
+    stage1 = _FakeMetaHasher("meta:0:pp=1/2:l2-2")
+    # The chain carries the pcp namespace, so no key matches a non-PCP run's.
+    assert connector.request_hasher.meta_bytes == b"meta:0:pcp=2:pp=0/2:l0-2"
+    assert [hasher(block) for hasher in connector._other_rank_hashers] == [
+        tp1(block),
+        pcp1(block),
+        pcp1(tp1(block)),
+        stage1(block),
+        tp1(stage1(block)),
+        pcp1(stage1(block)),
+        pcp1(tp1(stage1(block))),
+    ]
+    # Each stage-1 worker writes one of those derived keys, and no two ranks
+    # share one: the pcp shard hasher and the TP rank hasher must not collapse
+    # onto the same namespace.
+    worker_keys = {
+        (tp_rank, pcp_rank): _pcp_worker_state_key(
+            hla, monkeypatch, config, tp_rank, pcp_rank, block
+        )
+        for tp_rank in (0, 1)
+        for pcp_rank in (0, 1)
+    }
+    assert worker_keys[(0, 0)] == stage1(block)
+    assert worker_keys[(1, 0)] == tp1(stage1(block))
+    assert worker_keys[(0, 1)] == pcp1(stage1(block))
+    assert worker_keys[(1, 1)] == pcp1(tp1(stage1(block)))
+    assert len(set(worker_keys.values())) == 4
 
 
 def _hotness_setup(hla, available_for, is_mla=True, pp_size=1, stage_hashers=None):

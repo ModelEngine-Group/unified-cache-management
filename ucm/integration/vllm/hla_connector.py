@@ -2679,6 +2679,16 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         scheduler hashes one logical block per ``bs * dcp`` tokens, and every
         worker re-keys the full-attention entries into its own dcp rank's
         namespace. State entries are not sharded and keep the TP/PCP keys.
+
+        PCP does not replicate the state cache on the engines checked here
+        (GLM / Kimi KDA, Qwen4Exp GDN): they split the state heads over the
+        ``tp * pcp`` grid, so every PCP rank gets its own state namespace on
+        top of its TP key. The scheduler's chain also carries a ``:pcp=N``
+        namespace and every other key is derived from it, so a PCP deployment
+        never reads or writes the objects of a non-PCP one: the state head
+        split differs with the pcp size, and ``build_kv_hash_meta`` keeps pcp
+        out of the MLA (DCP=1) namespace so the latent can be shared across
+        pcp sizes.
         """
         parallel_config = vllm_config.parallel_config
         self.pcp_world_size = getattr(
@@ -2686,6 +2696,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         )
         self.pcp_rank = 0
         self._pcp_shard_hasher = None
+        self._pcp_shard_hashers: list[RequestHasher] = []
         self.dcp_world_size = getattr(
             parallel_config, "decode_context_parallel_size", 1
         )
@@ -2712,28 +2723,36 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             from vllm.distributed import get_pcp_group
 
             self.pcp_rank = get_pcp_group().rank_in_group
-        if parallel_config.tensor_parallel_size == 1:
-            # TP=1 head-shards the state across PCP ranks: the suffix keeps
-            # pcp sizes from aliasing each other's shard keys.  Rank 0's keys
-            # are the scheduler's own hashes, so its hasher carries it too;
-            # TP>1 replicates identical bytes and needs no suffix.
-            suffix = f":pcp={self.pcp_world_size}"
-            from ucm.integration.vllm.request_hasher import RequestHasher
-            from ucm.integration.vllm.ucm_connector import build_kv_hash_meta
+        # The state is sharded across the PCP ranks, so each one hashes its
+        # section into its own namespace. The suffix goes on the scheduler
+        # chain; every other key -- TP rank, pcp shard, PP stage, DCP shard --
+        # is derived from those ids, so a PCP deployment never shares an
+        # object with a non-PCP one. The workers keep their unsuffixed TP
+        # rank hashers: they must stay distinct from the pcp shard hashers,
+        # whose meta uses the same rank field.
+        suffix = f":pcp={self.pcp_world_size}"
+        from ucm.integration.vllm.request_hasher import RequestHasher
+        from ucm.integration.vllm.ucm_connector import build_kv_hash_meta
 
-            if self._role == KVConnectorRole.SCHEDULER:
-                self.request_hasher = RequestHasher(
-                    build_kv_hash_meta(vllm_config, 0) + suffix
-                )
-                self._seed = self.request_hasher.seed
-                self._other_rank_hashers = [
-                    RequestHasher(build_kv_hash_meta(vllm_config, pcp_rank) + suffix)
-                    for pcp_rank in range(1, self.pcp_world_size)
-                ]
-            else:
-                self._pcp_shard_hasher = RequestHasher(
-                    build_kv_hash_meta(vllm_config, self.pcp_rank) + suffix
-                )
+        if self._role == KVConnectorRole.SCHEDULER:
+            # Rank 0's keys ARE the scheduler's own hashes, so the chain
+            # itself has to carry the suffix; at TP=1 this is all there is.
+            self.request_hasher = RequestHasher(
+                build_kv_hash_meta(vllm_config, 0) + suffix
+            )
+            self._seed = self.request_hasher.seed
+            # ``_setup_stage_scoping`` rebuilds ``_other_rank_hashers`` from the
+            # TP rank shards at TP>1 and chains these pcp shards onto them.
+            self._pcp_shard_hashers = [
+                RequestHasher(build_kv_hash_meta(vllm_config, pcp_rank) + suffix)
+                for pcp_rank in range(1, self.pcp_world_size)
+            ]
+            if parallel_config.tensor_parallel_size == 1:
+                self._other_rank_hashers = list(self._pcp_shard_hashers)
+        else:
+            self._pcp_shard_hasher = RequestHasher(
+                build_kv_hash_meta(vllm_config, self.pcp_rank) + suffix
+            )
 
     def _setup_stage_scoping(self, vllm_config: "VllmConfig") -> None:
         """Create the hashers that namespace this connector's store keys.
@@ -2769,6 +2788,17 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 RequestHasher(build_kv_hash_meta(vllm_config, rank_id))
                 for rank_id in range(1, self.tp_size)
             ]
+            # Under PCP the state keys carry the pcp namespace on top of the
+            # TP key -- pcp(tp(block)) -- so the heat refresh needs those
+            # chains too. They go in before the PP stages chain onto the rank
+            # shards, which gives pcp(tp(stage(block))).
+            tp_shards = list(self._other_rank_hashers)
+            for pcp_shard in getattr(self, "_pcp_shard_hashers", ()):
+                self._other_rank_hashers.append(pcp_shard)
+                self._other_rank_hashers.extend(
+                    lambda block_id, p=pcp_shard, r=tp_shard: p(r(block_id))
+                    for tp_shard in tp_shards
+                )
         if not self._is_pp:
             return
 
@@ -4028,14 +4058,15 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         shard missing on any dcp rank has to mark the logical block, or the
         next lookup hits it again and reloads the missing shard.
 
-        Under pure PCP, dumps (and TP=1 loads, which need the pcp_rank
-        KDA namespace) delegate to ``_scope_blocks_pcp``.
+        Under PCP, dumps and loads alike delegate to ``_scope_blocks_pcp``:
+        the state keys carry this rank's pcp namespace, which the TP-only
+        scoping cannot derive.
         """
         if self._stage_hasher is None:
             stage_ids = ucm_ids
         else:
             stage_ids = [self._stage_hasher(block_id) for block_id in ucm_ids]
-        if getattr(self, "pcp_world_size", 1) > 1 and (is_dump or self.tp_size == 1):
+        if getattr(self, "pcp_world_size", 1) > 1:
             scope = self._scope_blocks_pcp
         else:
             scope = self._scope_blocks_tp
@@ -4118,121 +4149,91 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             mla_groups + kda_groups,
         )
 
+    def _pcp_scope_state_ids(self, tp_scoped: list[bytes]) -> list[bytes]:
+        """Re-key TP-scoped state ids into this rank's pcp namespace.
+
+        PCP rank 0 keeps the TP key: it is the key the scheduler looks up to
+        decide a hit. Every other pcp rank owns a section of its own, so it
+        hashes on top of the TP key and reads or writes the whole section
+        there, dump and load alike.
+        """
+        if getattr(self, "pcp_rank", 0) == 0:
+            return tp_scoped
+        shard_hasher = getattr(self, "_pcp_shard_hasher", None)
+        if shard_hasher is None:
+            raise RuntimeError(
+                "PCP state scoping requires _pcp_shard_hasher on pcp ranks above 0"
+            )
+        return [shard_hasher(block_id) for block_id in tp_scoped]
+
     def _scope_blocks_pcp(self, ucm_ids, vllm_ids, group_ids, full_attn_count, is_dump):
         """Rank-scope block IDs under PCP (entered from ``_scope_blocks``).
 
-        PCP replicates the gathered caches across ranks, so keys and loads
-        match the non-CP path and only dump responsibility changes:
-        replicated content spreads across the PCP axis (MLA over the
-        ``tp_size * pcp_world_size`` grid; KDA / non-MLA over each TP
-        position's PCP ranks).  Exception (TP=1): every PCP rank stores
-        its full KDA section under a pcp_rank namespace -- self-consistent
-        whether the state is head-sharded or replicated.
+        PCP replicates the gathered full-attention caches across ranks, so
+        their keys and loads match the non-CP path and only dump
+        responsibility changes: replicated content spreads across the PCP
+        axis (MLA over the ``tp_size * pcp_world_size`` grid; non-MLA full
+        attention over each TP position's PCP ranks).
+
+        State entries are never sliced. Every rank stores its full section
+        under its own (tp, pcp) namespace, dump and load alike -- correct
+        whether the engine head-shards the state over the TP x PCP grid or
+        replicates it. The namespace stacks on the TP key, which is the
+        scheduler's own id at TP=1: pcp rank 0 keeps it, the other pcp ranks
+        hash on top of it.
 
         Under DCP the full-attention entries already carry this rank's dcp
         shard key, so their only replicas are the TP ranks of one dcp
         position (DCP == PCP) or none (DCP == tp_size * pcp_world_size).
-        State entries are not dcp-sharded and keep the PCP replicas.
+        State entries are not dcp-sharded.
         """
         pcp_world_size = getattr(self, "pcp_world_size", 1)
         pcp_rank = getattr(self, "pcp_rank", 0)
         dcp_world_size = getattr(self, "dcp_world_size", 1)
         is_rank0 = self.tp_rank % self.tp_size == 0
+        # TP does not change the policy: every cache is per-TP namespaced (at
+        # TP=1 that is the scheduler's own ids), full attention is
+        # PCP-replicated, and state is sharded over the TP x PCP grid.
         if not self.is_mla:
-            if self.tp_size == 1:
-                # TP=1+PCP: GQA is PCP-gathered (shared keys, dumps spread
-                # across PCP ranks); GDN state takes a pcp_rank namespace
-                # with a full section per rank, dump and load alike.
-                state_ids = getattr(self, "_state_group_ids", None) or set()
-                is_state = [gid in state_ids for gid in group_ids]
-                fa_ucm = [b for b, s in zip(ucm_ids, is_state) if not s]
-                fa_vllm = [v for v, s in zip(vllm_ids, is_state) if not s]
-                fa_groups = [g for g, s in zip(group_ids, is_state) if not s]
-                st_ucm = [b for b, s in zip(ucm_ids, is_state) if s]
-                st_vllm = [v for v, s in zip(vllm_ids, is_state) if s]
-                st_groups = [g for g, s in zip(group_ids, is_state) if s]
-                if pcp_rank == 0:
-                    st_scoped = st_ucm
-                else:
-                    shard_hasher = getattr(self, "_pcp_shard_hasher", None)
-                    if shard_hasher is None:
-                        raise RuntimeError("PCP with TP=1 requires _pcp_shard_hasher")
-                    st_scoped = [shard_hasher(b) for b in st_ucm]
-                if is_dump and fa_ucm and dcp_world_size == 1:
-                    count = len(fa_ucm)
-                    start = count * pcp_rank // pcp_world_size
-                    end = count * (pcp_rank + 1) // pcp_world_size
-                    fa_ucm = fa_ucm[start:end]
-                    fa_vllm = fa_vllm[start:end]
-                    fa_groups = fa_groups[start:end]
-                return (
-                    fa_ucm + st_ucm,
-                    fa_ucm + st_scoped,
-                    fa_vllm + st_vllm,
-                    fa_groups + st_groups,
+            # Full attention is PCP-replicated, so dumps spread it across
+            # this TP position's PCP ranks (DCP shards it first, which leaves
+            # one writer per key). State keeps a full section per rank under
+            # its own (tp, pcp) namespace, dump and load alike.
+            if len(group_ids) != len(ucm_ids):
+                raise RuntimeError(
+                    "PCP state scoping needs one group id per block id: "
+                    f"blocks={len(ucm_ids)}, groups={len(group_ids)}"
                 )
-            # TP>1+PCP: every cache is per-TP namespaced, and dumps spread
-            # the PCP-replicated bytes across this TP position's PCP ranks.
-            scoped = ucm_ids if is_rank0 else [self.request_hasher(b) for b in ucm_ids]
-            if is_dump:
-                if dcp_world_size == 1:
-                    count = len(ucm_ids)
-                    start = count * pcp_rank // pcp_world_size
-                    end = count * (pcp_rank + 1) // pcp_world_size
-                    return (
-                        ucm_ids[start:end],
-                        scoped[start:end],
-                        vllm_ids[start:end],
-                        group_ids[start:end],
-                    )
-                # DCP shards full attention, so every (TP, dcp) key has one
-                # writer; only the state entries stay PCP-replicated.
-                state_ids = getattr(self, "_state_group_ids", None) or set()
-                state_index = [i for i, gid in enumerate(group_ids) if gid in state_ids]
-                count = len(state_index)
+            state_ids = getattr(self, "_state_group_ids", None) or set()
+            tp_scoped = (
+                ucm_ids if is_rank0 else [self.request_hasher(b) for b in ucm_ids]
+            )
+            fa_index = [i for i, gid in enumerate(group_ids) if gid not in state_ids]
+            st_index = [i for i, gid in enumerate(group_ids) if gid in state_ids]
+            if is_dump and dcp_world_size == 1:
+                count = len(fa_index)
                 start = count * pcp_rank // pcp_world_size
                 end = count * (pcp_rank + 1) // pcp_world_size
-                keep = [
-                    i for i, gid in enumerate(group_ids) if gid not in state_ids
-                ] + state_index[start:end]
-                return (
-                    [ucm_ids[i] for i in keep],
-                    [scoped[i] for i in keep],
-                    [vllm_ids[i] for i in keep],
-                    [group_ids[i] for i in keep],
-                )
-            return ucm_ids, scoped, vllm_ids, group_ids
-
+                fa_index = fa_index[start:end]
+            st_scoped = self._pcp_scope_state_ids([tp_scoped[i] for i in st_index])
+            return (
+                [ucm_ids[i] for i in fa_index] + [ucm_ids[i] for i in st_index],
+                [tp_scoped[i] for i in fa_index] + st_scoped,
+                [vllm_ids[i] for i in fa_index] + [vllm_ids[i] for i in st_index],
+                [group_ids[i] for i in fa_index] + [group_ids[i] for i in st_index],
+            )
         n = int(full_attn_count) if full_attn_count else 0
         mla_ucm, kda_ucm = ucm_ids[:n], ucm_ids[n:]
         mla_vllm, kda_vllm = vllm_ids[:n], vllm_ids[n:]
         mla_groups, kda_groups = group_ids[:n], group_ids[n:]
-        if self.tp_size == 1:
-            # TP=1+PCP: full KDA section per rank under a pcp_rank
-            # namespace; dump and load scope identically here.
-            if pcp_rank == 0:
-                kda_scoped = kda_ucm
-            else:
-                shard_hasher = getattr(self, "_pcp_shard_hasher", None)
-                if shard_hasher is None:
-                    raise RuntimeError("PCP with TP=1 requires _pcp_shard_hasher")
-                kda_scoped = [shard_hasher(b) for b in kda_ucm]
+        # KDA is sharded over the TP x PCP grid, so every rank owns a distinct
+        # section. It takes its own (tp, pcp) namespace and is never sliced:
+        # dump and load scope identically.
+        if is_rank0:
+            kda_tp_scoped = kda_ucm
         else:
-            # TP>1: KDA is TP-sharded and PCP-replicated; namespace is
-            # unchanged from the non-CP path, and dumps spread the
-            # PCP-replicated shard across this TP position's PCP ranks.
-            if is_rank0:
-                kda_scoped = kda_ucm
-            else:
-                kda_scoped = [self.request_hasher(b) for b in kda_ucm]
-            if is_dump:
-                count = len(kda_ucm)
-                start = count * pcp_rank // pcp_world_size
-                end = count * (pcp_rank + 1) // pcp_world_size
-                kda_ucm = kda_ucm[start:end]
-                kda_scoped = kda_scoped[start:end]
-                kda_vllm = kda_vllm[start:end]
-                kda_groups = kda_groups[start:end]
+            kda_tp_scoped = [self.request_hasher(b) for b in kda_ucm]
+        kda_scoped = self._pcp_scope_state_ids(kda_tp_scoped)
         if is_dump and n:
             # Spread the replicated MLA dump over the ranks that hold the same
             # latent content; slices are disjoint and their union is the whole
