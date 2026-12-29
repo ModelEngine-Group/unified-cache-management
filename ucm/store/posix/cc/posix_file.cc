@@ -78,6 +78,21 @@ Status PosixFile::Rename(const std::string& newName)
     return Status::OK();
 }
 
+Status PosixFile::Link(const std::string& newName)
+{
+    auto ret = link(path_.c_str(), newName.c_str());
+    auto eno = errno;
+    if (ret != 0) [[unlikely]] {
+        if (eno == EEXIST) { return Status::DuplicateKey(); }
+        if (eno == ENOENT || eno == ESTALE) { return Status::NotFound(); }
+        if (eno == ENOSPC || eno == EDQUOT) {
+            return FileError("link", path_, eno, Status::NoSpace());
+        }
+        return FileError("link", path_, eno);
+    }
+    return Status::OK();
+}
+
 Status PosixFile::Access(const int32_t mode)
 {
     auto ret = access(path_.c_str(), mode);
