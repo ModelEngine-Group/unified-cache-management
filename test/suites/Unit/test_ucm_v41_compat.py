@@ -1962,6 +1962,8 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             _retire_finished_req_id=lambda *_args: None,
             _should_defer_decode_dump=lambda *_: False,
             _update_decode_dump_cooldown=lambda *_: None,
+            _begin_step_dump_keys=lambda: None,
+            _record_step_dump_keys=lambda *_args, **_kwargs: None,
             hash_block_size=64,
             transient_group_ids={1},
             window_group_ids=[],
@@ -2049,6 +2051,8 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     _retire_finished_req_id=lambda *_args: None,
                     _should_defer_decode_dump=lambda *_: False,
                     _update_decode_dump_cooldown=lambda *_: None,
+                    _begin_step_dump_keys=lambda: None,
+                    _record_step_dump_keys=lambda *_args, **_kwargs: None,
                     window_group_ids=[1],
                     group_metas={
                         0: types.SimpleNamespace(token_block_size=64),

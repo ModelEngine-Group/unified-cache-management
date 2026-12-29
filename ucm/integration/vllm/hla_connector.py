@@ -2842,6 +2842,133 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             out.append(value)
         return out
 
+    def _split_hla_dump_keys(
+        self,
+        dump_keys: list[bytes],
+        dump_full_attn_count: int = 0,
+        dump_group_ids: Optional[list[int]] = None,
+    ) -> tuple[list[bytes], list[bytes]]:
+        """Split Scheduler dump keys into full-attention and state lists.
+
+        Dispatch metadata keeps FA keys first, then state. ``dump_group_ids``
+        is authoritative when present; MLA can also split on
+        ``dump_full_attn_count``. A bare key list cannot distinguish the two
+        groups, so MLA treats those keys as lookup keys and non-MLA treats
+        them as per-rank keys.
+        """
+        if not dump_keys:
+            return [], []
+        group_ids = list(dump_group_ids or [])
+        state_ids = getattr(self, "_state_group_ids", None) or set()
+        if group_ids and len(group_ids) == len(dump_keys) and state_ids:
+            fa_keys = [
+                key for key, gid in zip(dump_keys, group_ids) if gid not in state_ids
+            ]
+            state_keys = [
+                key for key, gid in zip(dump_keys, group_ids) if gid in state_ids
+            ]
+            return fa_keys, state_keys
+        if getattr(self, "is_mla", False):
+            full_attn_count = int(dump_full_attn_count or 0)
+            if full_attn_count:
+                return dump_keys[:full_attn_count], dump_keys[full_attn_count:]
+            return list(dump_keys), []
+        return list(dump_keys), []
+
+    def _hla_fa_keys_are_shared(self) -> bool:
+        # MLA latent is TP-replicated. TP=1 full attention, including PCP
+        # gathered GQA, keeps the Scheduler key. TP>1 non-MLA FA is per-rank.
+        return bool(getattr(self, "is_mla", False)) or int(
+            getattr(self, "tp_size", 1) or 1
+        ) == 1
+
+    def _hla_stage_dump_keys(self, stage: int, keys: list[bytes]) -> list[bytes]:
+        hasher = (getattr(self, "_stage_hashers", None) or {}).get(stage)
+        if hasher is None:
+            return list(keys)
+        return [hasher(key) for key in keys]
+
+    def _hla_dcp_fa_keys(self, stage_fa_keys: list[bytes]) -> list[bytes]:
+        keys = list(stage_fa_keys)
+        for dcp_rank in range(1, int(getattr(self, "dcp_world_size", 1) or 1)):
+            shard_hasher = RequestHasher(f"dcp_rank={dcp_rank}")
+            keys.extend(shard_hasher(key) for key in stage_fa_keys)
+        return keys
+
+    def _hla_rank_hashers_for_stage(self) -> list:
+        hashers = list(getattr(self, "_other_rank_hashers", []) or [])
+        if not getattr(self, "_is_pp", False):
+            return hashers
+        # PP setup appends stage hashers after the TP/PCP rank shards.
+        # Stage expansion already re-keys the Scheduler hashes, so only
+        # those original rank shards are applied to stage-scoped keys.
+        # TP=1+PCP stores PCP hashers in this prefix; tp_size-1 would be 0.
+        tp_size = int(getattr(self, "tp_size", 1) or 1)
+        if tp_size > 1:
+            rank_shards = tp_size - 1
+        else:
+            rank_shards = max(int(getattr(self, "pcp_world_size", 1) or 1) - 1, 0)
+        return hashers[:rank_shards]
+
+    def _expand_dump_keys_for_all_ranks(
+        self,
+        dump_keys: list[bytes],
+        dump_full_attn_count: int = 0,
+        dump_group_ids: Optional[list[int]] = None,
+    ) -> list[tuple[str, bytes]]:
+        if not dump_keys:
+            return []
+        fa_keys, state_keys = self._split_hla_dump_keys(
+            dump_keys, dump_full_attn_count, dump_group_ids
+        )
+        fa_shared = self._hla_fa_keys_are_shared()
+        pp_size = int(getattr(self, "pp_size", 1) or 1)
+        expanded: list[tuple[str, bytes]] = []
+        seen: set[tuple[str, bytes]] = set()
+
+        def add(rank: str, key: bytes) -> None:
+            item = (rank, key)
+            if item in seen:
+                return
+            seen.add(item)
+            expanded.append(item)
+
+        def add_per_rank(keys: list[bytes]) -> None:
+            rank_hashers = self._hla_rank_hashers_for_stage()
+            for key in keys:
+                add("0", key)
+                for rank, hasher in enumerate(rank_hashers, start=1):
+                    add(str(rank), hasher(key))
+
+        for stage in range(pp_size):
+            stage_fa = self._hla_dcp_fa_keys(
+                self._hla_stage_dump_keys(stage, fa_keys)
+            )
+            stage_state = self._hla_stage_dump_keys(stage, state_keys)
+            if fa_shared:
+                for key in stage_fa:
+                    add("shared", key)
+            else:
+                add_per_rank(stage_fa)
+            add_per_rank(stage_state)
+        return expanded
+
+    def _record_step_dump_keys(
+        self,
+        request_id: str,
+        dump_keys: list[bytes],
+        dump_full_attn_count: int = 0,
+        dump_group_ids: Optional[list[int]] = None,
+    ) -> None:
+        if not dump_keys:
+            return
+        recorded = getattr(self, "_step_dump_keys", None)
+        if recorded is None:
+            recorded = self._step_dump_keys = {}
+        recorded[request_id] = self._expand_dump_keys_for_all_ranks(
+            dump_keys, dump_full_attn_count, dump_group_ids
+        )
+
     def _lookup_all_stages(
         self,
         num_computed_tokens: int,
@@ -4038,6 +4165,15 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         dump_batch_id = (
             self._pin_dump_blocks(state_block_ids) if state_block_ids else None
         )
+
+        self._begin_step_dump_keys()
+        for request_id, dispatch in requests_dispatch_meta.items():
+            self._record_step_dump_keys(
+                request_id,
+                dispatch.dump_block_ids[0],
+                getattr(dispatch, "dump_full_attn_count", 0),
+                getattr(dispatch, "dump_group_ids", []),
+            )
 
         return UCMConnectorMetadata(
             requests_dispatch_meta,

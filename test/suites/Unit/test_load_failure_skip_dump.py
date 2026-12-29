@@ -117,6 +117,9 @@ def _make_direct_worker():
             "_record_load_error",
             "_record_counter",
             "update_connector_output",
+            "_mask_failed_dump_keys",
+            "_step_dump_key_maps_for_mask",
+            "_retire_step_dump_keys",
         },
         extra_defs={"_drop_null_vllm_blocks"},
     )
@@ -723,7 +726,12 @@ def test_partial_rank_load_failure_unpins_only_after_all_ranks_and_acks_sending(
     sched_cls, _ = _load_class_methods(
         UCM_SOURCE,
         "UCMDirectConnector",
-        {"update_connector_output"},
+        {
+            "update_connector_output",
+            "_mask_failed_dump_keys",
+            "_step_dump_key_maps_for_mask",
+            "_retire_step_dump_keys",
+        },
         globals_ns={"UCMWorkerMetadata": type(step_t_meta)},
     )
     sched_cls.update_connector_output(

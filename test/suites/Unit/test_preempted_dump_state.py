@@ -46,6 +46,9 @@ def connector(layerwise=False):
         "_rank_store_block_ids",
         "_generate_dispatch_meta",
         "_clear_load_failure",
+        "_expand_dump_keys_for_all_ranks",
+        "_begin_step_dump_keys",
+        "_record_step_dump_keys",
     }
     cls.body = [
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in methods
