@@ -1,0 +1,432 @@
+(function (root, factory) {
+    if (typeof module === 'object' && module.exports) { module.exports = factory(); }
+    else { root.KVCalcCore = factory(); }
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+    'use strict';
+
+    const PLATFORMS = {
+        'vllm': { id: 'vllm', label: 'vLLM (CUDA / ROCm / CPU)', short: 'vLLM', isAscend: false, isA5: false, defaultBlockSize: 64, blockHint: 'vLLM main default is 64; the selected attention backend may adjust it.' },
+        'vllm-ascend-a2': { id: 'vllm-ascend-a2', label: 'vLLM-Ascend · Atlas A2/A3', short: 'Ascend A2/A3', isAscend: true, isA5: false, defaultBlockSize: 128, blockHint: 'Ascend normally uses 128-token blocks; DSV4/V4.1 and packed C8/MXFP models have dedicated tables.' },
+        'vllm-ascend-a5': { id: 'vllm-ascend-a5', label: 'vLLM-Ascend · Ascend 950 (A5)', short: 'Ascend A5 (950)', isAscend: true, isA5: true, defaultBlockSize: 128, blockHint: 'Ascend 950 (A5) has packed FP4/FP8 cache formats and its own DSV4 page tables.' }
+    };
+
+    function getPlatform(id) { return PLATFORMS[id] || PLATFORMS['vllm']; }
+
+    function formatBytes(bytes) {
+        if (bytes >= Math.pow(1024, 3)) return (bytes / Math.pow(1024, 3)).toFixed(4) + ' GiB';
+        if (bytes >= Math.pow(1024, 2)) return (bytes / Math.pow(1024, 2)).toFixed(2) + ' MiB';
+        if (bytes >= 1024) return (bytes / 1024).toFixed(2) + ' KiB';
+        return bytes + ' B';
+    }
+    function cdiv(a, b) { return Math.ceil(a / b); }
+    function roundUp(x, alignment) { return Math.ceil(x / alignment) * alignment; }
+    function gcd(a, b) { return b === 0 ? a : gcd(b, a % b); }
+    function lcm(a, b) { return (a * b) / gcd(a, b); }
+
+    function reachableHashCount(tokens, lbs, sw, alignment) {
+        const need = cdiv(sw - 1, lbs);
+        const perSegment = Math.floor(alignment / lbs);
+        const numFull = Math.floor(tokens / lbs);
+        if (need >= perSegment) return numFull;
+        return Math.floor(numFull / perSegment) * need
+            + Math.max(0, numFull % perSegment - (perSegment - need));
+    }
+
+    function approximateGcd(sizes, lowerBound) {
+        let bestD = lowerBound, bestPad = Infinity;
+        const hi = Math.max.apply(null, sizes);
+        for (let d = lowerBound; d <= hi; d++) {
+            let pad = 0;
+            for (const s of sizes) pad += cdiv(s, d) * d - s;
+            if (pad < bestPad || (pad === bestPad && d > bestD)) { bestPad = pad; bestD = d; }
+        }
+        return bestD;
+    }
+
+    function classifyStandardArchitecture(config) {
+        const isDSA = !!(config.kv_lora_rank && config.qk_rope_head_dim && config.index_head_dim && !config.compress_ratios);
+        const isMLA = !!(config.kv_lora_rank && config.qk_rope_head_dim && !config.index_head_dim && !config.compress_ratios);
+        return { isDSA: isDSA, isMLA: isMLA, isGQA: !!config.head_dim && !isDSA && !isMLA };
+    }
+
+    function indexerRowBytes(indexHeadDim, precision, autoBf16) {
+        const dim = Number(indexHeadDim) || 0;
+        if (precision === 'bf16') return dim * 2;
+        if (precision === 'fp8') return dim;
+        if (autoBf16) return dim * 2;
+        // vLLM DeepSeek V3.2: uint8/fp8 payload plus one fp32 scale per 128 dims.
+        return dim + Math.floor(dim / 128) * 4;
+    }
+
+    function computeStandardSpec(config, params) {
+        params = params || {};
+        const tp = Number(params.tp) || 1;
+        const blockSize = Number(params.blockSize) || 64;
+        const dtypeSize = Number(params.dtypeSize) || 2;
+        const indexerPrecision = params.indexerPrecision || 'auto';
+        const arch = params.modelArch || classifyStandardArchitecture(config);
+        const numLayers = Number(config.num_hidden_layers) || 0;
+        const kvHeads = Number(config.num_key_value_heads || config.num_attention_heads) || 1;
+        const numAttnHeads = Number(config.num_attention_heads) || 1;
+        const hdim = Number(config.head_dim) || (Number(config.hidden_size) || 0) / numAttnHeads;
+        const warnings = [];
+        let rankShared = false;
+        let blockDataSize = 0;
+        let blockFormula = '';
+        let kvHeadsPerRank = null;
+        let indexerBytes = 0;
+        let mainLayerBytes = 0;
+        let indexerLayers = 0;
+        let archLabel = '';
+        const loopSwaLayers = Number(config.loop_swa_layers) || 0;
+        const loopSwaWindow = Number(config.loop_swa_window) || 128;
+
+        if (arch.isDSA) {
+            rankShared = true;
+            const kvLora = Number(config.kv_lora_rank) || 0;
+            const rope = Number(config.qk_rope_head_dim) || 0;
+            const indexHeadDim = Number(config.index_head_dim) || 0;
+            mainLayerBytes = (kvLora + rope) * dtypeSize;
+            indexerLayers = Number(config.indexer_full_layers) || numLayers;
+            indexerBytes = indexerRowBytes(indexHeadDim, indexerPrecision, false);
+            blockDataSize = numLayers * blockSize * mainLayerBytes + indexerLayers * blockSize * indexerBytes;
+            blockFormula = String(numLayers) + ' × ' + String(blockSize) + ' × ((' + String(kvLora) + ' + ' + String(rope) + ') × ' + String(dtypeSize) + ') + ' + String(indexerLayers) + ' × ' + String(blockSize) + ' × ' + String(indexerBytes) + ' = ' + blockDataSize.toLocaleString() + ' B';
+            archLabel = 'DSA (MLA + Lightning Indexer)';
+        } else if (arch.isMLA) {
+            rankShared = true;
+            const kvLora = Number(config.kv_lora_rank) || 0;
+            const rope = Number(config.qk_rope_head_dim) || 0;
+            mainLayerBytes = (kvLora + rope) * dtypeSize;
+            blockDataSize = numLayers * blockSize * mainLayerBytes;
+            blockFormula = String(numLayers) + ' × ' + String(blockSize) + ' × (' + String(kvLora) + ' + ' + String(rope) + ') × ' + String(dtypeSize) + ' = ' + blockDataSize.toLocaleString() + ' B';
+            archLabel = 'MLA (Multi-head Latent Attention)';
+        } else if (config.sparse_attention) {
+            rankShared = false;
+            kvHeadsPerRank = Math.max(1, Math.floor(kvHeads / tp));
+            if (tp > kvHeads) {
+                warnings.push('TP=' + String(tp) + ' exceeds total KV heads=' + String(kvHeads) + ': every rank keeps at least one KV head, so the KV heads are replicated across TP ranks.');
+            }
+            const indexHeadDim = Number(config.index_head_dim) || 0;
+            indexerLayers = Number(config.sparse_attention_layers) || 0;
+            indexerBytes = indexerLayers > 0 ? indexerRowBytes(indexHeadDim, indexerPrecision, true) : 0;
+            mainLayerBytes = 2 * kvHeadsPerRank * hdim * dtypeSize;
+            blockDataSize = numLayers * blockSize * mainLayerBytes + indexerLayers * blockSize * indexerBytes;
+            blockFormula = '2 × ' + String(numLayers) + ' × ' + String(blockSize) + ' × max(1, floor(' + String(kvHeads) + '/' + String(tp) + ')=' + String(kvHeadsPerRank) + ') × ' + String(hdim) + ' × ' + String(dtypeSize) + (indexerLayers > 0 ? ' + ' + String(indexerLayers) + ' × ' + String(blockSize) + ' × ' + String(indexerBytes) : '') + ' = ' + blockDataSize.toLocaleString() + ' B';
+            archLabel = 'MSA (Sparse Attention)';
+        } else {
+            rankShared = false;
+            kvHeadsPerRank = Math.max(1, Math.floor(kvHeads / tp));
+            if (tp > kvHeads) {
+                warnings.push('TP=' + String(tp) + ' exceeds total KV heads=' + String(kvHeads) + ': every rank keeps at least one KV head, so the KV heads are replicated across TP ranks.');
+            }
+            mainLayerBytes = 2 * kvHeadsPerRank * hdim * dtypeSize;
+            blockDataSize = numLayers * blockSize * mainLayerBytes;
+            blockFormula = '2 × ' + String(numLayers) + ' × ' + String(blockSize) + ' × max(1, floor(' + String(kvHeads) + '/' + String(tp) + ')=' + String(kvHeadsPerRank) + ') × ' + String(hdim) + ' × ' + String(dtypeSize) + ' = ' + blockDataSize.toLocaleString() + ' B';
+            if (kvHeads === numAttnHeads) archLabel = 'MHA (Multi-Head Attention)';
+            else if (kvHeads === 1) archLabel = 'MQA (Multi-Query Attention)';
+            else archLabel = 'GQA (Grouped-Query Attention)';
+            if (arch.isHybridModel) archLabel = 'Hybrid (standard-tab GQA fallback; use Hybrid tab)';
+        }
+
+        return {
+            archLabel: archLabel, rankShared: rankShared, blockDataSize: blockDataSize, blockFormula: blockFormula,
+            kvHeads: kvHeads, kvHeadsPerRank: kvHeadsPerRank, hdim: hdim,
+            mainLayerBytes: mainLayerBytes, indexerBytes: indexerBytes, indexerLayers: indexerLayers,
+            indexerPrecision: indexerPrecision, loopSwaLayers: loopSwaLayers, loopSwaWindow: loopSwaWindow,
+            dtypeSize: dtypeSize, blockSize: blockSize, warnings: warnings
+        };
+    }
+    function resolveLinearHybridKernel(isMLA, isAscend) {
+        // Current vLLM main uses MultipleOf(16)/preferred>=64 for GQA; vLLM-Ascend's
+        // attention/MLA kernels declare [128], so the hybrid alignment kernel grows to 128.
+        return isMLA ? 128 : (isAscend ? 128 : 16);
+    }
+
+    const DSV4_PAGE_TABLES = {
+        a2: {
+            32: [[32, 32, 2, 8], [4160, 32768]],
+            64: [[64, 64, 4, 16], [8320, 65536]],
+            128: [[128, 128, 8, 32], [16640, 131072]]
+        },
+        a5_fp8: {
+            32: [[32, 32, 2, 4], [4224, 19456]],
+            64: [[64, 64, 4, 8], [8448, 38912]],
+            128: [[128, 128, 8, 16], [16896, 77824]]
+        },
+        a5_bf16: {
+            32: [[32, 32, 2, 4], [4224, 32768]],
+            64: [[64, 64, 4, 8], [8448, 65536]],
+            128: [[128, 128, 8, 16], [16896, 131072]]
+        }
+    };
+
+    function deriveDSv4Params(config, bs, hardwareId, kvDtype, mtp) {
+        const platform = getPlatform(hardwareId);
+        const isAscend = platform.isAscend;
+        const isA5 = platform.isA5;
+        const requestedDtype = kvDtype || 'auto';
+        const dtypeSizes = { 'float32': 4, 'float16': 2, 'bfloat16': 2, 'int8': 1 };
+        const modelDtype = config.dtype || 'bfloat16';
+        const modelDt = dtypeSizes[modelDtype] || 2;
+        const ssmDt = 4;
+        const headDim = Number(config.head_dim) || 512;
+        const indexHeadDim = Number(config.index_head_dim) || 128;
+        const windowSize = Number(config.sliding_window) || 128;
+        const ratios = config.compress_ratios || [];
+        const decoderRatios = ratios.slice(0, -1);
+        let numC4a = 0, numC128a = 0, numSwaOnly = 0;
+        for (const r of decoderRatios) {
+            if (r === 4) numC4a++; else if (r === 128) numC128a++; else numSwaOnly++;
+        }
+        const numTotalDecoder = decoderRatios.length;
+        const numTotalLayers = numTotalDecoder + (mtp ? 1 : 0);
+
+        let effectiveDtype, mlaRow, swaRow, indexRow;
+        if (!isAscend) {
+            // Preserve the CUDA fp8_ds_mla formula used by the existing calculator.
+            effectiveDtype = 'fp8_ds_mla';
+            mlaRow = 584; swaRow = 584; indexRow = 132;
+        } else if (requestedDtype === 'fp8') {
+            if (!isA5) throw new Error('vLLM-Ascend A2/A3 does not support fp8 KV for DeepSeek V4; choose auto or int8.');
+            effectiveDtype = 'fp8';
+            mlaRow = headDim + 96; swaRow = headDim + 96; indexRow = indexHeadDim + 4;
+        } else if (requestedDtype === 'int8') {
+            if (isA5) throw new Error('Ascend 950 (A5) DeepSeek V4 supports auto/BF16 or fp8; int8 is an A2/A3 path.');
+            effectiveDtype = 'int8';
+            mlaRow = headDim; swaRow = headDim; indexRow = indexHeadDim + 2;
+        } else {
+            effectiveDtype = 'bfloat16';
+            mlaRow = headDim * modelDt; swaRow = headDim * modelDt;
+            indexRow = indexHeadDim + (isA5 ? 4 : 2);
+        }
+
+        let pageSpec = null;
+        let pageTableKey = null;
+        if (isAscend) {
+            pageTableKey = isA5 ? (effectiveDtype === 'fp8' ? 'a5_fp8' : 'a5_bf16') : 'a2';
+            const table = DSV4_PAGE_TABLES[pageTableKey];
+            pageSpec = table && table[bs];
+            if (!pageSpec) throw new Error(`Ascend DeepSeek V4 requires block size 32/64/128; got ${bs}.`);
+        }
+
+        const bucketBase = Math.min(numC4a, numC128a) || 1;
+        const buckets = [numC4a, numC128a, numTotalDecoder, numC4a, numC128a];
+        const numLayerTuples = approximateGcd(buckets, bucketBase);
+        const hashBlockSize = isAscend ? bs * 4 : 256;
+
+        let hbmBlockDataSize, hbmFormula;
+        if (!isAscend) {
+            const fp8Alignment = 576;
+            const g0Mla = numC4a * roundUp(bs / 4 * mlaRow, fp8Alignment)
+                + numC128a * roundUp(bs / 128 * mlaRow, fp8Alignment)
+                + numC4a * roundUp(bs / 4 * indexRow, fp8Alignment);
+            const swaSubgroups = cdiv(numTotalDecoder, numLayerTuples);
+            const swaSub1 = cdiv(numTotalDecoder, swaSubgroups);
+            const g1Swa = swaSub1 * roundUp(64 * mlaRow, fp8Alignment);
+            const c4AttnCompPerHash = 4 * (4 * headDim) * ssmDt;
+            const c4IdxCompPerHash = 4 * headDim * ssmDt;
+            const c128CompPerHash = 8 * (2 * headDim) * ssmDt;
+            const g3C4comp = numC4a * roundUp(c4AttnCompPerHash, fp8Alignment)
+                + numC4a * roundUp(c4IdxCompPerHash, fp8Alignment);
+            const g4C128comp = numC128a * roundUp(c128CompPerHash, fp8Alignment);
+            hbmBlockDataSize = Math.max(g0Mla, g1Swa, g3C4comp, g4C128comp);
+            hbmFormula = `max(G0_MLA=${g0Mla.toLocaleString()}, G1_SWA=${g1Swa.toLocaleString()}, G3_C4comp=${g3C4comp.toLocaleString()}, G4_C128comp=${g4C128comp.toLocaleString()})`;
+        } else {
+            const tupleBytes = bs * (mlaRow + indexRow);
+            hbmBlockDataSize = numLayerTuples * tupleBytes + (mtp ? bs * mlaRow : 0);
+            hbmFormula = `${numLayerTuples} × ${bs} × (${mlaRow} + ${indexRow})` + (mtp ? ` + ${bs}×${mlaRow} (MTP)` : '');
+        }
+
+        const c4StateDim = 4 * headDim;
+        const c4CompPerHash = 4 * c4StateDim * ssmDt + 4 * headDim * ssmDt;
+        let faRaw, waRaw, faFormula, waFormula, swaPerHash, c128PerBsToken;
+        if (!isAscend) {
+            const swaPage = 64 * mlaRow;
+            const c4IndexerPage = 64 * indexRow;
+            const c128MlaPerLayer = 2 * mlaRow;
+            faRaw = (swaPage + c4IndexerPage) * numC4a + c128MlaPerLayer * numC128a;
+            waRaw = swaPage * 2 * numTotalLayers + c4CompPerHash * numC4a;
+            faFormula = `(${swaPage}+${c4IndexerPage})×${numC4a} + ${c128MlaPerLayer}×${numC128a}`;
+            waFormula = `${swaPage * 2}×${numTotalLayers} + ${c4CompPerHash}×${numC4a}`;
+            swaPerHash = swaPage;
+            c128PerBsToken = 0;
+        } else {
+            c128PerBsToken = mlaRow * 4 / 128;
+            swaPerHash = windowSize * swaRow;
+            faRaw = bs * ((mlaRow + indexRow) * numC4a + c128PerBsToken * numC128a);
+            waRaw = swaPerHash * numTotalLayers + c4CompPerHash * numC4a;
+            faFormula = `${bs} × ((${mlaRow} + ${indexRow})×${numC4a} + ${c128PerBsToken}×${numC128a})`;
+            waFormula = `${swaPerHash}×${numTotalLayers} + ${c4CompPerHash}×${numC4a}`;
+        }
+        const faFile = roundUp(faRaw, 4096);
+        const waFile = roundUp(waRaw, 4096);
+
+        const c4StateLbs = bs / 16;
+        const c128StateLbs = isAscend ? (isA5 ? bs / 8 : bs / 4) : 8;
+        const groups = isAscend ? [
+            { name: 'G0 C4 MLA', lbs: bs * 4, isFA: true, sw: null },
+            { name: 'G1 C128 MLA', lbs: bs * 128, isFA: true, sw: null },
+            { name: 'G2 SWA', lbs: bs, isFA: false, sw: windowSize },
+            { name: 'G3 SWA+MTP', lbs: bs, isFA: false, sw: windowSize },
+            { name: 'G4 C4 comp', lbs: c4StateLbs, isFA: false, sw: 8 },
+            { name: 'G5 C128 comp', lbs: c128StateLbs, isFA: false, sw: 128 }
+        ] : [
+            { name: 'G0 MLA', lbs: bs, isFA: true, sw: null },
+            { name: 'G1 SWA', lbs: 64, isFA: false, sw: windowSize },
+            { name: 'G2 SWA+MTP', lbs: 64, isFA: false, sw: windowSize },
+            { name: 'G3 C4 comp', lbs: 4, isFA: false, sw: 8 },
+            { name: 'G4 C128 comp', lbs: 8, isFA: false, sw: 128 }
+        ];
+        const alignmentTokens = groups.map(g => g.lbs).reduce((a, b) => lcm(a, b));
+
+        return {
+            bs: bs, isAscend: isAscend, isA5: isA5, platformId: platform.id, platformLabel: platform.label,
+            kvDtype: effectiveDtype, requestedKvDtype: requestedDtype, mtp: mtp, modelDtype: modelDtype,
+            hashBlockSize: hashBlockSize, headDim: headDim, indexHeadDim: indexHeadDim, windowSize: windowSize,
+            numC4a: numC4a, numC128a: numC128a, numSwaOnly: numSwaOnly, numTotalDecoder: numTotalDecoder,
+            numTotalLayers: numTotalLayers, numLayerTuples: numLayerTuples,
+            rows: { main: mlaRow, swa: swaRow, indexer: indexRow },
+            mlaPerToken: mlaRow, indexerPerTokenAscend: indexRow, swaPerHash: swaPerHash,
+            c128PerBsToken: c128PerBsToken, c4CompPerHash: c4CompPerHash,
+            hbmBlockDataSize: hbmBlockDataSize, hbmFormula: hbmFormula,
+            faFile: faFile, waFile: waFile, faFormula: faFormula, waFormula: waFormula,
+            pageSpec: pageSpec, pagePads: pageSpec ? pageSpec[1] : null, pageLayout: pageSpec ? pageSpec[0] : null,
+            pageTableKey: pageTableKey, alignmentTokens: alignmentTokens, groups: groups
+        };
+    }
+
+    function deriveDSv41Params(config, hardwareId, kvDtype, tokens, options) {
+        const platform = getPlatform(hardwareId);
+        const isAscend = platform.isAscend;
+        const isA5 = platform.isA5;
+        const requested = kvDtype || 'auto';
+        const opts = (typeof options === 'number') ? { blockSize: options } : (options || {});
+        const blockSize = Number(opts.blockSize) || (isAscend ? 128 : 64);
+        const chunkPrefill = Number(opts.chunkPrefill) || 2048;
+        const headDim = Number(config.head_dim) || 512;
+        const indexHeadDim = Number(config.index_head_dim) || 128;
+        const slidingWindow = Number(config.sliding_window) || 128;
+        const numLayers = Number(config.num_hidden_layers) || 0;
+        const ratios = config.compress_ratios || [];
+        const ids = (config.kv_source_layer_ids || []).filter(function(id) { return id >= 0 && id < numLayers; });
+        let ratio2Sources = 0, ratio1Sources = 0;
+        ids.forEach(function(id) {
+            const r = Number(ratios[id]);
+            if (r === 2) ratio2Sources++;
+            else if (r === 1) ratio1Sources++;
+        });
+        const t = Math.max(0, Number(tokens) || 0);
+        const entries = ratio2Sources * Math.floor(t / 2) + ratio1Sources * t;
+
+        let effectiveDtype, kvEntryBytes, indexerEntryBytes;
+        if (!isAscend) {
+            effectiveDtype = 'fp4_packed'; kvEntryBytes = 288; indexerEntryBytes = 68;
+        } else if (isA5) {
+            if (requested === 'int8') throw new Error('Ascend 950 (A5) DeepSeek V4.1 uses packed caches; int8 is an A2/A3 path.');
+            effectiveDtype = requested === 'fp8' ? 'fp8_packed' : 'fp4_packed';
+            kvEntryBytes = 320; indexerEntryBytes = 68;
+        } else if (requested === 'fp8') {
+            throw new Error('vLLM-Ascend A2/A3 does not support fp8 KV for DeepSeek V4.1; choose auto or int8.');
+        } else if (requested === 'int8') {
+            effectiveDtype = 'int8_swa_bf16';
+            kvEntryBytes = 544; indexerEntryBytes = 130;
+        } else {
+            effectiveDtype = 'bfloat16';
+            kvEntryBytes = 1024; indexerEntryBytes = 130;
+        }
+        const logicalBytesPerSequence = entries * (kvEntryBytes + indexerEntryBytes);
+        const result = {
+            platformId: platform.id, platformLabel: platform.label, isAscend: isAscend, isA5: isA5,
+            kvDtype: effectiveDtype, requestedKvDtype: requested, tokens: t,
+            entries: entries, kvSourceLayers: ids, ratio2Sources: ratio2Sources, ratio1Sources: ratio1Sources,
+            kvEntryBytes: kvEntryBytes, indexerEntryBytes: indexerEntryBytes,
+            blockSize: blockSize, logicalBytesPerSequence: logicalBytesPerSequence,
+            bytesPerSequence: logicalBytesPerSequence,
+            bytesPerToken: t > 0 ? logicalBytesPerSequence / t : (ratio2Sources / 2 + ratio1Sources) * (kvEntryBytes + indexerEntryBytes),
+            excludedSwa: true, mtpLayers: Number(config.num_nextn_predict_layers) || 0,
+            headDim: headDim, indexHeadDim: indexHeadDim, slidingWindow: slidingWindow,
+            isPagePacked: false, hbmOccupancyBytes: logicalBytesPerSequence,
+            ucmBlockwiseBytes: logicalBytesPerSequence, ucmChunkwiseBytes: logicalBytesPerSequence
+        };
+        if (!isAscend) return result;
+
+        // Ascend V4.1 packs all persistent caches into one shared physical pool:
+        // one page slot per KV source, with SWA and compressor-state pages
+        // aliased into the same slot. A slot's capacity is the max of its aliases.
+        const swaRow = isA5 ? 544 : 1024; // A5 MXFP8 SWA; A2/A3 BF16 (also for int8_swa_bf16)
+        const statePageBytes = 32 * (2 * headDim) * 4; // STATE_RING_ROWS=32, FP32 [kv, score]
+        const swaPageBytes = blockSize * swaRow;
+        const sources = ids.map(function(id) {
+            const ratio = Number(ratios[id]) || 1;
+            const states = Math.floor(blockSize / ratio);
+            const longPageBytes = states * kvEntryBytes;
+            const indexPageBytes = states * indexerEntryBytes;
+            let capacity = Math.max(longPageBytes + indexPageBytes, swaPageBytes);
+            if (ratio > 1) capacity = Math.max(capacity, statePageBytes);
+            return {
+                id: id, ratio: ratio, states: states,
+                longPageBytes: longPageBytes, indexPageBytes: indexPageBytes,
+                statePageBytes: ratio > 1 ? statePageBytes : 0,
+                capacityBytes: capacity
+            };
+        });
+        const swaCounts = [];
+        for (let s = 0; s < sources.length; s++) {
+            swaCounts.push(Math.max(0, Math.ceil((numLayers - s) / sources.length)));
+        }
+        let poolBytesPerBlock = 0;
+        let waPayloadBytes = 0;
+        sources.forEach(function(src, idx) {
+            poolBytesPerBlock += src.capacityBytes;
+            waPayloadBytes += swaCounts[idx] * src.capacityBytes;
+        });
+        const tailBlocks = numLayers > 0 ? Math.max(Math.ceil(slidingWindow / blockSize), 1) : 0;
+        // DeepSeek V4.1 Flash supports SWA replay: WA is rebuilt from the
+        // compressed cache on load instead of being persisted, so UCM stores
+        // only the FA page. The physical page pool still includes the SWA page
+        // capacity because it is aliased inside each source slot.
+        const faBytesPerBlock = poolBytesPerBlock;
+        const hashBlocks = Math.floor(t / blockSize);
+        const actualChunk = Math.max(blockSize, Math.floor(chunkPrefill / blockSize) * blockSize);
+        const numChunks = t > 0 ? cdiv(t, actualChunk) : 0;
+        result.isPagePacked = true;
+        result.hashBlocks = hashBlocks;
+        result.numChunks = numChunks;
+        result.chunkPrefill = chunkPrefill;
+        result.alignedChunk = actualChunk;
+        result.poolBytesPerBlock = poolBytesPerBlock;
+        result.faBytesPerBlock = faBytesPerBlock;
+        result.swaReplay = true;
+        result.waBytesPerBlock = 0;
+        result.swaPageBytes = swaPageBytes;
+        result.statePageBytes = statePageBytes;
+        result.tailBlocks = tailBlocks;
+        result.swaLayers = numLayers;
+        result.swaCounts = swaCounts;
+        result.sources = sources;
+        result.hbmOccupancyBytes = hashBlocks * poolBytesPerBlock;
+        result.ucmBlockwiseBytes = hashBlocks * faBytesPerBlock;
+        result.ucmChunkwiseBytes = hashBlocks * faBytesPerBlock;
+        result.bytesPerSequence = result.hbmOccupancyBytes;
+        result.bytesPerToken = t > 0 ? result.hbmOccupancyBytes / t : 0;
+        return result;
+    }
+    return {
+        PLATFORMS: PLATFORMS,
+        getPlatform: getPlatform,
+        formatBytes: formatBytes,
+        cdiv: cdiv,
+        roundUp: roundUp,
+        gcd: gcd,
+        lcm: lcm,
+        reachableHashCount: reachableHashCount,
+        approximateGcd: approximateGcd,
+        classifyStandardArchitecture: classifyStandardArchitecture,
+        indexerRowBytes: indexerRowBytes,
+        computeStandardSpec: computeStandardSpec,
+        resolveLinearHybridKernel: resolveLinearHybridKernel,
+        DSV4_PAGE_TABLES: DSV4_PAGE_TABLES,
+        deriveDSv4Params: deriveDSv4Params,
+        deriveDSv41Params: deriveDSv41Params
+    };
+});
