@@ -3836,3 +3836,238 @@ def test_layerwise_failed_load_filters_dump_keys_and_rebuilds_addresses(
     assert connector.kv_cache_layout.extract_block_addrs.call_args.args == ([22],)
     connector.wait_for_save()
     assert connector._async_dump_req_ids == {"healthy"}
+
+
+def _defer_finalize_fawa_connector():
+    _reset_fakes()
+    import numpy as np
+
+    from ucm.integration.vllm.hma_connector import (
+        FAWADumpTask,
+        UCMFAWAConnector,
+    )
+
+    connector = object.__new__(UCMFAWAConnector)
+    connector.use_decode_offload = True
+    connector._wait_for_save_called = False
+    connector._flushed_final_dump_req_ids = set()
+    connector._reported_dump_batch_id = False
+    connector._open_dump_batch_ids = set()
+    connector._bound_async_load_event = 0
+    connector._async_load_event_refs = {}
+    connector._dump_batches_reaped_this_step = False
+    connector._failure_req_ids = set()
+    connector._pending_fawa_loads = {}
+    connector._finished_async_load_req_ids = set()
+    connector._failed_fawa_loads = set()
+    connector._dump_batches = []
+    connector._async_dump_req_ids = set()
+    connector._finished_dumping_req_ids = set()
+    connector._connector_worker_meta = SimpleNamespace(completed_dump_batches={})
+    connector.dump_owner_size = 1
+    connector.dump_owner_rank = 0
+    connector.window_group_ids = [1]
+    connector.fa_group_ids = [0]
+    connector.wa_dump_block_wise = False
+    connector.file_size = {"FA": 100, "WA": 40}
+    connector._extract_fa_ptr = lambda keys, *args, **kwargs: np.zeros(
+        (len(keys), 1), dtype=np.uint64
+    )
+    connector._extract_wa_ptr = lambda keys, *args, **kwargs: np.zeros(
+        (len(keys), 1), dtype=np.uint64
+    )
+
+    event_seq = [10]
+
+    def next_event():
+        val = event_seq[0]
+        event_seq[0] += 1
+        return val
+
+    connector._get_event_handle = next_event
+    connector.device = SimpleNamespace(destroy_event_handle=lambda event_handle: None)
+
+    class FakeStore:
+        def check(self, task):
+            return task["done"]
+
+    connector.fa_store = FakeStore()
+    connector.wa_store = FakeStore()
+    submitted = []
+
+    def submit(label, store, keys, ptrs, event_handle, block_ids_by_request):
+        task = {
+            "label": label,
+            "keys": list(keys),
+            "event": event_handle,
+            "done": False,
+        }
+        submitted.append(task)
+        return FAWADumpTask(label, store, task, len(keys), event_handle)
+
+    connector._submit_dump_task = submit
+    connector._rank_consistency = SimpleNamespace(
+        wait_dump=lambda task: None,
+        finish_dump=lambda req_ids: None,
+    )
+    connector._get_connector_metadata = lambda: connector._connector_metadata
+    return connector, submitted, event_seq
+
+
+def _fawa_req_meta(key):
+    return SimpleNamespace(
+        dump_keys=[key],
+        dump_hash_start=0,
+        dump_hash_end=1,
+        dump_vllm_block_ids=([1], [2]),
+        dump_fa=True,
+        dump_wa=True,
+        dump_wa_tail_only=False,
+    )
+
+
+def test_fawa_defer_finalize_splits_finished_and_active_dumps():
+    from ucm.integration.vllm.hma_connector import UCMFAWAConnectorMetadata
+
+    connector, submitted, event_seq = _defer_finalize_fawa_connector()
+    connector._connector_metadata = UCMFAWAConnectorMetadata(
+        request_meta={
+            "r_fin": _fawa_req_meta(b"fin"),
+            "r_active": _fawa_req_meta(b"act"),
+        },
+        dump_batch_id=21,
+    )
+
+    assert connector.get_finished({"r_fin"}) == (None, None)
+    assert connector._wait_for_save_called is False
+    assert connector._connector_worker_meta.completed_dump_batches == {}
+    assert [(t["label"], t["keys"]) for t in submitted] == [
+        ("FA", [b"fin"]),
+        ("WA", [b"fin"]),
+    ]
+    assert [t["event"] for t in submitted] == [10, 11]
+
+    for t in submitted:
+        t["done"] = True
+    assert connector.get_finished(set()) == ({"r_fin"}, None)
+    assert "r_fin" not in connector._async_dump_req_ids
+
+    event_seq[0] = 20
+    connector.wait_for_save()
+    assert [(t["label"], t["keys"]) for t in submitted] == [
+        ("FA", [b"fin"]),
+        ("WA", [b"fin"]),
+        ("FA", [b"act"]),
+        ("WA", [b"act"]),
+    ]
+    assert [t["event"] for t in submitted[2:]] == [20, 21]
+    assert "r_fin" not in connector._async_dump_req_ids
+    assert connector._connector_worker_meta.completed_dump_batches == {}
+
+    for t in submitted[2:]:
+        t["done"] = True
+    connector._dump_batches_reaped_this_step = False
+    assert connector.get_finished(set()) == (None, None)
+    assert connector._connector_worker_meta.completed_dump_batches == {21: 1}
+
+
+def test_fawa_defer_finalize_fin_only_reports_batch_id_once():
+    from ucm.integration.vllm.hma_connector import UCMFAWAConnectorMetadata
+
+    connector, submitted, _event_seq = _defer_finalize_fawa_connector()
+    connector._connector_metadata = UCMFAWAConnectorMetadata(
+        request_meta={"r_fin": _fawa_req_meta(b"fin")},
+        dump_batch_id=22,
+    )
+
+    assert connector.get_finished({"r_fin"}) == (None, None)
+    assert connector.get_finished({"r_fin"}) == (None, None)
+    assert connector._reported_dump_batch_id is True
+    assert len(submitted) == 2
+
+    connector.wait_for_save()
+    assert len(submitted) == 2
+    for t in submitted:
+        t["done"] = True
+    assert connector.get_finished(set()) == ({"r_fin"}, None)
+    assert connector._connector_worker_meta.completed_dump_batches == {22: 1}
+
+
+def test_fawa_defer_finalize_batch_id_waits_for_all_split_batches():
+    from ucm.integration.vllm.hma_connector import UCMFAWAConnectorMetadata
+
+    # Subcase 1: wait_for_save submits no tasks while Batch_1 is still running.
+    connector, submitted, _event_seq = _defer_finalize_fawa_connector()
+    connector._failure_req_ids = {"r_active"}
+    connector._connector_metadata = UCMFAWAConnectorMetadata(
+        request_meta={
+            "r_fin": _fawa_req_meta(b"fin"),
+            "r_active": _fawa_req_meta(b"act"),
+        },
+        dump_batch_id=23,
+    )
+    assert connector.get_finished({"r_fin"}) == (None, None)
+    connector.wait_for_save()
+    assert len(submitted) == 2
+    assert connector._connector_worker_meta.completed_dump_batches == {}
+    for t in submitted:
+        t["done"] = True
+    assert connector.get_finished(set()) == ({"r_fin"}, None)
+    assert connector._connector_worker_meta.completed_dump_batches == {23: 1}
+
+    # Subcase 2: Batch_1 finishes before wait_for_save submits no tasks.
+    connector, submitted, _event_seq = _defer_finalize_fawa_connector()
+    connector._failure_req_ids = {"r_active"}
+    connector._connector_metadata = UCMFAWAConnectorMetadata(
+        request_meta={
+            "r_fin": _fawa_req_meta(b"fin"),
+            "r_active": _fawa_req_meta(b"act"),
+        },
+        dump_batch_id=24,
+    )
+    assert connector.get_finished({"r_fin"}) == (None, None)
+    for t in submitted:
+        t["done"] = True
+    assert connector.get_finished(set()) == ({"r_fin"}, None)
+    assert connector._connector_worker_meta.completed_dump_batches == {}
+    connector.wait_for_save()
+    assert connector._connector_worker_meta.completed_dump_batches == {24: 1}
+
+    # Subcase 3: Batch_2 finishes before Batch_1.
+    connector, submitted, _event_seq = _defer_finalize_fawa_connector()
+    connector._connector_metadata = UCMFAWAConnectorMetadata(
+        request_meta={
+            "r_fin": _fawa_req_meta(b"fin"),
+            "r_active": _fawa_req_meta(b"act"),
+        },
+        dump_batch_id=25,
+    )
+    assert connector.get_finished({"r_fin"}) == (None, None)
+    connector.wait_for_save()
+    assert len(submitted) == 4
+    for t in submitted[2:]:
+        t["done"] = True
+    assert connector.get_finished(set()) == (None, None)
+    assert connector._connector_worker_meta.completed_dump_batches == {}
+    for t in submitted[:2]:
+        t["done"] = True
+    assert connector.get_finished(set()) == ({"r_fin"}, None)
+    assert connector._connector_worker_meta.completed_dump_batches == {25: 1}
+
+    # Subcase 4: clear_connector_metadata closes an open batch if wait_for_save never ran.
+    connector, submitted, _event_seq = _defer_finalize_fawa_connector()
+    connector._connector_metadata = UCMFAWAConnectorMetadata(
+        request_meta={
+            "r_fin": _fawa_req_meta(b"fin"),
+            "r_active": _fawa_req_meta(b"act"),
+        },
+        dump_batch_id=26,
+    )
+    assert connector.get_finished({"r_fin"}) == (None, None)
+    for t in submitted:
+        t["done"] = True
+    assert connector.get_finished(set()) == ({"r_fin"}, None)
+    assert connector._connector_worker_meta.completed_dump_batches == {}
+    connector.clear_connector_metadata()
+    assert connector._open_dump_batch_ids == set()
+    assert connector._connector_worker_meta.completed_dump_batches == {26: 1}

@@ -450,6 +450,9 @@ def apply_all_patches() -> None:
         if ascend_version and tuple(map(int, ascend_version.split(".")[:2])) >= (0, 26):
             import ucm.integration.vllm.patch.v0260.vllm_ascend.minimax_m3_kv_transfer_patch
 
+        if ascend_version and tuple(map(int, ascend_version.split(".")[:2])) >= (0, 30):
+            import ucm.integration.vllm.patch.v0300.vllm_ascend.multi_connector_kv_transfer_params_patch  # noqa: F401
+
         # Fix: vllm-ascend >= 0.21.0 defers do_mamba_copy_block to after
         # start_load_kv, overwriting UCM-loaded data. @when_imported is
         # self-guarding (only fires when the module exists).

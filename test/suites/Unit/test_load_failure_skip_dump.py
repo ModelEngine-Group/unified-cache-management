@@ -177,7 +177,12 @@ def _make_fawa_worker():
     fawa_cls, ns = _load_class_methods(
         HMA_SOURCE,
         "UCMFAWAConnector",
-        {"_handle_load_err", "wait_for_save", "_get_request_all_block_ids"},
+        {
+            "_handle_load_err",
+            "_submit_fawa_dump_plans",
+            "wait_for_save",
+            "_get_request_all_block_ids",
+        },
         globals_ns={"UCMFAWAConnectorMetadata": _UCMFAWAConnectorMetadata},
     )
     for name in (
@@ -244,7 +249,12 @@ def _make_hla_connector(layerwise: bool):
     hla_direct_cls, ns = _load_class_methods(
         HLA_SOURCE,
         "UCMHybridLinearAttentionConnector",
-        {"_mark_load_failed", "_ensure_dump_plan", "wait_for_save"},
+        {
+            "_mark_load_failed",
+            "_ensure_dump_plan",
+            "_submit_direct_dump_plan",
+            "wait_for_save",
+        },
         globals_ns={"HybridLinearAttentionLayout": object},
     )
     if layerwise:
