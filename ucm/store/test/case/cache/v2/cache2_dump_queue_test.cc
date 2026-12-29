@@ -130,17 +130,14 @@ public:
         bool allowReserved;
         size_t preferredRank;
         std::optional<std::chrono::milliseconds> timeout;
-        bool overwriteReady;
     };
 
     UC::Expected<Handle> Get(const UC::Detail::BlockId& blockId, size_t offset,
                              bool allowReserved = false,
                              size_t preferredRank = UC::Cache2::kInvalid,
-                             std::optional<std::chrono::milliseconds> timeout = std::nullopt,
-                             bool overwriteReady = false)
+                             std::optional<std::chrono::milliseconds> timeout = std::nullopt)
     {
-        getCalls_.push_back(
-            GetCall{blockId, offset, allowReserved, preferredRank, timeout, overwriteReady});
+        getCalls_.push_back(GetCall{blockId, offset, allowReserved, preferredRank, timeout});
         if (onGet) {
             auto s = onGet(getCalls_.back());
             if (s.Failure()) { return s; }
@@ -375,7 +372,6 @@ TEST_F(UCCache2DumpQueueTest, DumpSubmitsD2hAndBackend)
     EXPECT_EQ(buffer_.GetCalls()[0].block, block);
     EXPECT_EQ(buffer_.GetCalls()[0].offset, 0);
     EXPECT_FALSE(buffer_.GetCalls()[0].allowReserved);
-    EXPECT_TRUE(buffer_.GetCalls()[0].overwriteReady);
     EXPECT_EQ(buffer_.MarkedReady(), 1);
     EXPECT_EQ(buffer_.MarkedFailed(), 0);
     ASSERT_EQ(dumped.size(), 1);
