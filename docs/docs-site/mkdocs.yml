@@ -198,6 +198,7 @@ nav:
                   - GLM-5.3-Flash: user-guide/model-tour/vllm/glm/glm-5.3-flash.md
               - Qwen:
                   - Qwen3.8-27B: user-guide/model-tour/vllm/qwen/qwen3.8-27b.md
+                  - Qwen4-35B-A3B: user-guide/model-tour/vllm/qwen/qwen4-35b-a3b.md
               - DeepSeek:
                   - DeepSeek-V4-Flash: user-guide/model-tour/vllm/deepseek/deepseek-v4-flash.md
                   - DeepSeek-V4.1-Flash: user-guide/model-tour/vllm/deepseek/deepseek-v4.1-flash.md
