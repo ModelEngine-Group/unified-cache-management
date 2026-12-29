@@ -3,9 +3,10 @@
 import ast
 import hashlib
 import inspect
+import logging
 import pickle
 import textwrap
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -22,6 +23,13 @@ try:
     )
 except ImportError:  # pragma: no cover - vLLM < 0.34 has no lookahead hashing
     generate_lookahead_block_hash_extra_keys = None
+
+try:
+    from ucm.logger import init_logger
+
+    logger = init_logger(__name__)
+except Exception:  # pragma: no cover - CPU-only tests without native ucmlogger
+    logger = logging.getLogger(__name__)
 
 
 class RequestHashError(RuntimeError):
@@ -135,6 +143,9 @@ def _layout_source_digest() -> str:
 class RequestHasher:
     """Generate stable identifiers using caller-provided namespace metadata."""
 
+    # CPython releases the GIL for hashlib updates of 2048 bytes or more.
+    _HASH_UPDATE_MAX_BYTES = 2047
+
     # Process-wide: `vllm_config.num_hash_lookahead_tokens` is fixed once the
     # engine is configured and every connector builds its hashers from that one
     # config, so a class default keeps the construction sites unchanged.
@@ -147,6 +158,8 @@ class RequestHasher:
 
     def __init__(self, meta: str):
         self.meta_bytes = meta.encode("utf-8")
+        # MD5 state after the fixed prefix; copy it before updating.
+        self._meta_md5_state = hashlib.md5(self.meta_bytes)
         self.seed = self("UCM_HASH_SEED")
 
     def __call__(self, input_data) -> bytes:
@@ -155,7 +168,14 @@ class RequestHasher:
         else:
             input_bytes = pickle.dumps(input_data, protocol=pickle.HIGHEST_PROTOCOL)
 
-        h = hashlib.md5(self.meta_bytes + input_bytes)
+        h = self._meta_md5_state.copy()
+        chunk_size = self._HASH_UPDATE_MAX_BYTES
+        if len(input_bytes) <= chunk_size:
+            h.update(input_bytes)
+        else:
+            view = memoryview(input_bytes)
+            for start in range(0, len(view), chunk_size):
+                h.update(view[start : start + chunk_size])
         return h.digest()
 
     def compute_partial_block_hash_chain(
@@ -310,4 +330,125 @@ class RequestHasher:
         return hash_request
 
 
-__all__ = ["RequestHashError", "RequestHasher"]
+def build_prompt_hash_transfer_params(
+    request: Any,
+    block_hashes: Sequence[bytes],
+    block_size: int,
+    request_hasher: RequestHasher | None,
+) -> dict[str, object] | None:
+    """Export the last prompt block hash for PD remote decode handoff."""
+    kv_params = getattr(request, "kv_transfer_params", None)
+    if not isinstance(kv_params, dict) or not kv_params.get("do_remote_decode"):
+        return None
+    if block_size <= 0 or request_hasher is None:
+        return None
+    seed = getattr(request_hasher, "seed", None)
+    if not isinstance(seed, (bytes, bytearray)) or not seed:
+        return None
+    if getattr(request_hasher, "num_hash_lookahead_tokens", 0) != 0:
+        return None
+    prompt_tokens = getattr(request, "num_prompt_tokens", None)
+    if prompt_tokens is None:
+        prompt_tokens = getattr(request, "num_tokens", 0)
+    prompt_full_blocks = prompt_tokens // block_size
+    if prompt_full_blocks <= 0 or len(block_hashes) < prompt_full_blocks:
+        return None
+    last_hash = block_hashes[prompt_full_blocks - 1]
+    if not isinstance(last_hash, (bytes, bytearray)) or not last_hash:
+        return None
+    return {
+        "ucm_prompt_last_hash": bytes(last_hash).hex(),
+        "ucm_prompt_num_blocks": prompt_full_blocks,
+        "ucm_hash_block_size": block_size,
+        "ucm_hash_seed": bytes(seed).hex(),
+    }
+
+
+def restore_prompt_hashes_from_transfer_params(
+    request: Any,
+    block_size: int,
+    request_hasher: RequestHasher | None,
+) -> list[bytes] | None:
+    """Reconstruct a prompt-prefix hash list from P-side kv_transfer_params.
+
+    Only the tail hash is needed to continue the decode block hash chain on D;
+    earlier prompt slots are never dumped on D and stay empty placeholders.
+    """
+    if block_size <= 0:
+        return None
+    prompt_tokens = getattr(request, "num_prompt_tokens", None)
+    if prompt_tokens is None:
+        prompt_tokens = getattr(request, "num_tokens", 0)
+    prompt_full_blocks = prompt_tokens // block_size
+    if prompt_full_blocks <= 0:
+        return None
+
+    fallback_reason: str | None = None
+    last_hash: bytes | None = None
+    seed = getattr(request_hasher, "seed", None) if request_hasher is not None else None
+    lookahead = getattr(request_hasher, "num_hash_lookahead_tokens", 0)
+    kv_params = getattr(request, "kv_transfer_params", None)
+    if request_hasher is None or not isinstance(seed, (bytes, bytearray)) or not seed:
+        fallback_reason = "local request_hasher or hash seed is unavailable"
+    elif lookahead != 0:
+        fallback_reason = f"num_hash_lookahead_tokens={lookahead} is non-zero"
+    elif not isinstance(kv_params, dict) or "ucm_prompt_last_hash" not in kv_params:
+        fallback_reason = (
+            "kv_transfer_params missing ucm_prompt_last_hash "
+            "(proxy may not forward custom fields or prefill skipped handoff)"
+        )
+    elif kv_params.get("ucm_hash_block_size") != block_size:
+        peer_block_size = kv_params.get("ucm_hash_block_size")
+        fallback_reason = (
+            f"ucm_hash_block_size mismatch "
+            f"(peer={peer_block_size!r}, local={block_size})"
+        )
+    else:
+        local_seed_hex = bytes(seed).hex()
+        peer_seed_hex = kv_params.get("ucm_hash_seed")
+        peer_num_blocks = kv_params.get("ucm_prompt_num_blocks")
+        raw_hex = kv_params.get("ucm_prompt_last_hash")
+        if peer_seed_hex != local_seed_hex:
+            fallback_reason = (
+                f"ucm_hash_seed mismatch "
+                f"(peer={peer_seed_hex!r}, local={local_seed_hex!r})"
+            )
+        elif peer_num_blocks != prompt_full_blocks:
+            fallback_reason = (
+                f"ucm_prompt_num_blocks mismatch "
+                f"(peer={peer_num_blocks!r}, local={prompt_full_blocks})"
+            )
+        elif not isinstance(raw_hex, str) or not raw_hex:
+            fallback_reason = (
+                "ucm_prompt_last_hash is missing or not a non-empty hex str"
+            )
+        else:
+            try:
+                decoded = bytes.fromhex(raw_hex)
+            except ValueError:
+                fallback_reason = "ucm_prompt_last_hash is not valid hex"
+            else:
+                if not decoded:
+                    fallback_reason = "ucm_prompt_last_hash decoded to empty bytes"
+                else:
+                    last_hash = decoded
+
+    if fallback_reason is not None or last_hash is None:
+        warn_limit = getattr(logger, "warning_limit", logger.warning)
+        warn_limit(
+            "PD prompt hash handoff fell back to full re-hashing "
+            "(request_id=%s, prompt_blocks=%d): %s",
+            getattr(request, "request_id", None),
+            prompt_full_blocks,
+            fallback_reason,
+        )
+        return None
+    return [b""] * (prompt_full_blocks - 1) + [last_hash]
+
+
+__all__ = [
+    "RequestHashError",
+    "RequestHasher",
+    "build_prompt_hash_transfer_params",
+    "restore_prompt_hashes_from_transfer_params",
+]

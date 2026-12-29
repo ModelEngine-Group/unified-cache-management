@@ -25,6 +25,8 @@ config_module = load_source(
     Optional=Optional,
     yaml=yaml,
     logger=logging.getLogger("test_hicache_config"),
+    get_parallel=None,
+    get_tensor_model_parallel_rank=lambda: 0,
     get_world_group=lambda: types.SimpleNamespace(local_rank=3),
 )
 
@@ -74,8 +76,10 @@ class HiCacheConfigTest(unittest.TestCase):
         path.write_text(yaml.safe_dump(document), encoding="utf-8")
         return str(path)
 
-    def load(self, extra=None, *, logical=False):
-        storage_config = types.SimpleNamespace(extra_config=extra, is_mla_model=True)
+    def load(self, extra=None, *, logical=False, dp_rank=0):
+        storage_config = types.SimpleNamespace(
+            extra_config=extra, is_mla_model=True, tp_rank=0, dp_rank=dp_rank
+        )
         host_pool = types.SimpleNamespace(
             kv_buffer=None if logical else object(),
             page_size=4,
@@ -84,6 +88,40 @@ class HiCacheConfigTest(unittest.TestCase):
         return config_module.UnifiedCacheStoreConfig.load_from_config(
             storage_config, host_pool
         )
+
+    def test_gc_owner(self):
+        extra = {"kv_connector_extra_config": self.connector}
+        cfg = self.connector["ucm_connector_config"]
+        cfg["posix_capacity_gb"] = 8
+        for tp, dp in ((0, 0), (1, 0), (0, 1)):
+            with self.subTest(tp=tp, dp=dp):
+                with patch.object(
+                    config_module, "get_tensor_model_parallel_rank", return_value=tp
+                ):
+                    config = self.load(extra, dp_rank=dp)
+                config.config["storage_backends"] = [str(self.root)]
+                config.split_sizes = (1, 1)
+                for store in config.split_store_configs():
+                    self.assertIs(store["posix_gc_enable"], tp == dp == 0)
+                    self.assertIs(store["posix_hotness_enable"], tp == dp == 0)
+
+        cfg["posix_gc_enable"] = False
+        self.assertFalse(self.load(extra).config["posix_gc_enable"])
+        cfg["posix_gc_enable"] = "false"
+        with self.assertRaisesRegex(ValueError, "posix_gc_enable"):
+            self.load(extra)
+
+    def test_runtime_ranks_override_hicache_local_ranks_for_gc(self):
+        extra = {"kv_connector_extra_config": self.connector}
+        with patch.object(config_module, "get_parallel") as parallel:
+            for tp, dp in ((0, None), (0, 0), (1, None), (0, 1)):
+                with self.subTest(tp=tp, dp=dp):
+                    parallel.return_value = types.SimpleNamespace(
+                        tp_rank=tp, dp_rank=dp
+                    )
+                    store = self.load(extra).config
+                    self.assertIs(store["posix_gc_enable"], tp == 0 and not dp)
+                    self.assertFalse(store["posix_hotness_enable"])
 
     def test_yaml_file_preserves_hicache_sizing(self):
         self.connector["ucm_connector_config"]["enable_metrics"] = True

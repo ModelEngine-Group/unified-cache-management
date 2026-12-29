@@ -54,7 +54,8 @@ export ENABLE_UCM_PATCH=1
 
 ```bash
 export PLATFORM=ascend
-# For Atlas A3, use: export PLATFORM=ascend-a3
+# Atlas A3 使用: export PLATFORM=ascend-a3
+# Atlas A5 (Ascend 950) 使用: export PLATFORM=ascend-a5
 python -m pip install -v -e . --no-build-isolation
 export ENABLE_UCM_PATCH=1
 ```

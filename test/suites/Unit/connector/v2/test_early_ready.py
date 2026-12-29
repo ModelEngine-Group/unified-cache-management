@@ -12,8 +12,8 @@ pytestmark = [pytest.mark.stage(0), pytest.mark.feature("connector_v2")]
 class Harness:
     """Use the native key planner and rank receipts with controllable SSD latency."""
 
-    def __init__(self, *, ranks=1, budget=64, config=None):
-        from ucm.integration.vllm.v2.early_scheduler import EarlyConnectorScheduler
+    def __init__(self, *, ranks=1, budget=64, config=None, native=False):
+        from ucm.integration.vllm.v2.early_prefetch import EarlyConnectorScheduler
         from ucm.integration.vllm.v2.kv_cache_spec import (
             RestorePolicy,
             UCMKVCacheGroupSpec,
@@ -37,7 +37,6 @@ class Harness:
         engine.shards_by_group = {0: ((0, 0),)}
         engine.shards_by_policy = {RestorePolicy.FA: ((0, 0, 0),)}
         engine._chunk_hasher = lambda req: req.hashes
-        engine._cache_windows = True
         engine._prefetch_budget = budget
         self.resident = set()
         store = self.store = engine._store_scheduler = Mock()
@@ -54,8 +53,32 @@ class Harness:
             self.resident.update(keys) if ok else None
         )
         self.ready = []
+        self.native = native
+        if native:
+            return
+
+        from ucm.integration.vllm.v2.early_scheduler import _ReadyOrder
+
         self.local = Mock(return_value=0)
-        engine.bind_queues(self.local, self.ready.append)
+        self.order = _ReadyOrder(
+            context.launch_config.get("early_ready_max_bypasses", 8)
+        )
+        self.enqueue = self.ready.append
+        engine.bind_scheduler(
+            self.local,
+            self._publish,
+            allocated=self.order.allocated,
+            cancelled=self.order.cancelled,
+        )
+
+    def _publish(self, req, prefix_end):
+        self.order.publish(req, prefix_end)
+        self.enqueue(req)
+
+    def repark(self, remove):
+        for req in self.engine.repark_expired():
+            remove(req)
+            self.order.expired(req.request_id)
 
     def add(self, key, blocks=1, *, prefix=None):
         req = NS(
@@ -70,12 +93,14 @@ class Harness:
             ),
         )
         self.engine.on_new_request(req)
-        self.engine.park(req)
+        if not self.native:
+            self.engine.park(req)
         return req
 
     def dispatch(self):
-        self.engine.advance(idle=True)
-        output = NS(kv_connector_block_state=NS(req_ids=[]))
+        if not self.native:
+            self.engine.advance(idle=True)
+        output = NS(kv_connector_block_state=NS(req_ids=[]), num_scheduled_tokens={})
         return self.engine.build_connector_meta(output).requests
 
     def complete(self, job, rank=0, *, ok=True):
@@ -86,6 +111,203 @@ class Harness:
         self.engine.update_connector_output(
             NS(kv_connector_worker_meta=UCMWorkerMetadata(job_results={result}))
         )
+
+
+def test_native_prefetch_without_demand_or_ttft_callbacks():
+    h = Harness(native=True, ranks=2, config={"early_ready_max_bypasses": 0})
+    req = h.add("later", 2)
+    # The active batch used all the tokens before vLLM could probe this request.
+    output = NS(
+        kv_connector_block_state=NS(req_ids=[]), num_scheduled_tokens={"busy": 8}
+    )
+    job = h.engine.build_connector_meta(output).requests["later"].prefetch_job
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    assert not h.dispatch()
+    h.complete(job)
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    h.complete(job, rank=1)
+    assert h.engine.get_num_new_matched_tokens(req, 128) == (128, False)
+    assert h.store.prepare_prefetch.call_count == 1
+    h.engine.request_finished("later")
+    assert not h.engine._protected_count and not h.engine._ready.entered
+
+
+def test_native_probes_share_one_hrrn_round_with_unprobed_requests(monkeypatch):
+    from ucm.integration.vllm.v2 import early_prefetch
+
+    h = Harness(native=True)
+    engine = h.engine
+    monkeypatch.setattr(early_prefetch, "time", NS(monotonic=lambda: 10.0))
+    slow = h.add("slow", 4)
+    h.add("fast", 2)
+    engine._ready.entered.update(slow=1.0, fast=1.0)
+    engine._lookup_hit_tokens = Mock(wraps=engine._lookup_hit_tokens)
+    engine._order_new_offers = Mock(wraps=engine._order_new_offers)
+    for _ in range(2):
+        assert engine.get_num_new_matched_tokens(slow, 0) == (None, False)
+    engine._order_new_offers.assert_not_called()
+    h.store.prepare_prefetch.assert_not_called()
+    assert engine._lookup_hit_tokens.call_count == 1
+
+    assert list(h.dispatch()) == ["fast", "slow"]
+    engine._order_new_offers.assert_called_once()
+    assert engine._lookup_hit_tokens.call_count == 2
+    assert h.store.prepare_prefetch.call_count == 2
+    assert not h.dispatch()
+    assert h.store.prepare_prefetch.call_count == 2
+
+
+def test_native_probe_replaces_stale_candidate_and_forgets_cancelled_requests():
+    h = Harness(native=True)
+    req = h.add("r", 2)
+    cancelled = h.add("cancelled")
+    assert h.engine.get_num_new_matched_tokens(cancelled, 0) == (None, False)
+    h.engine.request_finished("cancelled")
+    assert h.engine.get_num_new_matched_tokens(req, 128) == (None, False)
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    h.store.prepare_prefetch.assert_not_called()
+    jobs = h.dispatch()
+    assert list(jobs) == ["r"]
+    assert len(jobs["r"].prefetch_job.ucm_keys) == 2
+    h.store.prepare_prefetch.assert_called_once()
+
+
+def test_native_resident_hit_can_load_before_ssd_dispatch():
+    h = Harness(native=True)
+    h.store.lookup_on_prefix.side_effect = lambda keys: (len(keys) - 1, False)
+    req = h.add("warm", 2)
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    h.store.prepare_load.assert_called_once()
+    assert not h.dispatch()
+    h.store.lookup_on_prefix.assert_called_once()
+    h.store.prepare_prefetch.assert_not_called()
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_truncated_resident_prefix_is_ready_during_busy_steps(native):
+    from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
+
+    h = Harness(native=native, budget=1)
+    req = h.add("mixed", 2)
+    keys = h.engine._lookup_keys(req.hashes, RestorePolicy.FA)
+    h.resident.add(keys[0])
+    # The lookup spans SSD, but only the resident first chunk fits the window.
+    if native:
+        assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    else:
+        h.engine.advance(idle=False)
+        assert h.ready == [req]
+    busy = NS(kv_connector_block_state=NS(req_ids=[]), num_scheduled_tokens={"x": 1})
+    assert not h.engine.build_connector_meta(busy).requests
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (128, False)
+    assert not h.engine._capacity_waiters and not h.engine._continuations
+    h.store.prepare_prefetch.assert_not_called()
+    h.store.prepare_load.assert_called_once_with(keys[:1])
+    h.engine.request_finished("mixed")
+    h.store.finish_load.assert_called_once_with(keys[:1], False)
+    assert not h.engine._protected_count
+
+
+def test_shared_retry_counts_attempt_without_another_prefetch_grant():
+    h = Harness(native=True, budget=1)
+    h.add("producer", prefix="shared")
+    job = h.dispatch()["producer"].prefetch_job
+    req = h.add("reader", 2, prefix="shared")
+    assert not h.dispatch()
+    assert "reader" in h.engine._capacity_waiters
+    h.engine.request_finished("producer")
+    h.complete(job)
+
+    # The reader's bounded prefix is now resident. The SSD suffix cannot fit.
+    busy = NS(kv_connector_block_state=NS(req_ids=[]), num_scheduled_tokens={"x": 1})
+    assert not h.engine.build_connector_meta(busy).requests
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (128, False)
+    assert (h.engine._retry_attempts, h.engine._retry_grants) == (1, 0)
+    h.store.prepare_prefetch.assert_called_once_with(job.ucm_keys)
+    h.engine.request_finished("reader")
+    assert not h.engine._protected_count
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_touch_only_the_adopted_prefix_once_per_attempt(native):
+    from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
+
+    h = Harness(native=native)
+    req = h.add("warm", 3)
+    keys = h.engine._lookup_keys(req.hashes, RestorePolicy.FA)
+    h.resident.update(keys)
+    if not native:
+        h.local.return_value = 128
+        h.engine.advance(idle=False)
+    for _ in range(2):
+        assert h.engine.get_num_new_matched_tokens(req, 128) == (256, False)
+    h.store.touch.assert_not_called()
+    # The allocation adopts only one external chunk after the HBM hit.
+    h.engine.update_state_after_alloc(req, 128)
+    h.engine.update_state_after_alloc(req, 128)
+    h.store.touch.assert_called_once_with(keys[:2])
+    h.engine.request_finished("warm")
+
+
+def test_touch_hbm_on_resume_but_not_when_external_reads_are_disabled():
+    h = Harness(native=True)
+    req = h.add("local")
+    for attempt, skip, expected in [(0, False, 1), (1, False, 2), (2, True, 2)]:
+        req.num_preemptions = attempt
+        req.skip_reading_external_kv = skip
+        assert h.engine.get_num_new_matched_tokens(req, 128) == (0, False)
+        h.engine.update_state_after_alloc(req, 0)
+        assert h.store.touch.call_count == expected
+
+
+def test_native_probe_and_metadata_reuse_one_prefetch_after_preemption():
+    h = Harness(native=True)
+    req = h.add("r", 2)
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    job = h.dispatch()["r"].prefetch_job
+    assert h.store.prepare_prefetch.call_count == 1
+    assert h.engine.get_num_new_matched_tokens(req, 256) == (0, False)
+    h.engine.update_state_after_alloc(req, 0)
+    req.num_preemptions += 1
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    h.complete(job)
+    assert not h.dispatch()
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    assert h.store.prepare_prefetch.call_count == 1
+
+
+def test_native_refreshes_evicted_hbm_prefix_before_allocation():
+    h = Harness(native=True)
+    req = h.add("r", 2)
+    # The first block was local, so the initial grant only covers the second.
+    assert h.engine.get_num_new_matched_tokens(req, 128) == (None, False)
+    suffix = h.dispatch()["r"].prefetch_job
+    h.complete(suffix)
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    missing = h.dispatch()["r"].prefetch_job
+    assert set(missing.ucm_keys).isdisjoint(suffix.ucm_keys)
+    h.complete(missing)
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    h.engine.request_finished("r")
+    assert not h.engine._protected_count
+
+
+def test_native_miss_does_not_wait_for_an_extra_step():
+    h = Harness(native=True)
+    h.store.lookup_on_prefix.side_effect = lambda keys: (-1, False)
+    req = h.add("miss")
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (0, False)
+    h.engine.update_state_after_alloc(req, 0)
+    assert not h.dispatch()
+    h.store.prepare_prefetch.assert_not_called()
+
+
+def test_ttft_metadata_does_not_advance_preparation_twice():
+    h = Harness()
+    h.add("r")
+    h.engine.advance = Mock(wraps=h.engine.advance)
+    assert h.dispatch()["r"].prefetch_job is not None
+    h.engine.advance.assert_called_once_with(idle=True)
 
 
 def test_queued_mean_ttft_matches_exhaustive_insertion():
@@ -136,7 +358,7 @@ def _ready_queue(h):
     from collections import deque
 
     waiting = deque()
-    h.engine.bind_queues(h.local, lambda req: h.engine.insert_ready(req, waiting))
+    h.enqueue = lambda req: h.order.insert_ready(req, waiting)
     h.store.lookup_on_prefix.side_effect = lambda keys: (-1, False)
     return waiting
 
@@ -206,7 +428,7 @@ def test_queued_insertion_uses_suffix_without_rescanning_store():
     h.complete(job)
     assert h.ready == [short, long, incoming]
     before = list(h.store.mock_calls)
-    assert h.engine.ready_position(incoming, iter([short, long])) == 1
+    assert h.order.ready_position(incoming, iter([short, long])) == 1
     assert h.store.mock_calls == before
     assert h.local.call_count == 3
 
@@ -215,7 +437,7 @@ def test_queued_rank_completion_publishes_once_without_pending_polls():
     h = Harness(ranks=2)
     first, second, third = [h.add(key) for key in ("a", "b", "c")]
     jobs = h.dispatch()
-    assert not h.ready and len(h.engine.preparing) == 3
+    assert not h.ready and len(h.engine._ready.preparing) == 3
     before = h.store.lookup_on_prefix.call_count
     for _ in range(20):
         assert not h.dispatch()
@@ -229,7 +451,7 @@ def test_queued_rank_completion_publishes_once_without_pending_polls():
         h.complete(jobs[name].prefetch_job, 1)
         h.complete(jobs[name].prefetch_job, 1)
     assert h.ready == [second, third, first]
-    assert not h.engine.preparing
+    assert not h.engine._ready.preparing
     assert h.store.finish_prefetch.call_count == 3
     assert h.engine.get_num_new_matched_tokens(first, 0) == (128, False)
 
@@ -241,6 +463,8 @@ def test_queued_partial_grant_rechecks_remaining_prefix():
     first = h.dispatch()["a"].prefetch_job
     h.complete(first)
     assert not h.ready
+    assert h.engine.num_preparing == 1
+    assert not h.engine.has_pending_push_work()
     second = h.dispatch()["a"].prefetch_job
     assert set(first.ucm_keys).isdisjoint(second.ucm_keys)
     assert not h.ready
@@ -310,12 +534,14 @@ def test_queued_abort_cannot_resurrect_request(after_dispatch):
         job = h.dispatch()["old"].prefetch_job
     else:
         h.engine.advance(idle=True)
+    assert h.engine.has_pending_push_work()
     h.engine.request_finished("old")
     if after_dispatch:
         assert h.engine._protected_count == 1
         h.complete(job)
+        assert h.engine.has_pending_push_work()
         h.complete(job, 1)
-    assert not h.ready and not h.engine.preparing
+    assert not h.ready and not h.engine._ready.preparing
     assert not h.engine._protected_count and not h.engine.has_pending_push_work()
     assert h.store.finish_prefetch.call_count == 1
 
@@ -362,7 +588,7 @@ def test_queued_hbm_and_resident_hits_require_no_ssd():
     assert h.engine.get_num_new_matched_tokens(b, 128) == (128, False)
     assert h.engine.get_num_new_matched_tokens(b, 256) == (0, False)
     assert h.engine.get_num_new_matched_tokens(b, 0) == (None, False)
-    h.engine.repark_expired(h.ready.remove)
+    h.repark(h.ready.remove)
     assert not h.dispatch()
     assert h.ready == [a, b]
     assert h.engine.get_num_new_matched_tokens(b, 0) == (256, False)
@@ -392,7 +618,7 @@ def test_queued_expired_hbm_requires_every_rank_before_republication():
     assert not h.dispatch()
     assert h.ready == [req]
     assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
-    h.engine.repark_expired(h.ready.remove)
+    h.repark(h.ready.remove)
     assert not h.ready
     # Even if a subsequent speculative lookup still reports the old prefix,
     # re-preparation must converge without another invalidation cycle.
@@ -420,14 +646,19 @@ def test_queued_expired_hbm_cancellation_retires_only_owned_windows(cancel_at):
     assert h.engine._protected_count == 1
     assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
     if cancel_at != "deferred":
-        h.engine.repark_expired(h.ready.remove)
+        h.repark(h.ready.remove)
         assert not h.engine._protected_count
     if cancel_at == "in_flight":
         job = h.dispatch()["r"].prefetch_job
     h.engine.request_finished("r")
-    h.engine.repark_expired(h.ready.remove)
-    assert not h.engine._expired and not h.engine._refreshing
-    assert not h.engine._entered and not h.engine._ready and not h.engine.preparing
+    h.repark(h.ready.remove)
+    assert not h.order._entries
+    assert not h.engine._ready.expired and not h.engine._ready.refreshing
+    assert (
+        not h.engine._ready.entered
+        and not h.engine._ready.prefixes
+        and not h.engine._ready.preparing
+    )
     if cancel_at == "in_flight":
         h.complete(job)
         assert h.engine._protected_count
@@ -439,7 +670,7 @@ def test_queued_expired_hbm_keeps_age_and_bypass_limit():
     h = Harness(config={"early_ready_max_bypasses": 1})
     waiting = _ready_queue(h)
     req = h.add("r", 5)
-    age = h.engine._arrivals["r"]
+    age = h.engine._ready.entered["r"]
     h.local.return_value = 128
     h.dispatch()
     h.local.return_value = 0
@@ -448,8 +679,9 @@ def test_queued_expired_hbm_keeps_age_and_bypass_limit():
     assert waiting.popleft() is first
     h.engine.update_state_after_alloc(first, 0)
     assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
-    h.engine.repark_expired(waiting.remove)
-    assert h.engine._arrivals["r"] == age
+    h.repark(waiting.remove)
+    assert "r" in h.engine._arrivals
+    assert h.engine._ready.entered["r"] == age
     assert not h.dispatch()
     assert h.engine.get_num_new_matched_tokens(req, 0) == (0, False)
     second = h.add("second", 1)
@@ -466,10 +698,10 @@ def test_queued_expired_hbm_refunds_crossing_and_resets_on_preemption():
     h.local.return_value = 384
     h.dispatch()
     assert list(waiting) == [req, other]
-    assert h.engine._ready["other"].bypasses
+    assert h.order._entries["other"].bypasses
     assert h.engine.get_num_new_matched_tokens(req, 128) == (None, False)
-    h.engine.repark_expired(waiting.remove)
-    assert not h.engine._ready["other"].bypasses
+    h.repark(waiting.remove)
+    assert not h.order._entries["other"].bypasses
     h.dispatch()
     assert list(waiting) == [other, req]
     assert h.engine.get_num_new_matched_tokens(req, 128) == (0, False)
@@ -479,7 +711,7 @@ def test_queued_expired_hbm_refunds_crossing_and_resets_on_preemption():
     req.num_preemptions += 1
     h.engine.park(req)
     h.dispatch()
-    assert h.engine._ready["r"].local == 384
+    assert h.engine._ready.prefixes["r"].local == 384
     assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
 
 
@@ -489,7 +721,7 @@ def test_queued_expired_hbm_tight_window_cannot_loop():
     h.local.return_value = 128
     h.complete(h.dispatch()["r"].prefetch_job)
     assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
-    h.engine.repark_expired(h.ready.remove)
+    h.repark(h.ready.remove)
     for _ in range(3):
         jobs = h.dispatch()
         if h.ready:
@@ -510,7 +742,7 @@ def _reordered_waiters():
     h.complete(h.dispatch()["holder"].prefetch_job)
     engine = h.engine
     assert len(engine._capacity_waiters) == 10
-    first = min(engine._capacity_waiters, key=engine._turn.__getitem__)
+    first = min(engine._capacity_waiters, key=engine._ready.turn.__getitem__)
     engine._defer(first, engine._continuations[first])
     assert next(iter(engine._capacity_waiters)) != first
     return h, first
@@ -519,7 +751,7 @@ def _reordered_waiters():
 def test_queued_frozen_order_before_retry_limit():
     h, first = _reordered_waiters()
     h.engine.request_finished("holder")
-    ordered = sorted(h.engine._capacity_waiters, key=h.engine._turn.__getitem__)
+    ordered = sorted(h.engine._capacity_waiters, key=h.engine._ready.turn.__getitem__)
     assert first == ordered[0]
     assert h.engine._take_retries() == set(ordered[:8])
 
@@ -585,7 +817,7 @@ def test_queued_pin_ceiling_bounds_even_a_full_l1_hit():
 def test_queued_shared_completion_proof_matches_exhaustive_orders():
     from itertools import permutations
 
-    from ucm.integration.vllm.v2.early_scheduler import completion_safe, prefix_length
+    from ucm.integration.vllm.v2.ready_prefix import completion_safe, prefix_length
 
     assert prefix_length((b"x", b"y", b"x", b"z", b"a", b"b"), 2, 4) == 2
     bounds = {"a": frozenset(b"xyz"), "b": frozenset(b"yzw"), "c": frozenset(b"zwx")}
@@ -675,7 +907,7 @@ def test_queued_hbm_bypass_revalidated_while_previous_read_is_active(preempted):
         h.engine.park(req)
     else:
         assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
-        h.engine.repark_expired(h.ready.remove)
+        h.repark(h.ready.remove)
     assert not h.dispatch() and not h.ready
     h.complete(job)
     assert not h.dispatch() and not h.ready
@@ -721,6 +953,35 @@ def test_queued_hbm_covers_external_end_but_not_newly_published_suffix():
     assert h.ready == [req]
     h.complete(job)
     assert h.ready == [req] and not h.engine._protected_count
+
+
+@pytest.mark.parametrize("running_tokens, expected", [(0, ["b", "c"]), (5, ["c", "b"])])
+def test_scheduler_places_ready_requests_using_prefix_and_budget(
+    running_tokens, expected
+):
+    from vllm.v1.core.sched.request_queue import FCFSRequestQueue
+
+    from ucm.integration.vllm.v2.early_scheduler import EarlyScheduler, _ReadyOrder
+
+    scheduler = NS(
+        waiting=FCFSRequestQueue(),
+        running=(
+            [NS(num_tokens=running_tokens, num_computed_tokens=0)]
+            if running_tokens
+            else []
+        ),
+        max_num_scheduled_tokens=8,
+        max_num_running_reqs=3,
+        scheduler_config=NS(enable_chunked_prefill=True),
+        _ready_order=_ReadyOrder(1),
+        _is_blocked_waiting_status=lambda _: False,
+        deferred_waiting=Mock(),
+    )
+    # Equal prompt lengths leave different amounts of compute after the KV hit.
+    for key, prefix in (("b", 2), ("c", 6)):
+        req = NS(request_id=key, num_tokens=8, status=None)
+        EarlyScheduler._enqueue_ready(scheduler, req, prefix)
+    assert [req.request_id for req in scheduler.waiting] == expected
 
 
 def test_queued_batch_position_accounts_for_running_work_and_ties():
@@ -790,7 +1051,7 @@ def test_queued_frozen_turn_progress_under_continuous_arrivals():
             break
         h.add(f"later-{i}", 3)
     assert done[:2] == ["a", "b"]
-    for key in list(h.engine.preparing):
+    for key in list(h.engine._ready.preparing):
         h.engine.request_finished(key)
     assert not h.engine._pending_jobs and not h.engine._protected_count
 
@@ -814,8 +1075,8 @@ def test_queued_late_failed_prefetch_after_hbm_promotion(cancel):
         assert h.engine.get_num_new_matched_tokens(req, 256) == (0, False)
         h.engine.update_state_after_alloc(req, 0)
         h.engine.request_finished("r")
-    assert not h.engine._request_states and not h.engine._ready
-    assert not h.engine._bounds and not h.engine._hbm_probes
+    assert not h.engine._request_states and not h.engine._ready.prefixes
+    assert not h.engine._ready.bounds and not h.engine._ready.hbm_probes
 
 
 def test_queued_proof_rejects_resident_pin_that_strands_both_readers():
@@ -845,7 +1106,7 @@ def test_queued_partial_hbm_expiry_preserves_frozen_turn(receipt_first):
     engine = h.engine
     h.store.prepare_prefetch.side_effect = lambda keys: keys[:1]
     job = h.dispatch()["r"].prefetch_job
-    turn = engine._turn["r"]
+    turn = engine._ready.turn["r"]
     age = engine._continuations["r"]
     h.local.return_value = 384
     engine.advance(idle=False, model_advanced=True)
@@ -853,22 +1114,22 @@ def test_queued_partial_hbm_expiry_preserves_frozen_turn(receipt_first):
     if receipt_first:
         h.complete(job)
     assert engine.get_num_new_matched_tokens(req, 0) == (None, False)
-    engine.repark_expired(h.ready.remove)
+    h.repark(h.ready.remove)
     if not receipt_first:
         h.complete(job)
     assert engine._continuations["r"] == age
-    assert engine._turn["r"] == turn
+    assert engine._ready.turn["r"] == turn
     assert "r" not in engine._arrivals
     h.local.return_value = 0
     h.add("late")
     resumed = h.dispatch()
     assert next(iter(resumed)) == "r"
-    assert engine._turn["r"] == turn
+    assert engine._ready.turn["r"] == turn
     for key in ("r", "late"):
         engine.request_finished(key)
     for metadata in resumed.values():
         h.complete(metadata.prefetch_job)
-    assert not engine._turn and not engine._protected_count
+    assert not engine._ready.turn and not engine._protected_count
 
 
 @pytest.mark.parametrize("observed", [False, True])

@@ -2595,6 +2595,9 @@ def layerwise_connector(request):
     connector._failure_req_ids = set()
     connector._dumped_layer_ids = set()
     connector._layerwise_load_start_by_layer = {}
+    connector._layerwise_load_event_handle = 0
+    connector._flushed_final_dump_req_ids = set()
+    connector._get_event_handle = Mock(return_value=0)
     connector._layerwise_layer_load_duration_sum_ms = 0.0
     connector._layerwise_layer_load_wait_duration_sum_ms = 0.0
     connector._layerwise_load_bytes = 0
@@ -2743,6 +2746,7 @@ def test_layerwise_records_per_layer_load_duration_and_batch_sum():
     connector.kv_cache_layout = SimpleNamespace(shard_size=64)
     connector._failure_req_ids = set()
     connector._layerwise_load_start_by_layer = {0: 1.0}
+    connector._layerwise_load_event_handle = 0
     connector._layerwise_layer_load_duration_sum_ms = 0.0
     connector._layerwise_layer_load_wait_duration_sum_ms = 0.0
     connector._layerwise_load_bytes = 0

@@ -26,12 +26,11 @@ class _LayerWindow:
 
 
 class EarlyConnectorWorker(UCMConnectorWorker):
-    """Overlap the next layer's loads with computation of the current layer."""
+    """Submit independent prefetch grants and overlap layer loads with compute."""
 
     _window: _LayerWindow | None = None
 
     def _execute_prefetch(self, prefetch_job: PreparedJob) -> None:
-        # Grouping is only for transport. Each grant needs its own receipt.
         if isinstance(prefetch_job, PrefetchGroup):
             for part in prefetch_job.parts:
                 super()._execute_prefetch(part)

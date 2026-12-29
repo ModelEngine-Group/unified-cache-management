@@ -108,11 +108,12 @@ public:
         return kv::Status::OK();
     }
 
-    kv::Status QueryAsync(const std::vector<kv::CacheKey>& keys, kv::TaskId& taskId,
-                          const kv::IoOptions& options = {}) override
+    kv::Status QueryAsync(std::string kvns, const std::vector<kv::CacheKey>& keys,
+                          kv::TaskId& taskId, const kv::IoContext& = {},
+                          kv::QueryMode = kv::QueryMode::PREFIX) override
     {
         if (!initialized_) { return NotInitialized(); }
-        state_->queryNamespaces.emplace_back(options.kvns);
+        state_->queryNamespaces.emplace_back(kvns);
         if (!state_->queryStatus.ok()) { return state_->queryStatus; }
         if (state_->queryDelay.count() != 0) { std::this_thread::sleep_for(state_->queryDelay); }
 
@@ -123,10 +124,10 @@ public:
         result.exists.clear();
         result.exists.reserve(keys.size());
         for (const auto& key : keys) { result.exists.emplace_back(storedKeys_.count(key) != 0); }
-        result.prefixHitKeys = 0;
+        result.matchedKeyCount = 0;
         for (auto exists : result.exists) {
             if (exists == 0) { break; }
-            ++result.prefixHitKeys;
+            ++result.matchedKeyCount;
         }
         taskResult.queryResult = state_->queryResult ? *state_->queryResult : std::move(result);
         taskId = nextTaskId_++;
@@ -134,27 +135,34 @@ public:
         return kv::Status::OK();
     }
 
-    kv::Status LoadAsync(const std::vector<kv::KVBuffer>& entries, kv::TaskId& taskId,
-                         const kv::IoOptions& options = {}) override
+    kv::Status LoadAsync(std::string kvns, const std::vector<kv::KVBuffer>& entries,
+                         kv::TaskId& taskId, const kv::IoContext& context = {}) override
     {
-        state_->loadNamespaces.emplace_back(options.kvns);
-        state_->lastLoadHasPrerequisite = static_cast<bool>(options.prerequisite);
+        state_->loadNamespaces.emplace_back(kvns);
+        state_->lastLoadHasPrerequisite = static_cast<bool>(context.prerequisite);
         state_->lastLoadEntries = entries;
         return Submit(entries, taskId);
     }
 
-    kv::Status StoreAsync(const std::vector<kv::KVBuffer>& entries, kv::TaskId& taskId,
-                          const kv::IoOptions& options = {}) override
+    kv::Status LoadAsyncWithConsistence(std::string, const std::vector<kv::KVBuffer>&,
+                                        kv::TaskId& taskId, const kv::IoContext& = {}) override
     {
-        state_->storeNamespaces.emplace_back(options.kvns);
-        state_->lastStoreWait = options.prerequisite;
+        taskId = kv::kInvalidTaskId;
+        return kv::Status::Error(kv::StatusCode::UNSUPPORTED, "consistent reads are not supported");
+    }
+
+    kv::Status StoreAsync(std::string kvns, const std::vector<kv::KVBuffer>& entries,
+                          kv::TaskId& taskId, const kv::IoContext& context = {}) override
+    {
+        state_->storeNamespaces.emplace_back(kvns);
+        state_->lastStoreWait = context.prerequisite;
         state_->lastStoreEntries = entries;
         for (const auto& entry : entries) { storedKeys_.emplace(entry.key); }
         return Submit(entries, taskId);
     }
 
-    kv::Status DeleteAsync(const std::vector<kv::CacheKey>& keys, kv::TaskId& taskId,
-                           const kv::IoOptions& = {}) override
+    kv::Status DeleteAsync(std::string, const std::vector<kv::CacheKey>& keys, kv::TaskId& taskId,
+                           const kv::IoContext& = {}) override
     {
         for (const auto& key : keys) { storedKeys_.erase(key); }
         return Submit(keys.size(), taskId);
@@ -185,6 +193,22 @@ public:
         return kv::Status::OK();
     }
 
+    kv::Status GetFinished(const std::vector<kv::TaskId>& taskIds,
+                           std::vector<kv::TaskResult>& results) override
+    {
+        results.clear();
+        results.reserve(taskIds.size());
+        for (auto id : taskIds) {
+            auto& result = results.emplace_back();
+            if (!Check(id)) {
+                result.status.code = kv::StatusCode::IN_PROGRESS;
+            } else if (auto status = Wait(id, 0, result); !status.ok()) {
+                result.status = status;
+            }
+        }
+        return kv::Status::OK();
+    }
+
     kv::Status RegisterRegions(const std::vector<kv::MemoryRegion>& regions,
                                std::vector<kv::RegisteredMemory>& registeredRegions) override
     {
@@ -206,9 +230,8 @@ public:
         return kv::Status::OK();
     }
 
-    kv::Status UnregisterRegions(const std::vector<kv::MRHandle>& handles) override
+    kv::Status UnregisterRegions(const std::vector<kv::RegisteredMemory>&) override
     {
-        (void)handles;
         return kv::Status::OK();
     }
 
@@ -386,7 +409,7 @@ TEST_F(AsuStoreMetricsTest, LookupCountsReturnedHitsAndPrefixSeparately)
 {
     kv::QueryResult query;
     query.exists = {1, 0, 1};
-    query.prefixHitKeys = 1;
+    query.matchedKeyCount = 1;
     state->queryResult = query;
     state->queryDelay = std::chrono::milliseconds(6);
     auto lookup = store.Lookup(blocks.data(), blocks.size());
@@ -463,7 +486,7 @@ TEST_F(AsuStoreMetricsTest, QueryErrorsAndMalformedResultsDoNotCountNormalMisses
     state->queryStatus = kv::Status::OK();
     kv::QueryResult malformed;
     malformed.exists = {1};
-    malformed.prefixHitKeys = 4;
+    malformed.matchedKeyCount = 4;
     state->queryResult = malformed;
     EXPECT_FALSE(store.Lookup(blocks.data(), blocks.size()).HasValue());
     EXPECT_FALSE(store.LookupOnPrefix(blocks.data(), blocks.size()).HasValue());

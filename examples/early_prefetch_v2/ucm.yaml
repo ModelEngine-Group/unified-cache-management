@@ -1,6 +1,5 @@
-# Pair with early_scheduler.EarlyScheduler and --no-async-scheduling (see README).
 # All engine processes must resolve this path to the same empty V2 namespace.
-enable_early_prefetch: true
+# Native vLLM scheduling is the default. Select EarlyScheduler on the CLI for TTFT ordering.
 use_prefetch: true
 use_layerwise: true
 ucm_connectors:

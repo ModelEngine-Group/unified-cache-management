@@ -346,7 +346,7 @@ public:
         ++state_->queryCalls[config_.nodeId];
         const auto& store = state_->stores[config_.nodeId];
         result.exists.assign(keys.size, 0);
-        result.prefixHitKeys = 0;
+        result.matchedKeyCount = 0;
         for (std::size_t index = 0; index < keys.size; ++index) {
             result.exists[index] =
                 store.find(CacheKey::FromBytes(keys[index].keyBytes)) == store.end() ? 0 : 1;
@@ -681,7 +681,7 @@ Status QueryAndWait(KvClient& client, const std::vector<CacheKey>& keys, QueryRe
                     std::uint64_t timeoutMs = 0)
 {
     TaskId taskId{kInvalidTaskId};
-    auto status = client.QueryAsync(keys, taskId);
+    auto status = client.QueryAsync("", keys, taskId);
     if (!status.ok()) { return status; }
 
     TaskResult taskResult;
@@ -699,7 +699,7 @@ bool StoreAndMeasure(KvClient& client, const std::vector<KVBuffer>& entries, std
 {
     TaskId taskId{kInvalidTaskId};
     const auto start = std::chrono::steady_clock::now();
-    auto status = client.StoreAsync(entries, taskId);
+    auto status = client.StoreAsync("", entries, taskId);
     TaskResult result;
     if (status.ok()) { status = client.Wait(taskId, 1000, result); }
     const bool correct = status.ok() && EntryStatusesOk(result, entries.size());
@@ -715,7 +715,7 @@ bool LoadAndMeasure(KvClient& client, const std::vector<KVBuffer>& entries,
 {
     TaskId taskId{kInvalidTaskId};
     const auto start = std::chrono::steady_clock::now();
-    auto status = client.LoadAsync(entries, taskId);
+    auto status = client.LoadAsync("", entries, taskId);
     TaskResult result;
     if (status.ok()) { status = client.Wait(taskId, 1000, result); }
     const bool dataMatches = expected == actual;
@@ -740,7 +740,7 @@ bool DeleteAndMeasure(KvClient& client, const std::vector<CacheKey>& keys, Metri
 {
     TaskId taskId{kInvalidTaskId};
     const auto start = std::chrono::steady_clock::now();
-    auto status = client.DeleteAsync(keys, taskId);
+    auto status = client.DeleteAsync("", keys, taskId);
     TaskResult result;
     if (status.ok()) { status = client.Wait(taskId, 1000, result); }
     const bool correct = status.ok() && EntryStatusesOk(result, keys.size());
