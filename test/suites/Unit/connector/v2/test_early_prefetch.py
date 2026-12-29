@@ -593,7 +593,7 @@ def test_prepared_waiters_start_in_hrrn_order_before_demand(monkeypatch):
     for key, length in (("long", 4), ("short", 1)):
         engine.on_new_request(request(key, length))
     assert engine.has_pending_push_work()
-    engine._arrivals.update(long=1.0, short=1.0)
+    engine._ready.entered.update(long=1.0, short=1.0)
     demand = RequestMetadata("running")
     engine._build_request_plan = Mock(return_value=demand)
     meta = engine.build_connector_meta(
@@ -709,7 +709,7 @@ def test_capacity_retry_forgets_obsolete_attempts(reason):
     engine.on_new_request(req)
     # Coarse clocks can tie both arrivals and the first offer round.
     # The fixture requires the owner to get the only grant.
-    engine._arrivals["owner"] -= 1.0
+    engine._ready.entered["owner"] -= 1.0
     engine.prepare_waiting()
     assert "old" in engine._capacity_waiters
     engine.request_finished("owner")
@@ -1056,7 +1056,7 @@ def test_resumed_turn_keeps_original_position_after_partial_denial():
     a, b, c = request("a", 3), request("b", 3), request("c", 1)
     for req in (a, b):
         engine.on_new_request(req)
-    engine._arrivals.update(a=1.0, b=1.0)
+    engine._ready.entered.update(a=1.0, b=1.0)
     store.prepare_prefetch.side_effect = [
         (b"a:0",),
         (b"b:0",),
@@ -1101,7 +1101,7 @@ def test_resumed_order_survives_fresh_short_offer_and_backfill():
     assert list(engine._undispatched_prefetch_jobs.values())[0].request_id == "b"
     engine.request_finished("b")
     engine.on_new_request(request("c", 1))
-    engine._arrivals["c"] = 0
+    engine._ready.entered["c"] = 0
     assert list(dispatch(engine).requests) == ["a", "c"]
     assert not engine._capacity_waiters
 

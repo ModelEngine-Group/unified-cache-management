@@ -145,7 +145,9 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
     ) -> None:
         super().__init__(context, recompute_tokens=recompute_tokens, metrics=metrics)
         self._ready = ReadyPrefixes()
-        self._arrivals: dict[str, float] = {}
+        # None means the request has not been probed yet. Native vLLM can
+        # supply an SSD candidate before the single HRRN pass at dispatch.
+        self._arrivals: dict[str, _Offer | None] = {}
         # Insertion order freezes each HRRN round. A blocked turn keeps its
         # place here while the separate retry queue rotates release probes.
         self._continuations: dict[str, float] = {}
@@ -202,12 +204,13 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         if key in ready.preparing or key in ready.prefixes:
             raise RuntimeError("Duplicate waiting request")
         ready.preparing[key] = request
-        ready.entered[key] = self._arrivals[key] = time.monotonic()
+        ready.entered[key] = time.monotonic()
         if self._request_states[key].prefetch_job_id is not None:
             # A previous allocation could bypass an unfinished SSD job.
             # Its preemption cannot overwrite the outstanding job marker.
             ready.after_io.add(key)
-            self._arrivals.pop(key)
+        else:
+            self._arrivals[key] = None
 
     def set_xfer_handshake_metadata(
         self, metadata: Mapping[int | tuple[int, ...], UCMStorageHandshake]
@@ -598,6 +601,24 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         work = scoring_keys(keys, lower) if observer is not None else None
         return _Offer(key, entered, tokens, keys, work)
 
+    def _arrival_offer(self, key: str, local: int | None = None) -> _Offer | None:
+        """Reuse a demand probe's SSD candidate until the prefix changes."""
+        state = self._request_states[key]
+        cached = self._arrivals[key]
+        if cached is not None:
+            if (
+                (local is None or local == state.hbm_hit_tokens)
+                and state.num_preemptions == state.request.num_preemptions
+                and not state.request.skip_reading_external_kv
+            ):
+                return cached
+            # No grant has been made for this arrival. A new lookup may
+            # need a different range, including a previously local prefix.
+            self._ready.bounds.pop(key, None)
+        if local is not None:
+            state.hbm_hit_tokens = local
+        return self._offer(key, self._ready.entered[key])
+
     def _order_new_offers(self, offers: list[_Offer], now: float) -> list[_Offer]:
         if len(offers) < 2:
             return offers
@@ -870,7 +891,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         if not self._arrivals or self._retry_available():
             return
         now = time.monotonic()
-        arrivals = (self._offer(k, t) for k, t in self._arrivals.items())
+        arrivals = (self._arrival_offer(key) for key in self._arrivals)
         ordered = self._order_new_offers([offer for offer in arrivals if offer], now)
         self._arrivals.clear()
         for offer in ordered:
@@ -982,14 +1003,18 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             self.park(request)
         if key not in ready.preparing or key in ready.refreshing:
             return
-        if key in self._arrivals or key in ready.after_io:
+        if key in ready.after_io:
             # A preempted request can still be waiting for the old receipt.
             # Keep the new match for the lookup that follows that receipt.
             state.hbm_hit_tokens = local
-            # Avoid an empty step for an immediately usable prefix. Remaining
-            # arrivals are prepared in build_connector_meta even without probes.
-            if key in self._arrivals and not self._continuations:
-                self.prepare_waiting()
+        elif key in self._arrivals:
+            # Resolve misses and resident hits now. Only metadata construction
+            # ranks SSD candidates and negotiates prefetch grants.
+            offer = self._arrival_offer(key, local)
+            if offer is None:
+                del self._arrivals[key]
+            else:
+                self._arrivals[key] = offer
         elif local > state.hbm_hit_tokens and not request.skip_reading_external_kv:
             self._try_hbm_bypass(state, local)
 
@@ -1038,8 +1063,8 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> UCMConnectorMetadata:
-        # EarlyScheduler already advances before admission and handles expiry
-        # after vLLM restores its queue. Native vLLM only needs IO bookkeeping.
+        # Native vLLM submits all SSD candidates here, including requests it
+        # never probed. EarlyScheduler already ran this pass before admission.
         if self._native_scheduler:
             if self._ready.expired:
                 self.repark_expired()
@@ -1137,7 +1162,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             self._continuations[key] = ready.entered[key]
             ready.completed.add(key)
         else:
-            self._arrivals[key] = ready.entered[key]
+            self._arrivals[key] = None
 
     def _publish(
         self, key: str, local: int, end: int, *, hbm_only: bool = False

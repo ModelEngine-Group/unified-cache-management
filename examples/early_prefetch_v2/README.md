@@ -20,9 +20,12 @@ KV_CONFIG='{"kv_connector":"UCMConnector","kv_connector_module_path":"ucm.integr
 vllm serve "$MODEL" --kv-transfer-config "$KV_CONFIG"
 ```
 
-vLLM keeps its own waiting queue. The connector records arrivals and can
-start preparation on the first prefix probe. Metadata construction also
-advances requests that were never probed because the batch was full.
+vLLM keeps its own waiting queue. A prefix probe resolves misses and usable
+resident hits immediately and saves SSD candidates for the current round.
+Only `build_connector_meta()` ranks and requests prefetches. It reuses those
+candidates and looks up requests vLLM did not probe when the batch was full.
+An HBM prefix change invalidates the saved match. Pinning can still require
+separate residency checks for individual blocks.
 
 ### Optional TTFT scheduling
 

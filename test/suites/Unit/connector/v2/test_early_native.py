@@ -803,7 +803,7 @@ def test_real_split_tier_prefix_order_and_transfer(tmp_path):
         assert engine._observer.end() is None
         for req in requests:
             scheduler.add_request(req)
-        engine._arrivals.update(cold=1.0, near=1.0)
+        engine._ready.entered.update(cold=1.0, near=1.0)
         store.prepare_prefetch = Mock(wraps=store.prepare_prefetch)
         result = scheduler.schedule()
         meta = result.kv_connector_metadata

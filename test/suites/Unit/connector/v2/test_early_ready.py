@@ -132,6 +132,57 @@ def test_native_prefetch_without_demand_or_ttft_callbacks():
     assert not h.engine._protected_count and not h.engine._ready.entered
 
 
+def test_native_probes_share_one_hrrn_round_with_unprobed_requests(monkeypatch):
+    from ucm.integration.vllm.v2 import early_prefetch
+
+    h = Harness(native=True)
+    engine = h.engine
+    monkeypatch.setattr(early_prefetch, "time", NS(monotonic=lambda: 10.0))
+    slow = h.add("slow", 4)
+    h.add("fast", 2)
+    engine._ready.entered.update(slow=1.0, fast=1.0)
+    engine._lookup_hit_tokens = Mock(wraps=engine._lookup_hit_tokens)
+    engine._order_new_offers = Mock(wraps=engine._order_new_offers)
+    for _ in range(2):
+        assert engine.get_num_new_matched_tokens(slow, 0) == (None, False)
+    engine._order_new_offers.assert_not_called()
+    h.store.prepare_prefetch.assert_not_called()
+    assert engine._lookup_hit_tokens.call_count == 1
+
+    assert list(h.dispatch()) == ["fast", "slow"]
+    engine._order_new_offers.assert_called_once()
+    assert engine._lookup_hit_tokens.call_count == 2
+    assert h.store.prepare_prefetch.call_count == 2
+    assert not h.dispatch()
+    assert h.store.prepare_prefetch.call_count == 2
+
+
+def test_native_probe_replaces_stale_candidate_and_forgets_cancelled_requests():
+    h = Harness(native=True)
+    req = h.add("r", 2)
+    cancelled = h.add("cancelled")
+    assert h.engine.get_num_new_matched_tokens(cancelled, 0) == (None, False)
+    h.engine.request_finished("cancelled")
+    assert h.engine.get_num_new_matched_tokens(req, 128) == (None, False)
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    h.store.prepare_prefetch.assert_not_called()
+    jobs = h.dispatch()
+    assert list(jobs) == ["r"]
+    assert len(jobs["r"].prefetch_job.ucm_keys) == 2
+    h.store.prepare_prefetch.assert_called_once()
+
+
+def test_native_resident_hit_can_load_before_ssd_dispatch():
+    h = Harness(native=True)
+    h.store.lookup_on_prefix.side_effect = lambda keys: (len(keys) - 1, False)
+    req = h.add("warm", 2)
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    h.store.prepare_load.assert_called_once()
+    assert not h.dispatch()
+    h.store.lookup_on_prefix.assert_called_once()
+    h.store.prepare_prefetch.assert_not_called()
+
+
 def test_native_probe_and_metadata_reuse_one_prefetch_after_preemption():
     h = Harness(native=True)
     req = h.add("r", 2)
@@ -538,7 +589,7 @@ def test_queued_expired_hbm_keeps_age_and_bypass_limit():
     h = Harness(config={"early_ready_max_bypasses": 1})
     waiting = _ready_queue(h)
     req = h.add("r", 5)
-    age = h.engine._arrivals["r"]
+    age = h.engine._ready.entered["r"]
     h.local.return_value = 128
     h.dispatch()
     h.local.return_value = 0
@@ -548,7 +599,8 @@ def test_queued_expired_hbm_keeps_age_and_bypass_limit():
     h.engine.update_state_after_alloc(first, 0)
     assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
     h.repark(waiting.remove)
-    assert h.engine._arrivals["r"] == age
+    assert "r" in h.engine._arrivals
+    assert h.engine._ready.entered["r"] == age
     assert not h.dispatch()
     assert h.engine.get_num_new_matched_tokens(req, 0) == (0, False)
     second = h.add("second", 1)
