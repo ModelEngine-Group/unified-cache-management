@@ -3351,6 +3351,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         dump_batch_id: Optional[int],
         *,
         has_unpinned_recyclable_blocks: Optional[bool] = None,
+        defer_batch_completion: bool = False,
     ) -> None:
         # Completion is aggregated across workers, including ranks that own
         # no keys for a given request or skipped dumping after a load error.
@@ -3514,6 +3515,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     if has_unpinned_recyclable_blocks is None
                     else has_unpinned_recyclable_blocks
                 ),
+                defer_batch_completion=defer_batch_completion,
             )
 
     def _flush_finished_req_dumps(
@@ -3543,18 +3545,18 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             req_id not in flushed and req.dump_keys
             for req_id, req in metadata.request_meta.items()
         )
-        effective_batch_id = (
-            getattr(metadata, "dump_batch_id", None)
-            if not has_remaining_dumps
-            and not getattr(self, "_reported_dump_batch_id", False)
-            else None
+        raw_batch_id = (
+            None
+            if getattr(self, "_reported_dump_batch_id", False)
+            else getattr(metadata, "dump_batch_id", None)
         )
-        if effective_batch_id is not None:
+        if raw_batch_id is not None and not has_remaining_dumps:
             self._reported_dump_batch_id = True
         self._submit_fawa_dump_plans(
             dump_plans,
-            effective_batch_id,
+            raw_batch_id,
             has_unpinned_recyclable_blocks=False,
+            defer_batch_completion=has_remaining_dumps,
         )
 
     def wait_for_save(self) -> None:

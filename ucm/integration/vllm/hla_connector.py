@@ -4974,6 +4974,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         dump_batch_id: Optional[int],
         *,
         has_unpinned_recyclable_blocks: Optional[bool] = None,
+        defer_batch_completion: bool = False,
     ) -> None:
         (
             scoped_ucm_ids,
@@ -5024,6 +5025,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 dump_tasks,
                 dump_batch_id,
                 has_unpinned_recyclable_blocks=has_unpinned_recyclable_blocks,
+                defer_batch_completion=defer_batch_completion,
             )
             return
 
@@ -5039,12 +5041,14 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 dump_tasks,
                 dump_batch_id,
                 has_unpinned_recyclable_blocks=False,
+                defer_batch_completion=defer_batch_completion,
             )
         else:
             self._register_dump_batch(
                 tuple(dump_request_ids),
                 dump_tasks,
                 dump_batch_id,
+                defer_batch_completion=defer_batch_completion,
             )
 
     def _flush_finished_req_dumps(
@@ -5067,19 +5071,19 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             req_id not in flushed and len(req.dump_block_ids[0]) > 0
             for req_id, req in metadata.request_meta.items()
         )
-        effective_batch_id = (
-            getattr(metadata, "dump_batch_id", None)
-            if not has_remaining_dumps
-            and not getattr(self, "_reported_dump_batch_id", False)
-            else None
+        raw_batch_id = (
+            None
+            if getattr(self, "_reported_dump_batch_id", False)
+            else getattr(metadata, "dump_batch_id", None)
         )
-        if effective_batch_id is not None:
+        if raw_batch_id is not None and not has_remaining_dumps:
             self._reported_dump_batch_id = True
         plan = self._ensure_dump_plan(target_req_ids=target_req_ids)
         self._submit_direct_dump_plan(
             plan,
-            effective_batch_id,
+            raw_batch_id,
             has_unpinned_recyclable_blocks=False,
+            defer_batch_completion=has_remaining_dumps,
         )
 
     def wait_for_save(self) -> None:
@@ -6034,14 +6038,13 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             req_id not in flushed and len(req.dump_block_ids[0]) > 0
             for req_id, req in metadata.request_meta.items()
         )
-        effective_batch_id = (
-            getattr(metadata, "dump_batch_id", None)
-            if not has_remaining_dumps
-            and not self._dump_tasks
-            and not getattr(self, "_reported_dump_batch_id", False)
-            else None
+        has_remaining_work = has_remaining_dumps or bool(self._dump_tasks)
+        raw_batch_id = (
+            None
+            if getattr(self, "_reported_dump_batch_id", False)
+            else getattr(metadata, "dump_batch_id", None)
         )
-        if effective_batch_id is not None:
+        if raw_batch_id is not None and not has_remaining_work:
             self._reported_dump_batch_id = True
         flush_plan = self._ensure_dump_plan(target_req_ids=target_req_ids)
         flush_tasks: list[DumpBatchTask] = []
@@ -6081,8 +6084,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         self._register_dump_batch(
             tuple(flush_plan[3]),
             flush_tasks,
-            effective_batch_id,
+            raw_batch_id,
             has_unpinned_recyclable_blocks=False,
+            defer_batch_completion=has_remaining_work,
         )
 
     def wait_for_save(self) -> None:

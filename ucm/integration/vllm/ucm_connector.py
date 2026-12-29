@@ -2078,6 +2078,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._wait_for_save_called: bool = False
         self._flushed_final_dump_req_ids: set[str] = set()
         self._reported_dump_batch_id: bool = False
+        self._open_dump_batch_ids: set[int] = set()
         self._bound_async_load_event = 0
         self._async_load_event_refs: dict[int, int] = {}
         self._finished_async_load_req_ids: set[str] = set()
@@ -3606,6 +3607,17 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
     def clear_connector_metadata(self) -> None:
         self._release_bound_async_load_event()
+        open_ids = getattr(self, "_open_dump_batch_ids", None)
+        if open_ids:
+            in_flight_batch_ids = {
+                batch.dump_batch_id
+                for batch in getattr(self, "_dump_batches", ())
+                if batch.dump_batch_id is not None
+            }
+            for batch_id in open_ids:
+                if batch_id not in in_flight_batch_ids:
+                    self._connector_worker_meta.completed_dump_batches[batch_id] = 1
+            open_ids.clear()
         super().clear_connector_metadata()
 
     def get_block_ids_with_load_errors(self) -> set[int]:
@@ -3689,14 +3701,31 @@ class UCMDirectConnector(KVConnectorBase_V1):
         dump_batch_id: Optional[int],
         *,
         has_unpinned_recyclable_blocks: Optional[bool] = None,
+        defer_batch_completion: bool = False,
     ) -> None:
         """Track a step's submitted async dump tasks on the worker.
 
-        A batch with an id is reported immediately when no tasks were submitted
-        so the scheduler does not wait an extra step to unpin recyclable blocks.
+        ``defer_batch_completion=True`` keeps ``dump_batch_id`` open when a
+        step splits dumps across flush and ``wait_for_save`` so completion is
+        reported only after the final submission closes it and all tasks under
+        that id finish.
         """
+        if dump_batch_id is not None:
+            open_ids = getattr(self, "_open_dump_batch_ids", None)
+            if defer_batch_completion:
+                if open_ids is None:
+                    open_ids = self._open_dump_batch_ids = set()
+                open_ids.add(dump_batch_id)
+            elif open_ids is not None:
+                open_ids.discard(dump_batch_id)
         if not tasks:
-            if dump_batch_id is not None:
+            if (
+                dump_batch_id is not None
+                and not defer_batch_completion
+                and not any(
+                    batch.dump_batch_id == dump_batch_id for batch in self._dump_batches
+                )
+            ):
                 self._connector_worker_meta.completed_dump_batches[dump_batch_id] = 1
             return
         unpinned_recyclable = (
@@ -3728,6 +3757,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         recyclable blocks. Dump failures are logged and counted instead of raised.
         """
         in_flight_batches: list[DumpBatch] = []
+        completed_batch_ids: set[int] = set()
         for batch in self._dump_batches:
             host_wait = wait_all or (
                 preempted_req_ids is not None
@@ -3773,10 +3803,21 @@ class UCMDirectConnector(KVConnectorBase_V1):
             if in_flight_tasks:
                 in_flight_batches.append(batch)
             elif batch.dump_batch_id is not None:
-                self._connector_worker_meta.completed_dump_batches[
-                    batch.dump_batch_id
-                ] = 1
+                completed_batch_ids.add(batch.dump_batch_id)
         self._dump_batches = in_flight_batches
+        if completed_batch_ids:
+            in_flight_batch_ids = {
+                batch.dump_batch_id
+                for batch in in_flight_batches
+                if batch.dump_batch_id is not None
+            }
+            open_batch_ids = getattr(self, "_open_dump_batch_ids", ())
+            for batch_id in completed_batch_ids:
+                if (
+                    batch_id not in in_flight_batch_ids
+                    and batch_id not in open_batch_ids
+                ):
+                    self._connector_worker_meta.completed_dump_batches[batch_id] = 1
 
     def _handle_pinned_preemptions(
         self,
