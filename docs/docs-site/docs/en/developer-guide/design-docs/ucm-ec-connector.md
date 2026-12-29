@@ -2,7 +2,7 @@
 
 **Overview**: UCM EC Connector (`UCMECConnector`) persists variable-length 2-D `[N, D]` encoder output tensors from vLLM's multimodal Encoder Cache (EC) into UCM tiered storage (shared-memory hot tier + local/shared filesystem cold tier) using **fixed-byte chunks**. Across requests within an instance or across disaggregated EPD engines, identical media items hit external EC cache and skip vision/audio encoder recomputation.
 
-For deployment and usage instructions, see [Multimodal Encoder Cache Reuse](../features/ec-connector.md).
+For deployment and usage instructions, see [Multimodal Encoder Cache Reuse](../../user-guide/features/ec-connector.md).
 
 ---
 

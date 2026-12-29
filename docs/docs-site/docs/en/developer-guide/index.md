@@ -11,7 +11,7 @@ Understand how UCM connects the engine's KV Cache lifecycle to external storage,
 
 ## Features and design documents
 
-- [Features](features/index.md): usage-oriented guides for supported capabilities — what the feature does, how to enable it, how to verify the effect.
+- [Features](../user-guide/features/index.md): usage-oriented guides for supported capabilities — what the feature does, how to enable it, how to verify the effect.
 - [Design documents](design-docs/index.md): in-depth design records behind those features — data structures, algorithms and failure semantics.
 
 ## Continue by task
