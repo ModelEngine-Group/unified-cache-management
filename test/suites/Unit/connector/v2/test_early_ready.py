@@ -463,6 +463,8 @@ def test_queued_partial_grant_rechecks_remaining_prefix():
     first = h.dispatch()["a"].prefetch_job
     h.complete(first)
     assert not h.ready
+    assert h.engine.num_preparing == 1
+    assert not h.engine.has_pending_push_work()
     second = h.dispatch()["a"].prefetch_job
     assert set(first.ucm_keys).isdisjoint(second.ucm_keys)
     assert not h.ready
@@ -532,10 +534,12 @@ def test_queued_abort_cannot_resurrect_request(after_dispatch):
         job = h.dispatch()["old"].prefetch_job
     else:
         h.engine.advance(idle=True)
+    assert h.engine.has_pending_push_work()
     h.engine.request_finished("old")
     if after_dispatch:
         assert h.engine._protected_count == 1
         h.complete(job)
+        assert h.engine.has_pending_push_work()
         h.complete(job, 1)
     assert not h.ready and not h.engine._ready.preparing
     assert not h.engine._protected_count and not h.engine.has_pending_push_work()

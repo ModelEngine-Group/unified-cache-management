@@ -386,7 +386,8 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
             assert pending in scheduler.deferred_waiting
             assert not scheduler.waiting and not engine._ready.prefixes
             assert list(engine._ready.preparing) == ["candidate"]
-            assert engine.has_pending_push_work()
+            assert scheduler.has_requests()
+            assert not engine.has_pending_push_work()
             assert not engine._pending_jobs
             assert engine._store_scheduler.lookup_on_prefix(keys) == (1, True)
             engine._ready.local_prefix = scheduler._local_prefix
@@ -539,6 +540,49 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
             assert not engine._protected_count and not engine._ready.prefixes
             assert not engine._ready.preparing and not scheduler.waiting
             assert not scheduler._ready_order._entries
+    finally:
+        worker.shutdown()
+        scheduler.connector.shutdown()
+
+
+@requires_native
+def test_queued_pause_before_first_advance(tmp_path):
+    from vllm.v1.core.sched.interface import PauseState
+
+    from ucm.integration.vllm.v2.runtime import make_ucm_chunk_ids
+
+    scheduler = _make_scheduler(tmp_path, prefetch=True, queued=True)
+    ctx = scheduler.connector.context
+    engine = scheduler.connector.connector_scheduler
+    layout = scheduler.kv_cache_config
+    group = layout.kv_cache_groups[0]
+    request = _request("pending", 17, 9)
+    keys = make_ucm_chunk_ids(engine._chunk_hasher(request)[:1], group_id=0)
+    _seed_lower_tier(ctx, keys, 2 * group.kv_cache_spec.page_size_bytes)
+    worker = _make_worker(ctx, layout)
+    try:
+        tensors = _allocate_cache(layout)
+        worker.register_kv_caches(tensors)
+        engine.set_xfer_handshake_metadata({0: worker.get_handshake_metadata()})
+        scheduler.add_request(request)
+        assert scheduler.get_request_counts() == (0, 1)
+        assert scheduler.has_requests()
+
+        # A keep pause cannot drain an arrival that needs advance() to run.
+        scheduler.set_pause_state(PauseState.PAUSED_ALL)
+        assert not scheduler.has_requests()
+        assert scheduler.get_request_counts() == (0, 1)
+
+        scheduler.set_pause_state(PauseState.UNPAUSED)
+        assert scheduler.has_requests()
+        meta = scheduler.schedule().kv_connector_metadata
+        assert meta.requests["pending"].prefetch_job.ucm_keys == keys
+        _complete_step(worker, engine, group, meta)
+        assert list(scheduler.waiting) == [request]
+        demand = scheduler.schedule()
+        assert demand.num_scheduled_tokens == {"pending": 1}
+        _complete_step(worker, engine, group, demand.kv_connector_metadata)
+        assert not engine._protected_count
     finally:
         worker.shutdown()
         scheduler.connector.shutdown()

@@ -1114,6 +1114,11 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         return metadata
 
     def has_pending_push_work(self) -> bool:
+        if not self._native_scheduler:
+            # EarlyScheduler counts preparing requests separately. Reporting them
+            # here prevents idle during a pause, when advance() cannot run.
+            return super().has_pending_push_work()
+
         # An empty compute step can still carry newly prepared prefetch jobs.
         # Waiting for credit alone cannot make progress on empty model steps.
         return (
