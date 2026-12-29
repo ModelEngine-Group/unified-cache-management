@@ -1,4 +1,4 @@
-"""Prepare and protect KV prefixes before vLLM admits READY requests."""
+"""Prepare and protect KV prefixes before vLLM admits waiting requests."""
 
 from __future__ import annotations
 
@@ -144,7 +144,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         metrics: StoreMetrics | None = None,
     ) -> None:
         super().__init__(context, recompute_tokens=recompute_tokens, metrics=metrics)
-        self._prefixes: ReadyPrefixes | None = None
+        self._ready = ReadyPrefixes()
         self._arrivals: dict[str, float] = {}
         # Insertion order freezes each HRRN round. A blocked turn keeps its
         # place here while the separate retry queue rotates release probes.
@@ -174,10 +174,9 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         self._observation_misses = 0
 
     @property
-    def _ready(self) -> ReadyPrefixes:
-        if self._prefixes is None:
-            raise RuntimeError("READY requires a bound EarlyScheduler")
-        return self._prefixes
+    def _native_scheduler(self) -> bool:
+        """Only EarlyScheduler subscribes to readiness and drives admission."""
+        return self._ready.on_ready is None
 
     def bind_scheduler(
         self,
@@ -188,9 +187,9 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         cancelled: Callable[[str], None],
     ) -> None:
         """Let the vLLM scheduler drive preparation before each admission pass."""
-        if self._prefixes is not None:
-            raise RuntimeError("READY scheduler already bound")
-        self._prefixes = ReadyPrefixes(local_prefix, on_ready, allocated, cancelled)
+        if not self._native_scheduler or self._request_states:
+            raise RuntimeError("Bind EarlyScheduler once, before receiving requests")
+        self._ready = ReadyPrefixes(local_prefix, on_ready, allocated, cancelled)
 
     @property
     def num_preparing(self) -> int:
@@ -221,7 +220,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         stores = [store.strip().lower() for store in pipeline.split("|")]
         observed = stores == ["cache", "lookupobserver", "posix"]
         if not observed and stores != ["cache", "posix"]:
-            raise ValueError("READY requires the Cache and Posix pipeline")
+            raise ValueError("Early prefetch requires the Cache and Posix pipeline")
         block_size = next(iter(metadata.values())).cache_block_size
         # V2 Pipeline::Create aligns slots even when the model's negotiated
         # transfer size is smaller. Raw payload bytes overstate L1 capacity.
@@ -231,7 +230,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         ratio = float(cfg.get("cache_prefetch_window_ratio", 0.25))
         self._prefetch_budget = math.ceil(slots * ratio)
         if self._prefetch_budget <= 0:
-            raise ValueError("READY requires a positive prefetch window")
+            raise ValueError("Early prefetch requires a positive prefetch window")
 
         # PreparePrefetch already checks live headroom. Only early pins use
         # PrepareLoad, which can take references without that check.
@@ -470,6 +469,10 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         if key in self._request_states:
             raise RuntimeError("Cannot reuse a request ID with outstanding V2 windows")
         super().on_new_request(request)
+        if self._native_scheduler:
+            # Native vLLM owns its queue. Register IO here, even if the next
+            # scheduling pass runs out of tokens before probing this request.
+            self.park(request)
 
     def _refresh_attempt(self, request_state: RequestState) -> None:
         request = request_state.request
@@ -520,6 +523,9 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             return state.hbm_hit_tokens
         if key in ready.refreshing:
             return 0
+        if ready.local_prefix is None:
+            # Native vLLM supplies the actual match at the demand probe only.
+            return state.hbm_hit_tokens
         return ready.local_prefix(state.request)
 
     def _match_preparation(self, state: RequestState) -> tuple[int, tuple[bytes, ...]]:
@@ -560,7 +566,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             self._refresh_attempt(state)
             self._publish(key, 0, 0)
             return None
-        if key not in ready.refreshing:
+        if ready.local_prefix is not None and key not in ready.refreshing:
             ready.hbm_probes[key] = None
         if state.num_preemptions != state.request.num_preemptions:
             self._release_resident(key)
@@ -786,9 +792,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             if self._can_retry(key, waiter)
         )
         return set(
-            nsmallest(
-                _MAX_RETRIES_PER_STEP, eligible, key=self._ready.turn.__getitem__
-            )
+            nsmallest(_MAX_RETRIES_PER_STEP, eligible, key=self._ready.turn.__getitem__)
         )
 
     def _admit_offer(self, offer: _Offer, *, retry: bool = False) -> None:
@@ -967,11 +971,37 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         hits, _ = self._match(state, local)
         return not hits
 
+    def _probe_native_request(self, request: Request, local: int) -> None:
+        """Use the native scheduler's HBM observation without changing its queue."""
+        key = str(request.request_id)
+        ready = self._ready
+        state = self._request_states[key]
+        if key not in ready.entered:
+            # After allocation native vLLM can preempt and requeue the request
+            # without another on_new_request. The previous IO may still be live.
+            self.park(request)
+        if key not in ready.preparing or key in ready.refreshing:
+            return
+        if key in self._arrivals or key in ready.after_io:
+            # A preempted request can still be waiting for the old receipt.
+            # Keep the new match for the lookup that follows that receipt.
+            state.hbm_hit_tokens = local
+            # Avoid an empty step for an immediately usable prefix. Remaining
+            # arrivals are prepared in build_connector_meta even without probes.
+            if key in self._arrivals and not self._continuations:
+                self.prepare_waiting()
+        elif local > state.hbm_hit_tokens and not request.skip_reading_external_kv:
+            self._try_hbm_bypass(state, local)
+
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
         ready = self._ready
         key = str(request.request_id)
+        if self._native_scheduler:
+            self._probe_native_request(request, num_computed_tokens)
+            if key not in ready.prefixes:
+                return None, False
         prefix = ready.prefixes[key]
         if prefix.attempt != request.num_preemptions:
             raise RuntimeError("Stale READY prefix")
@@ -1008,7 +1038,12 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> UCMConnectorMetadata:
-        # READY has already advanced before the vLLM admission pass.
+        # EarlyScheduler already advances before admission and handles expiry
+        # after vLLM restores its queue. Native vLLM only needs IO bookkeeping.
+        if self._native_scheduler:
+            if self._ready.expired:
+                self.repark_expired()
+            self.advance(idle=not scheduler_output.num_scheduled_tokens)
         order = dict.fromkeys(
             job.request_id for job in self._undispatched_prefetch_jobs.values()
         )
@@ -1045,8 +1080,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
         )
 
     def request_finished(self, request_id: str) -> None:
-        if self._prefixes is not None:
-            self._prefixes.release(str(request_id), allocated=False)
+        self._ready.release(str(request_id), allocated=False)
         self._release_resident(str(request_id))
         self._prefetch_ends.pop(str(request_id), None)
         self._stop_waiting(str(request_id))
@@ -1070,7 +1104,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             self._capacity_generation += 1
 
     def shutdown(self) -> None:
-        self._prefixes = None
+        self._ready = ReadyPrefixes()
         self._shared_retries.clear()
         self._store_retries.clear()
         self._capacity_waiters.clear()
@@ -1093,7 +1127,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             )
         super().shutdown()
 
-    # Prefix preparation driven by EarlyScheduler before vLLM admission.
+    # Prefix preparation shared by native vLLM and EarlyScheduler.
 
     def _resume_expired(self, key: str) -> None:
         # A temporary HBM bypass must not turn an interrupted partial grant
@@ -1179,10 +1213,25 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
                 hi = mid
         return keys[:lo]
 
+    def _try_hbm_bypass(self, state: RequestState, local: int) -> None:
+        # The probe can update the local match. Keep the original snapshot
+        # until allocation so outstanding reads retain their own boundaries.
+        before = state.hbm_hit_tokens
+        try:
+            if not self._covered_by_hbm(state.request, local):
+                return
+        finally:
+            state.hbm_hit_tokens = before
+        key = str(state.request.request_id)
+        self._stop_waiting(key)
+        self._resident_since.pop(key, None)
+        self._publish(key, local, local, hbm_only=True)
+
     def _probe_hbm(self) -> None:
         # Rotate only a bounded sample of existing attempts. Probes do not
         # consume retry turns or change the pinned prefix of a live SSD job.
         ready = self._ready
+        assert ready.local_prefix is not None
         count = min(len(ready.hbm_probes), _MAX_RETRIES_PER_STEP, ready.probes_left)
         ready.probes_left -= count
         for _ in range(count):
@@ -1198,19 +1247,8 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             ):
                 continue
             local = ready.local_prefix(request)
-            before = state.hbm_hit_tokens
-            if local <= before:
-                continue
-            try:
-                if not self._covered_by_hbm(request, local):
-                    continue
-            finally:
-                state.hbm_hit_tokens = before
-            self._stop_waiting(key)
-            # Keep existing references through allocation. No additional
-            # pins are required when the independent SSD receipt arrives.
-            self._resident_since.pop(key, None)
-            self._publish(key, local, local, hbm_only=True)
+            if local > state.hbm_hit_tokens:
+                self._try_hbm_bypass(state, local)
 
     def advance(self, *, idle: bool, model_advanced: bool = False) -> None:
         """Publish only complete protected ranges or explicit recompute plans.
@@ -1224,7 +1262,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             return
         if not self._prefetch_budget:
             raise ValueError(
-                "READY scheduling requires Cache and Posix with a prefetch window"
+                "Early prefetch requires Cache and Posix with a prefetch window"
             )
         if model_advanced:
             ready.probes_left = len(ready.hbm_probes)
@@ -1262,7 +1300,7 @@ class EarlyConnectorScheduler(UCMConnectorScheduler):
             self._publish(key, local, end)
 
     def repark_expired(self) -> tuple[Request, ...]:
-        """Return stale requests for removal from vLLM's restored FCFS queue."""
+        """Refresh stale prefixes and let EarlyScheduler remove them from its queue."""
         ready = self._ready
         expired = tuple(ready.expired.values())
         for key, request in ready.expired.items():

@@ -58,6 +58,8 @@ def _make_scheduler(
 
     from ucm.integration.vllm.v2.early_scheduler import EarlyScheduler
 
+    if early and _DEVICE == "cuda":
+        pytest.skip("V2 disables layerwise loading on CUDA")
     assert current_platform.device_type == _DEVICE
     LlamaConfig(
         num_hidden_layers=2,
@@ -88,11 +90,14 @@ def _make_scheduler(
         store["cache_prefetch_window_ratio"] = 1e-6
     kv = KVTransferConfig(
         kv_connector="UCMConnector",
-        kv_connector_module_path="ucm.integration.vllm.v2.early_adapter",
+        kv_connector_module_path=(
+            "ucm.integration.vllm.v2.early_adapter"
+            if early
+            else "ucm.integration.vllm.v2.ucm_connector"
+        ),
         kv_role="kv_both",
         kv_load_failure_policy="fail",
         kv_connector_extra_config={
-            "enable_early_prefetch": early,
             **({"use_prefetch": prefetch} if prefetch is not None else {}),
             "use_layerwise": layerwise,
             "ucm_connectors": [
@@ -172,7 +177,7 @@ def _make_worker(ctx, layout, worker_cls=None):
     from ucm.integration.vllm.v2.runtime import ParallelRank
 
     if worker_cls is None:
-        _, worker_cls = _select_components(ctx)
+        _, worker_cls = _select_components(ctx, "fail")
     return worker_cls(
         replace(ctx, rank=ParallelRank(), role=KVConnectorRole.WORKER, worker_rank=0),
         layout,
@@ -311,15 +316,14 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
     from ucm.integration.vllm.v2.runtime import make_ucm_chunk_ids
 
     queued = mode in ("queued", "expired_hbm", "bypass_expiry", "resident_tail")
-    if queued and _DEVICE == "cuda":
-        pytest.skip("READY requires layerwise loads, which V2 disables on CUDA")
     retry_capacity = mode in ("retry", "shared_retry")
     prefetch = mode not in ("demand", "bulk_demand")
+    early = prefetch and mode not in ("standard", "bulk")
     scheduler = _make_scheduler(
         tmp_path,
         prefetch=None if mode == "early" else prefetch,
         layerwise=not mode.startswith("bulk"),
-        early=mode != "standard",
+        early=early,
         single_slot=retry_capacity or mode == "resident_tail",
         queued=queued,
     )
@@ -335,14 +339,16 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
     seed = keys + tuple(producer_keys) if mode == "retry" else keys
     source = _seed_lower_tier(ctx, seed, size)[: len(keys) * size]
     tensors = _allocate_cache(layout)
-    scheduler_cls, worker_cls = _select_components(
-        ctx, type(scheduler) if queued else None, "fail"
+    scheduler_cls, worker_cls = (
+        _select_components(ctx, "fail")
+        if early
+        else (UCMConnectorScheduler, UCMConnectorWorker)
     )
     assert type(engine) is scheduler_cls
     assert scheduler.connector.may_load_async(pending) is False
     assert ctx.use_prefetch is prefetch
     assert ctx.use_layerwise is (_DEVICE == "cpu" and not mode.startswith("bulk"))
-    if not prefetch or mode == "standard":
+    if not early:
         assert scheduler_cls is UCMConnectorScheduler
         assert worker_cls is UCMConnectorWorker
     else:
@@ -374,20 +380,21 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         if mode == "expired_hbm":
             # Only the speculative probe sees the cached predecessor. Actual
             # allocation uses the empty KV manager and the real SSD fixture.
-            engine.bind_queues(lambda _: 32, scheduler._enqueue_ready)
+            engine._ready.local_prefix = lambda _: 32
             stale = scheduler.schedule()
             assert not stale.num_scheduled_tokens
             assert pending in scheduler.deferred_waiting
-            assert not scheduler.waiting and not engine._ready
-            assert list(engine.preparing) == ["candidate"]
+            assert not scheduler.waiting and not engine._ready.prefixes
+            assert list(engine._ready.preparing) == ["candidate"]
             assert engine.has_pending_push_work()
             assert not engine._pending_jobs
             assert engine._store_scheduler.lookup_on_prefix(keys) == (1, True)
-            engine.bind_queues(scheduler._local_prefix, scheduler._enqueue_ready)
+            engine._ready.local_prefix = scheduler._local_prefix
         if retry_capacity:
             assert not (tmp_path / ".ucm_read_leases").exists()
             empty = SimpleNamespace(
-                kv_connector_block_state=SimpleNamespace(req_ids=[])
+                kv_connector_block_state=SimpleNamespace(req_ids=[]),
+                num_scheduled_tokens={},
             )
             first = engine.build_connector_meta(empty)
             assert list(first.requests) == ["producer"]
@@ -433,9 +440,9 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         assert output.num_scheduled_tokens == expected
         assert list(scheduler.waiting) == ([] if admitted or queued else [pending])
         if queued:
-            assert list(engine.preparing) == ["candidate"]
+            assert list(engine._ready.preparing) == ["candidate"]
             assert scheduler.get_request_counts() == (int(bool(normal)), 1)
-            assert not engine._ready
+            assert not engine._ready.prefixes
         meta = output.kv_connector_metadata
         entry = meta.requests["candidate"]
         assert (entry.prefetch_job is not None) is prefetch
@@ -459,10 +466,10 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         if mode == "bypass_expiry":
             # Drop the speculative hit at allocation while the original
             # SSD job still owns both slots. Its receipt must be consumed.
-            engine.bind_queues(lambda _: 32, scheduler._enqueue_ready)
+            engine._ready.local_prefix = lambda _: 32
             engine.advance(idle=False, model_advanced=True)
             assert list(scheduler.waiting) == [pending]
-            engine.bind_queues(scheduler._local_prefix, scheduler._enqueue_ready)
+            engine._ready.local_prefix = scheduler._local_prefix
             retracted = scheduler.schedule()
             assert not retracted.num_scheduled_tokens
             assert not scheduler.waiting and pending in scheduler.deferred_waiting
@@ -481,7 +488,7 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
         if mode == "bypass_expiry":
             engine.advance(idle=False)
         if queued:
-            assert not engine.preparing
+            assert not engine._ready.preparing
             assert list(scheduler.waiting) == ([pending] if normal else ready_order)
             assert pending not in scheduler.deferred_waiting
         assert engine._store_scheduler.lookup_on_prefix(keys) == (1, False)
@@ -519,16 +526,17 @@ def test_native_same_step_and_transfer(tmp_path, normal, candidate, admitted, mo
                 scheduler.finish_requests(
                     [miss.request_id for miss in misses], RequestStatus.FINISHED_ABORTED
                 )
-                assert not engine._ready["candidate"].bypasses
+                assert not scheduler._ready_order._entries["candidate"].bypasses
             else:
                 assert not engine._protected_count
                 scheduler.running.remove(pending)
                 scheduler._preempt_request(pending, time.monotonic())
-                assert pending.request_id in engine.preparing
+                assert pending.request_id in engine._ready.preparing
                 assert pending not in scheduler.waiting
             scheduler.finish_requests("candidate", RequestStatus.FINISHED_ABORTED)
-            assert not engine._protected_count and not engine._ready
-            assert not engine.preparing and not scheduler.waiting
+            assert not engine._protected_count and not engine._ready.prefixes
+            assert not engine._ready.preparing and not scheduler.waiting
+            assert not scheduler._ready_order._entries
     finally:
         worker.shutdown()
         scheduler.connector.shutdown()
@@ -588,6 +596,10 @@ def test_native_prefetch_leaves_demand_slots_at_full_ratio(tmp_path):
 def test_native_prefetch_backfills_past_pending_demand(tmp_path, budget, layerwise):
     from ucm.integration.vllm.v2.runtime import make_ucm_chunk_ids
 
+    if not layerwise:
+        with pytest.raises(ValueError, match="layerwise FA"):
+            _make_scheduler(tmp_path, prefetch=True, layerwise=False)
+        return
     scheduler = _make_scheduler(tmp_path, prefetch=True, layerwise=layerwise)
     engine = scheduler.connector.connector_scheduler
     ctx = scheduler.connector.context
@@ -613,7 +625,8 @@ def test_native_prefetch_backfills_past_pending_demand(tmp_path, budget, layerwi
             assert store.lookup_on_prefix(keys) == (budget, True)
             engine.on_new_request(req)
             empty = SimpleNamespace(
-                kv_connector_block_state=SimpleNamespace(req_ids=[])
+                kv_connector_block_state=SimpleNamespace(req_ids=[]),
+                num_scheduled_tokens={},
             )
             meta = engine.build_connector_meta(empty)
             entry = meta.requests.get("reader")
@@ -656,7 +669,10 @@ def test_native_retry_signal_prefetch_to_pin(tmp_path):
         worker.register_kv_caches(tensors)
         engine.set_xfer_handshake_metadata({0: worker.get_handshake_metadata()})
         assert engine._prefetch_budget == 1
-        empty = SimpleNamespace(kv_connector_block_state=SimpleNamespace(req_ids=[]))
+        empty = SimpleNamespace(
+            kv_connector_block_state=SimpleNamespace(req_ids=[]),
+            num_scheduled_tokens={},
+        )
         engine.on_new_request(first)
         meta = engine.build_connector_meta(empty)
         assert meta.requests["first"].prefetch_job.ucm_keys == keys[:1]
@@ -725,7 +741,7 @@ def test_native_retry_signal_physical_recovery_without_credit_change(tmp_path):
         engine._offer = lambda key, entered: _Offer(
             key, entered, 16, keys[6:], keys[6:]
         )
-        engine.prepare_waiting(retry_capacity=True)
+        engine.prepare_waiting()
         assert engine._reserved_prefetch == set(keys[6:])
         assert engine._retry_grants == 1
         engine.request_finished("other")
@@ -762,7 +778,7 @@ def test_real_split_tier_prefix_order_and_transfer(tmp_path):
         worker.register_kv_caches(tensors)
         engine.set_xfer_handshake_metadata({0: worker.get_handshake_metadata()})
         store = engine._store_scheduler
-        assert engine._cache_windows and engine._observer is not None
+        assert engine._observer is not None
         keys = store.prepare_prefetch((near[0], near[2]))
         assert keys == (near[0], near[2])
 

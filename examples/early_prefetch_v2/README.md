@@ -1,23 +1,40 @@
 # Early KV prefetch on Connector V2
 
-Use `early_adapter.UCMConnector` with the vLLM `EarlyScheduler` class. The
-adapter has one connector pair, `EarlyConnectorScheduler` on the scheduler
-process and `EarlyConnectorWorker` on each worker.
+Use `early_adapter.UCMConnector` with the default vLLM scheduler for early
+prefetch. Select `EarlyScheduler` only to reorder ready requests by estimated
+time to first token (TTFT). Both modes use `EarlyConnectorScheduler` on the
+scheduler process and `EarlyConnectorWorker` on each worker.
 
 ## Launch
 
 Choose a fresh cache namespace and set the storage directory and capacities
 in [ucm.yaml](ucm.yaml). All workers must be able to access the directory.
-READY requires synchronous FCFS, fixed decoder prompts, full prefix hits,
-layerwise full attention, a positive prefetch window, and the `fail` load
-failure policy. Speculative decoding and pipeline parallelism are unsupported.
+Both modes require layerwise full attention, a positive prefetch window
+on Cache and Posix, and the `fail` load failure policy.
 V2 disables layerwise loading on CUDA and block-first layouts.
+
+### Default vLLM scheduling
+
+```sh
+KV_CONFIG='{"kv_connector":"UCMConnector","kv_connector_module_path":"ucm.integration.vllm.v2.early_adapter","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_connector_extra_config":{"UCM_CONFIG_FILE":"examples/early_prefetch_v2/ucm.yaml"}}'
+vllm serve "$MODEL" --kv-transfer-config "$KV_CONFIG"
+```
+
+vLLM keeps its own waiting queue. The connector records arrivals and can
+start preparation on the first prefix probe. Metadata construction also
+advances requests that were never probed because the batch was full.
+
+### Optional TTFT scheduling
+
+Use the same `KV_CONFIG` and YAML with the following command. This mode
+requires synchronous FCFS, fixed decoder prompts and full prefix hits.
+Speculative decoding and pipeline parallelism are unsupported in this mode.
 
 ```sh
 vllm serve "$MODEL" \
   --scheduler-cls ucm.integration.vllm.v2.early_scheduler.EarlyScheduler \
   --no-async-scheduling \
-  --kv-transfer-config '{"kv_connector":"UCMConnector","kv_connector_module_path":"ucm.integration.vllm.v2.early_adapter","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_connector_extra_config":{"UCM_CONFIG_FILE":"examples/early_prefetch_v2/ucm.yaml"}}'
+  --kv-transfer-config "$KV_CONFIG"
 ```
 
 For stock V2 use the original module `ucm.integration.vllm.v2.ucm_connector`
@@ -25,16 +42,16 @@ with the default vLLM scheduler.
 
 ## Request lifecycle
 
-1. The vLLM scheduler defers new and preempted requests. Before each admission
-   pass the connector checks the HBM prefix and brings the remaining reusable
-   blocks into the cache. It orders new IO requests by highest response ratio
-   next (HRRN) and preserves their turns across capacity retries.
+1. The connector prepares reusable blocks for waiting requests. It orders new
+   IO requests by highest response ratio next (HRRN) and preserves their turns
+   across capacity retries. With TTFT scheduling, `EarlyScheduler` drives this
+   work before admission and can probe local HBM while waiting.
 2. Each prefetch grant retains its own job ID. The worker submits each grant
    separately and reports completion. The connector publishes a usable prefix
    when all required ranks have completed and its blocks are protected.
-3. The vLLM scheduler chooses the insertion position using running work and the
-   token and sequence budgets. Existing requests retain their relative order.
-   Set `early_ready_max_bypasses` to a positive integer to cap overtakes
+3. Native vLLM checks readiness through its existing prefix probe. Only
+   `EarlyScheduler` chooses an insertion position using running work and token
+   and sequence budgets. In that mode, `early_ready_max_bypasses` caps overtakes
    per waiting request. The default is 8.
 4. At allocation the connector rechecks the HBM prefix. A gap sends the request
    back for preparation. For an admitted request the worker overlaps the next

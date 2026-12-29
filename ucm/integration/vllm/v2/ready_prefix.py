@@ -86,14 +86,14 @@ class _ReadyPrefix:
 
 
 class ReadyPrefixes:
-    """Track protected prefixes only while vLLM asks for READY admission."""
+    """Track protected prefixes. Only the TTFT scheduler subscribes to changes."""
 
     def __init__(
         self,
-        local_prefix: Callable[[Request], int],
-        on_ready: Callable[[Request, int], None],
-        allocated: Callable[[str], None],
-        cancelled: Callable[[str], None],
+        local_prefix: Callable[[Request], int] | None = None,
+        on_ready: Callable[[Request, int], None] | None = None,
+        allocated: Callable[[str], None] | None = None,
+        cancelled: Callable[[str], None] | None = None,
     ) -> None:
         self.local_prefix = local_prefix
         self.on_ready = on_ready
@@ -118,7 +118,8 @@ class ReadyPrefixes:
         self.bounds.pop(key, None)
         self.prefixes[key] = _ReadyPrefix(request.num_preemptions, local, end)
         self.refreshing.discard(key)
-        self.on_ready(request, end)
+        if self.on_ready is not None:
+            self.on_ready(request, end)
         if not hbm_only:
             self.turn.pop(key, None)
         self.completed.discard(key)
@@ -137,7 +138,6 @@ class ReadyPrefixes:
         self.turn.pop(key, None)
         if self.prefixes.pop(key, None) is not None or key in self.refreshing:
             self.refreshing.discard(key)
-            if allocated:
-                self.allocated(key)
-            else:
-                self.cancelled(key)
+            notify = self.allocated if allocated else self.cancelled
+            if notify is not None:
+                notify(key)

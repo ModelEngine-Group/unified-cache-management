@@ -12,9 +12,8 @@ pytestmark = [pytest.mark.stage(0), pytest.mark.feature("connector_v2")]
 class Harness:
     """Use the native key planner and rank receipts with controllable SSD latency."""
 
-    def __init__(self, *, ranks=1, budget=64, config=None):
+    def __init__(self, *, ranks=1, budget=64, config=None, native=False):
         from ucm.integration.vllm.v2.early_prefetch import EarlyConnectorScheduler
-        from ucm.integration.vllm.v2.early_scheduler import _ReadyOrder
         from ucm.integration.vllm.v2.kv_cache_spec import (
             RestorePolicy,
             UCMKVCacheGroupSpec,
@@ -38,7 +37,6 @@ class Harness:
         engine.shards_by_group = {0: ((0, 0),)}
         engine.shards_by_policy = {RestorePolicy.FA: ((0, 0, 0),)}
         engine._chunk_hasher = lambda req: req.hashes
-        engine._cache_windows = True
         engine._prefetch_budget = budget
         self.resident = set()
         store = self.store = engine._store_scheduler = Mock()
@@ -55,6 +53,12 @@ class Harness:
             self.resident.update(keys) if ok else None
         )
         self.ready = []
+        self.native = native
+        if native:
+            return
+
+        from ucm.integration.vllm.v2.early_scheduler import _ReadyOrder
+
         self.local = Mock(return_value=0)
         self.order = _ReadyOrder(
             context.launch_config.get("early_ready_max_bypasses", 8)
@@ -89,12 +93,14 @@ class Harness:
             ),
         )
         self.engine.on_new_request(req)
-        self.engine.park(req)
+        if not self.native:
+            self.engine.park(req)
         return req
 
     def dispatch(self):
-        self.engine.advance(idle=True)
-        output = NS(kv_connector_block_state=NS(req_ids=[]))
+        if not self.native:
+            self.engine.advance(idle=True)
+        output = NS(kv_connector_block_state=NS(req_ids=[]), num_scheduled_tokens={})
         return self.engine.build_connector_meta(output).requests
 
     def complete(self, job, rank=0, *, ok=True):
@@ -105,6 +111,75 @@ class Harness:
         self.engine.update_connector_output(
             NS(kv_connector_worker_meta=UCMWorkerMetadata(job_results={result}))
         )
+
+
+def test_native_prefetch_without_demand_or_ttft_callbacks():
+    h = Harness(native=True, ranks=2, config={"early_ready_max_bypasses": 0})
+    req = h.add("later", 2)
+    # The active batch used all the tokens before vLLM could probe this request.
+    output = NS(
+        kv_connector_block_state=NS(req_ids=[]), num_scheduled_tokens={"busy": 8}
+    )
+    job = h.engine.build_connector_meta(output).requests["later"].prefetch_job
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    assert not h.dispatch()
+    h.complete(job)
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    h.complete(job, rank=1)
+    assert h.engine.get_num_new_matched_tokens(req, 128) == (128, False)
+    assert h.store.prepare_prefetch.call_count == 1
+    h.engine.request_finished("later")
+    assert not h.engine._protected_count and not h.engine._ready.entered
+
+
+def test_native_probe_and_metadata_reuse_one_prefetch_after_preemption():
+    h = Harness(native=True)
+    req = h.add("r", 2)
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    job = h.dispatch()["r"].prefetch_job
+    assert h.store.prepare_prefetch.call_count == 1
+    assert h.engine.get_num_new_matched_tokens(req, 256) == (0, False)
+    h.engine.update_state_after_alloc(req, 0)
+    req.num_preemptions += 1
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    h.complete(job)
+    assert not h.dispatch()
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    assert h.store.prepare_prefetch.call_count == 1
+
+
+def test_native_refreshes_evicted_hbm_prefix_before_allocation():
+    h = Harness(native=True)
+    req = h.add("r", 2)
+    # The first block was local, so the initial grant only covers the second.
+    assert h.engine.get_num_new_matched_tokens(req, 128) == (None, False)
+    suffix = h.dispatch()["r"].prefetch_job
+    h.complete(suffix)
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (None, False)
+    missing = h.dispatch()["r"].prefetch_job
+    assert set(missing.ucm_keys).isdisjoint(suffix.ucm_keys)
+    h.complete(missing)
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (256, False)
+    h.engine.request_finished("r")
+    assert not h.engine._protected_count
+
+
+def test_native_miss_does_not_wait_for_an_extra_step():
+    h = Harness(native=True)
+    h.store.lookup_on_prefix.side_effect = lambda keys: (-1, False)
+    req = h.add("miss")
+    assert h.engine.get_num_new_matched_tokens(req, 0) == (0, False)
+    h.engine.update_state_after_alloc(req, 0)
+    assert not h.dispatch()
+    h.store.prepare_prefetch.assert_not_called()
+
+
+def test_ttft_metadata_does_not_advance_preparation_twice():
+    h = Harness()
+    h.add("r")
+    h.engine.advance = Mock(wraps=h.engine.advance)
+    assert h.dispatch()["r"].prefetch_job is not None
+    h.engine.advance.assert_called_once_with(idle=True)
 
 
 def test_queued_mean_ttft_matches_exhaustive_insertion():

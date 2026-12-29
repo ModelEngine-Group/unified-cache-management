@@ -1,4 +1,5 @@
 # All engine processes must resolve this path to the same empty V2 namespace.
+# Native vLLM scheduling is the default. Select EarlyScheduler on the CLI for TTFT ordering.
 use_prefetch: true
 use_layerwise: true
 ucm_connectors:

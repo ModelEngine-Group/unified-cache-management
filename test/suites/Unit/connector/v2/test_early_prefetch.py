@@ -36,18 +36,10 @@ def scheduler(ranks=1):
         use_layerwise=True,
     )
     engine = EarlyConnectorScheduler(context)
-    engine.bind_scheduler(lambda req: req.num_computed_tokens, Mock(), allocated=Mock(), cancelled=Mock())
     engine._prefetch_budget = 64
     engine.groups_by_policy = {RestorePolicy.FA: (NS(group_id=0),)}
     engine.shards_by_group = {0: ((0, 0),)}
     engine.shards_by_policy = {RestorePolicy.FA: ((0, 0, 0),)}
-    register = engine.on_new_request
-
-    def submit(req):
-        register(req)
-        engine.park(req)
-
-    engine.on_new_request = submit
     engine._store_scheduler = Mock()
     engine._store_scheduler.lookup_on_prefix.return_value = (-1, False)
     engine._store_scheduler._proxy.UcmError = RuntimeError
@@ -64,8 +56,9 @@ def scheduler(ranks=1):
 
 
 def dispatch(engine):
-    engine.advance(idle=False)
-    return engine.build_connector_meta(NS(kv_connector_block_state=NS(req_ids=[])))
+    return engine.build_connector_meta(
+        NS(kv_connector_block_state=NS(req_ids=[]), num_scheduled_tokens={})
+    )
 
 
 def complete(engine, job, rank=0, success=True):
@@ -490,9 +483,13 @@ def test_joint_limit_uses_native_aligned_slots(
     monkeypatch.setattr(
         UCMConnectorScheduler, "set_xfer_handshake_metadata", lambda *_: None
     )
-    engine.set_xfer_handshake_metadata({0: NS(cache_block_size=1_258_752)})
+    handshake = {0: NS(cache_block_size=1_258_752)}
+    if not budget:
+        with pytest.raises(ValueError, match="positive prefetch window"):
+            engine.set_xfer_handshake_metadata(handshake)
+        return
+    engine.set_xfer_handshake_metadata(handshake)
     assert engine._prefetch_budget == budget
-    assert engine._retry_enabled == (ratio > 0)
     keys = tuple(i.to_bytes(4, "big") for i in range(19576))
     assert next(engine._prefetch_windows(keys), ()) == keys[:budget]
     assert engine._window_keys(keys) == keys[:pin_limit]
@@ -1726,11 +1723,11 @@ def test_truncated_or_failed_observation_keeps_the_original_offer():
     engine._observer = Mock()
     engine._observer.end.return_value = None
     engine.on_new_request(request("first", 2))
-    offer = engine._offer("first", 1.0, rank=True)
+    offer = engine._offer("first", 1.0)
     assert offer.lower_keys is None and offer.priority(5)[0] == -3.0
     engine._match = Mock(side_effect=ValueError("invalid lookup"))
     with pytest.raises(ValueError, match="invalid lookup"):
-        engine._offer("first", 1.0, rank=True)
+        engine._offer("first", 1.0)
     assert engine._observer.end.call_count == 2
 
 
@@ -1899,7 +1896,7 @@ def connector_entry(monkeypatch):
     return ctx, cfg, NS(kv_cache_groups=[object()])
 
 
-@pytest.mark.parametrize("mode", ["stock", "ready"])
+@pytest.mark.parametrize("mode", ["stock", "native", "ready"])
 def test_connector_entry_constructs_one_scheduler_with_graph_suffix(
     monkeypatch, connector_entry, mode
 ):
@@ -1913,7 +1910,7 @@ def test_connector_entry_constructs_one_scheduler_with_graph_suffix(
         cfg.scheduler_config.scheduler_cls = (
             "ucm.integration.vllm.v2.early_scheduler.EarlyScheduler"
         )
-    else:
+    elif mode == "stock":
         cfg.speculative_config = NS(num_speculative_tokens=3)
     module, attr = (
         (ucm_connector, "UCMConnectorScheduler")
@@ -1927,24 +1924,30 @@ def test_connector_entry_constructs_one_scheduler_with_graph_suffix(
     connector = entry.UCMConnector(cfg, KVConnectorRole.SCHEDULER, cache)
     selected.assert_called_once_with(
         ctx,
-        recompute_tokens=2 if mode == "ready" else 5,
+        recompute_tokens=5 if mode == "stock" else 2,
         metrics=connector._store_metrics,
     )
     assert type(connector.connector_scheduler) is implementation
     assert connector.connector_scheduler._metrics is connector._store_metrics
     assert connector.connector_scheduler._recompute_tokens == (
-        2 if mode == "ready" else 5
+        5 if mode == "stock" else 2
     )
     assert connector.connector_worker is None
 
 
-def test_adapter_constructs_only_the_layer_window_worker(monkeypatch, connector_entry):
+@pytest.mark.parametrize("ttft", [False, True])
+def test_adapter_constructs_only_the_layer_window_worker(
+    monkeypatch, connector_entry, ttft
+):
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 
     from ucm.integration.vllm.v2 import early_adapter
 
     ctx, cfg, cache = connector_entry
-    cfg.scheduler_config.scheduler_cls = "ucm.integration.vllm.v2.early_scheduler.EarlyScheduler"
+    if ttft:
+        cfg.scheduler_config.scheduler_cls = (
+            "ucm.integration.vllm.v2.early_scheduler.EarlyScheduler"
+        )
     worker = Mock()
     monkeypatch.setattr(early_adapter, "EarlyConnectorWorker", worker)
     entry = early_adapter.UCMConnector(cfg, KVConnectorRole.WORKER, cache)
@@ -1964,10 +1967,9 @@ def test_adapter_constructs_only_the_layer_window_worker(monkeypatch, connector_
 @pytest.mark.parametrize("flag", ["use_layerwise", "use_prefetch"])
 def test_adapter_rejects_ambiguous_flags(flag):
     from ucm.integration.vllm.v2.early_adapter import _select_components
-    from ucm.integration.vllm.v2.early_scheduler import EarlyScheduler
 
     with pytest.raises(TypeError, match=flag):
-        _select_components(NS(launch_config={flag:"false"}), EarlyScheduler, "fail")
+        _select_components(NS(launch_config={flag: "false"}), "fail")
 
 
 def test_adapter_example_enables_early():
@@ -1989,36 +1991,33 @@ def test_adapter_example_enables_early():
         use_layerwise=config["use_layerwise"],
         spec=NS(groups=[]),
     )
-    assert _select_components(context, "ucm.integration.vllm.v2.early_scheduler.EarlyScheduler", "fail") == (
+    assert _select_components(context, "fail") == (
         EarlyConnectorScheduler,
         EarlyConnectorWorker,
     )
 
 
-def test_ready_scheduler_selects_layer_window_and_rejects_incompatible_modes():
+def test_early_adapter_selects_layer_window_and_rejects_incompatible_modes():
     from ucm.integration.vllm.v2.early_adapter import _select_components
     from ucm.integration.vllm.v2.early_prefetch import EarlyConnectorScheduler
     from ucm.integration.vllm.v2.early_worker import EarlyConnectorWorker
     from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
 
-    scheduler = "ucm.integration.vllm.v2.early_scheduler.EarlyScheduler"
     context = NS(
         launch_config={},
         use_prefetch=True,
         use_layerwise=True,
         spec=NS(groups=(NS(restore_policy=RestorePolicy.FA),)),
     )
-    with pytest.raises(ValueError, match="EarlyScheduler"):
-        _select_components(context, None, "fail")
-    assert _select_components(context, scheduler, "fail") == (
+    assert _select_components(context, "fail") == (
         EarlyConnectorScheduler,
         EarlyConnectorWorker,
     )
     with pytest.raises(ValueError, match="fail policy"):
-        _select_components(context, scheduler, "recompute")
+        _select_components(context, "recompute")
     context.use_layerwise = False
     with pytest.raises(ValueError, match="layerwise"):
-        _select_components(context, scheduler, "fail")
+        _select_components(context, "fail")
     context.use_prefetch = False
     with pytest.raises(ValueError, match="use_prefetch"):
-        _select_components(context, scheduler, "fail")
+        _select_components(context, "fail")
