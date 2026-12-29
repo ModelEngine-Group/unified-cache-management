@@ -213,6 +213,8 @@ Status ResolveNamespace(const Detail::Dictionary& inConfig, const std::string& u
 
 std::mutex sharedClientMu;
 std::weak_ptr<kv::KvClient> sharedClient;
+// Read under sharedClientMu only while the client is live. A file may select NIDS.
+kv::KvClientBackend sharedClientBackend{kv::KvClientBackend::ASU_TRANSPORT};
 
 }  // namespace
 
@@ -494,7 +496,10 @@ private:
     {
         std::lock_guard<std::mutex> lock(sharedClientMu);
         client = sharedClient.lock();
-        if (client) { return Status::OK(); }
+        if (client) {
+            backend_ = sharedClientBackend;
+            return Status::OK();
+        }
 
         auto asuConfig = BuildKvClientConfig(config);
         auto status = config.configPath.empty()
@@ -508,8 +513,9 @@ private:
         backend_ = asuConfig.backend;
         if (backend_ == kv::KvClientBackend::NIDS) {
             ApplyNidsAttrs(config, asuConfig);
-            UC_INFO("ASU backend=nids: asu_wait_timeout_ms/asu_query_timeout_ms bound the client "
-                    "submission phase only; the NIDS operator times the IO wait.");
+            UC_INFO(
+                "ASU backend=nids: asu_wait_timeout_ms/asu_query_timeout_ms bound the client "
+                "submission phase only; the NIDS operator times the IO wait.");
         }
         auto created = CreateClient(config, asuConfig);
         if (!created) { return Status::Error("kv client factory returned a null client"); }
@@ -523,6 +529,7 @@ private:
             delete client;
         });
         sharedClient = client;
+        sharedClientBackend = backend_;
         return Status::OK();
     }
 
@@ -642,10 +649,9 @@ private:
                                                "prerequisite event synchronization failed");
             };
         }
-        kv::IoContext ioContext{};
-        ioContext.prerequisite = std::move(prerequisite);
-        auto status = store ? client_->StoreAsync(kvns_, entries.Value(), taskId, ioContext)
-                            : client_->LoadAsync(kvns_, entries.Value(), taskId);
+        const kv::IoContext context{std::move(prerequisite)};
+        auto status = store ? client_->StoreAsync(kvns_, entries.Value(), taskId, context)
+                            : client_->LoadAsync(kvns_, entries.Value(), taskId, context);
         if (!status.ok()) {
             LogAsuStatus("submit task", status);
             return ConvertStatus(status);

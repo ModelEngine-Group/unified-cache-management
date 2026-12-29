@@ -739,7 +739,8 @@ TEST(UCAsuStoreTest, PassesNamespaceOnNidsRequests)
     ASSERT_TRUE(store.Setup(config).Success());
     ASSERT_EQ(state->clientConfigs.size(), 1U);
     EXPECT_EQ(state->clientConfigs.front().attrs.count("nids.kv_ns_id"), 0U);
-    const auto block = UC::Test::Detail::TypesHelper::MakeBlockId("a2b2c3d4e5f6789012345678901234ab");
+    const auto block =
+        UC::Test::Detail::TypesHelper::MakeBlockId("a2b2c3d4e5f6789012345678901234ab");
     ASSERT_TRUE(store.Lookup(&block, 1).HasValue());
     EXPECT_EQ(state->queryNamespaces, std::vector<std::string>{"100"});
 }
@@ -2170,6 +2171,55 @@ TEST(UCAsuSharedClientTest, LoadsClientFileOnceAndPreservesTransportNamespaces)
     UC::AsuStore::AsuStore fresh;
     UseFakeClient(fresh);
     EXPECT_EQ(fresh.Setup(faConfig), UC::Status::NotFound());
+}
+
+TEST(UCAsuSharedClientTest, ReusesFileSelectedNidsBackendWithSeparateStoreNamespaces)
+{
+    TemporaryAsuDirectory directory;
+    const auto path = directory.path / "nids.conf";
+    {
+        std::ofstream file{path};
+        ASSERT_TRUE(file.is_open());
+        file << "client.backend=nids\n"
+                "nids.main_config_path=/tmp/kv_main.conf\n"
+                "nids.kv_ns_id=999\n";
+    }
+
+    UC::AsuStore::AsuStore fa, wa;
+    const auto state = UseFakeClient(fa);
+    const auto waState = UseFakeClient(wa);
+    auto config = MakeSharedConfig("fa");
+    config.Set("asu_trans_provider_backend", std::string{"aicpu"});
+    config.Set("asu_config_path", path.string());
+    config.Set("asu_nids_library_path", std::string{"/tmp/librdma.so"});
+    config.SetNumber("device_id", -1);
+    config.SetNumber("tensor_size", kv::kAlignmentBytes);
+    config.SetNumber("shard_size", kv::kAlignmentBytes);
+    config.SetNumber("block_size", kv::kAlignmentBytes);
+    config.Set("gpu_kv_buffer_sizes", std::vector<ssize_t>{4096});
+    config.Set("gpu_kv_buffer_addrs", std::vector<ssize_t>{0x1000});
+    auto status = fa.Setup(config);
+    ASSERT_TRUE(status.Success()) << status.ToString();
+    ASSERT_TRUE(std::filesystem::remove(path));
+    config.Set("unique_id", std::string{"engine_fawa_wa"});
+    config.Set("gpu_kv_buffer_addrs", std::vector<ssize_t>{0x2000});
+    status = wa.Setup(config);
+    ASSERT_TRUE(status.Success()) << status.ToString();
+
+    ASSERT_EQ(state->clientConfigs.size(), 1U);
+    EXPECT_TRUE(waState->initConfigs.empty());
+    EXPECT_EQ(state->clientConfigs.front().backend, kv::KvClientBackend::NIDS);
+    EXPECT_EQ(state->clientConfigs.front().attrs.at("nids.kv_ns_id"), "999");
+    ASSERT_EQ(state->registeredRegions.size(), 2U);
+    EXPECT_EQ(state->registeredRegions[1].addr, 0x2000U);
+    const auto block = MakeSharedTask(0x1000).front().owner;
+    ASSERT_TRUE(fa.Lookup(&block, 1).HasValue());
+    ASSERT_TRUE(wa.Lookup(&block, 1).HasValue());
+    EXPECT_EQ(state->queryNamespaces, (std::vector<std::string>{"fa-ns", "wa-ns"}));
+    auto dump = wa.Dump(MakeSharedTask(0x2000));
+    ASSERT_TRUE(dump.HasValue());
+    EXPECT_TRUE(wa.Wait(dump.Value()).Success());
+    EXPECT_EQ(state->storeNamespaces, std::vector<std::string>{"wa-ns"});
 }
 
 TEST(UCAsuSharedClientTest, FailedInitAllowsRetry)
