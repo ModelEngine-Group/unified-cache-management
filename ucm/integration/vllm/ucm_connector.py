@@ -58,6 +58,7 @@ from ucm.integration.vllm.device import (
     get_current_device_id,
     get_ucm_worker_torch_device,
 )
+from ucm.integration.vllm.failed_dump_keys import FailedDumpKeySet
 from ucm.integration.vllm.kv_cache_metadata import export_kv_cache_metadata
 from ucm.integration.vllm.metrics import (
     UCM_HAS_PROM_METRICS,
@@ -1770,6 +1771,8 @@ class UCMConnectorMetadata(KVConnectorMetadata):
     # Set when the scheduler holds a block-pool reference on recyclable blocks
     # this step dumps. Each worker reports the id once its dumps finish.
     dump_batch_id: Optional[int] = None
+    # Scheduler step that recorded this batch of dump keys.
+    step_id: int = 0
 
 
 @dataclass
@@ -1827,6 +1830,7 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     missing_blocks: set[bytes] = field(default_factory=set)
     dump_succeeded_blocks: set[bytes] = field(default_factory=set)
     dump_failed_blocks: set[bytes] = field(default_factory=set)
+    dump_key_step_id: int = 0
     # Per-stage dump success while aggregating: a flat set cannot fold per stage.
     dump_succeeded_by_stage: dict[int, set[bytes]] = field(default_factory=dict)
     # Dump batch id -> number of workers that finished the batch's dumps.
@@ -1845,10 +1849,26 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     def fresh(self) -> "UCMWorkerMetadata":
         return type(self)(is_mla=self.is_mla)
 
+    def _merge_dump_key_step_id(self, other: "UCMWorkerMetadata") -> None:
+        other_id = int(getattr(other, "dump_key_step_id", 0) or 0)
+        self_id = int(getattr(self, "dump_key_step_id", 0) or 0)
+        present_ids = [step_id for step_id in (self_id, other_id) if step_id]
+        if not present_ids:
+            return
+        kept_id = min(present_ids)
+        if self_id and other_id and self_id != other_id:
+            logger.warning(
+                "Mismatched dump_key_step_id across ranks: kept=%s other=%s",
+                kept_id,
+                other_id if kept_id == self_id else self_id,
+            )
+        self.dump_key_step_id = kept_id
+
     def aggregate(self, other: Any) -> Any:
         assert isinstance(other, UCMWorkerMetadata)
         assert self.is_mla == other.is_mla
 
+        self._merge_dump_key_step_id(other)
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
@@ -2043,6 +2063,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 and self._consistency_manager_enabled(self.launch_config, self.is_mla)
             ),
         )
+        if role == KVConnectorRole.SCHEDULER:
+            self._failed_dump_keys = FailedDumpKeySet()
+            self._rank_consistency.bind_failed_dump_keys(self._failed_dump_keys)
 
         self.persist_token_threshold = self.launch_config.get(
             "persist_token_threshold", 0
@@ -2217,6 +2240,162 @@ class UCMDirectConnector(KVConnectorBase_V1):
         if self.is_mla or self.tp_rank % getattr(self, "tp_size", 1) == 0:
             return ucm_block_ids
         return [self.request_hasher(block_id) for block_id in ucm_block_ids]
+
+    def _expand_dump_keys_for_all_ranks(
+        self,
+        dump_keys: list[bytes],
+        dump_full_attn_count: int = 0,
+        dump_group_ids: Optional[list[int]] = None,
+    ) -> list[tuple[str, bytes]]:
+        if not dump_keys:
+            return []
+        dcp_size = int(getattr(self, "cp_world_size", 1) or 1)
+        if getattr(self, "is_mla", False) and dcp_size == 1:
+            return [("shared", key) for key in dump_keys]
+        # Direct / LayerWise Scheduler lookup only queries these dump keys,
+        # including DCP shards already present in the Scheduler key list.
+        return [("0", key) for key in dump_keys]
+
+    def _prepare_step_dump_keys(self) -> None:
+        self._step_dump_keys = {}
+
+    def _commit_step_dump_keys(self) -> int:
+        recorded = getattr(self, "_step_dump_keys", None)
+        if not recorded:
+            self._step_dump_keys = {}
+            return 0
+        pending = getattr(self, "_pending_step_dump_keys", None)
+        if not isinstance(pending, dict):
+            pending = self._pending_step_dump_keys = {}
+        step_id = int(getattr(self, "_dump_key_step_seq", 0)) + 1
+        self._dump_key_step_seq = step_id
+        self._current_dump_key_step_id = step_id
+        pending[step_id] = recorded
+        return step_id
+
+    def _begin_step_dump_keys(self) -> int:
+        self._prepare_step_dump_keys()
+        pending = getattr(self, "_pending_step_dump_keys", None)
+        if not isinstance(pending, dict):
+            pending = self._pending_step_dump_keys = {}
+        step_id = int(getattr(self, "_dump_key_step_seq", 0)) + 1
+        self._dump_key_step_seq = step_id
+        self._current_dump_key_step_id = step_id
+        pending[step_id] = self._step_dump_keys
+        return step_id
+
+    def _dispatch_dump_keys(self, dispatch) -> list[bytes]:
+        dump_keys = getattr(dispatch, "dump_keys", None)
+        if dump_keys is not None:
+            return list(dump_keys)
+        dump_block_ids = getattr(dispatch, "dump_block_ids", ([], []))
+        return list(dump_block_ids[0])
+
+    def _dispatch_has_load(self, dispatch) -> bool:
+        load_keys = getattr(dispatch, "load_keys", None)
+        if load_keys is not None:
+            return bool(load_keys)
+        load_block_ids = getattr(dispatch, "load_block_ids", ([], []))
+        return bool(load_block_ids[0])
+
+    def _should_record_step_dump_keys(self, request_id: str, dispatch) -> bool:
+        if not self._dispatch_dump_keys(dispatch):
+            return False
+        if request_id in getattr(self, "_async_load_req_ids", ()):
+            return True
+        return self._dispatch_has_load(dispatch)
+
+    def _step_dump_key_maps_for_mask(self) -> list[dict]:
+        pending = getattr(self, "_pending_step_dump_keys", None) or {}
+        if isinstance(pending, dict):
+            maps = [pending[step_id] for step_id in sorted(pending)]
+        else:
+            maps = list(pending)
+        current = getattr(self, "_step_dump_keys", None)
+        # Existing tests inject _step_dump_keys and skip build_connector_meta().
+        if current and all(current is not recorded for recorded in maps):
+            maps.append(current)
+        return maps
+
+    def _retire_step_dump_keys(self, step_id: Optional[int] = None) -> None:
+        pending = getattr(self, "_pending_step_dump_keys", None)
+        if not pending:
+            self._step_dump_keys = {}
+            return
+        if not step_id:
+            logger.warning(
+                "Skip dump-key draft retire because dump_key_step_id is missing."
+            )
+            return
+        if isinstance(pending, dict):
+            for old_id in [key for key in pending if key <= step_id]:
+                pending.pop(old_id, None)
+            self._step_dump_keys = pending[max(pending)] if pending else {}
+            return
+        logger.warning(
+            "Skip dump-key draft retire because pending dump keys are not keyed by step_id."
+        )
+
+    def _record_step_dump_keys(
+        self,
+        request_id: str,
+        dump_keys: list[bytes],
+        dump_full_attn_count: int = 0,
+        dump_group_ids: Optional[list[int]] = None,
+    ) -> None:
+        if not dump_keys:
+            return
+        recorded = getattr(self, "_step_dump_keys", None)
+        if recorded is None:
+            recorded = self._step_dump_keys = {}
+        recorded[request_id] = {
+            "dump_keys": list(dump_keys),
+            "dump_full_attn_count": int(dump_full_attn_count or 0),
+            "dump_group_ids": list(dump_group_ids or []),
+        }
+
+    def _expand_recorded_dump_keys(self, record) -> list[tuple[str, bytes]]:
+        if isinstance(record, dict):
+            return self._expand_dump_keys_for_all_ranks(
+                record.get("dump_keys") or [],
+                record.get("dump_full_attn_count") or 0,
+                record.get("dump_group_ids") or [],
+            )
+        return list(record or [])
+
+    def _resume_range_has_failed_dump_key(
+        self,
+        ucm_block_ids: list[bytes],
+        hbm_hit_block_num: int,
+        total_hit_block_num: int,
+    ) -> bool:
+        failed = getattr(self, "_failed_dump_keys", None)
+        if failed is None:
+            return False
+        cp_world_size = int(getattr(self, "cp_world_size", 1) or 1)
+        start = hbm_hit_block_num * cp_world_size
+        end = max(total_hit_block_num - 1, hbm_hit_block_num) * cp_world_size
+        return any(key in failed for key in ucm_block_ids[start:end])
+
+    def _mask_failed_dump_keys(self, failed_req_ids) -> None:
+        failed_dump_keys = getattr(self, "_failed_dump_keys", None)
+        if failed_dump_keys is None:
+            return
+        recorded_maps = self._step_dump_key_maps_for_mask()
+        for req_id in failed_req_ids:
+            ranked_keys = []
+            for recorded in recorded_maps:
+                record = recorded.get(req_id) if recorded else None
+                if record:
+                    ranked_keys.extend(self._expand_recorded_dump_keys(record))
+            if not ranked_keys:
+                logger.warning(
+                    "Load failure for request %s has no recorded dump keys; "
+                    "skip dump-key mask.",
+                    req_id,
+                )
+                continue
+            failed_dump_keys.add(req_id, ranked_keys)
 
     def _create_store(
         self,
@@ -2791,8 +2970,16 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 req_meta.hbm_hit_block_num <= hbm_hit_block_num
                 and req_meta.total_hit_block_num > hbm_hit_block_num
             ):
-                lookup_start_block_num = req_meta.total_hit_block_num - 1
-                resume_from_last_hit = True
+                if self._resume_range_has_failed_dump_key(
+                    ucm_block_ids,
+                    hbm_hit_block_num,
+                    req_meta.total_hit_block_num,
+                ):
+                    resume_from_last_hit = False
+                    lookup_start_block_num = hbm_hit_block_num
+                else:
+                    lookup_start_block_num = req_meta.total_hit_block_num - 1
+                    resume_from_last_hit = True
 
         external_block_ids = ucm_block_ids[
             lookup_start_block_num * self.cp_world_size :
@@ -3182,7 +3369,15 @@ class UCMDirectConnector(KVConnectorBase_V1):
             ),
         )
 
-        return UCMConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
+        self._prepare_step_dump_keys()
+        for request_id, dispatch in requests_dispatch_meta.items():
+            if self._should_record_step_dump_keys(request_id, dispatch):
+                self._record_step_dump_keys(request_id, dispatch.dump_block_ids[0])
+        step_id = self._commit_step_dump_keys()
+
+        return UCMConnectorMetadata(
+            requests_dispatch_meta, preempted_req_ids, step_id=step_id
+        )
 
     def _record_meta_preemptions(
         self,
@@ -3411,6 +3606,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         if getattr(self, "_failure_req_ids", None):
             self._failure_req_ids.clear()
         super().bind_connector_metadata(connector_metadata)
+        self._dump_key_step_id = int(getattr(connector_metadata, "step_id", 0) or 0)
         if self._needs_async_load_event(connector_metadata) and self.enable_event_sync:
             # Record after KV block initialization, before MRV2 enqueues forward.
             # If recording fails, leave the synchronization fallback at submission.
@@ -3926,11 +4122,13 @@ class UCMDirectConnector(KVConnectorBase_V1):
             if hasattr(self._rank_consistency, "has_pending_updates")
             else self._rank_consistency.enabled
         )
+        step_id = int(getattr(self, "_dump_key_step_id", 0) or 0)
         if (
             not has_rc_updates
             and not self._connector_worker_meta.load_failed_reqs
             and not self._connector_worker_meta.completed_dump_batches
             and not has_health_update
+            and not step_id
         ):
             return None
         self._last_reported_unhealthy_layers = set(unhealthy_layers)
@@ -3939,6 +4137,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
         meta = self._connector_worker_meta
         self._connector_worker_meta = meta.fresh()
         meta.pp_rank = get_pp_group().rank_in_group
+        meta.dump_key_step_id = step_id
+        self._dump_key_step_id = 0
         return meta
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
@@ -3952,6 +4152,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
             failed = set(getattr(connector_output, "failed_recving", None) or ())
             failed.update(getattr(meta, "load_failed_reqs", None) or ())
             if failed:
+                # Mask before later cleanup pops requests_meta.
+                self._mask_failed_dump_keys(failed)
                 # A cancelled request can report failure after finished cleanup.
                 # Duplicate reports must not clear an existing recovery marker.
                 if not hasattr(self, "_load_failed_req_ids"):
@@ -3968,8 +4170,15 @@ class UCMDirectConnector(KVConnectorBase_V1):
                         or req_id not in meta.load_failed_reqs
                     ):
                         self.requests_meta.pop(req_id, None)
+        dump_key_step_id = int(getattr(meta, "dump_key_step_id", 0) or 0)
         if not isinstance(meta, UCMWorkerMetadata):
+            if getattr(self, "_failed_dump_keys", None) is not None:
+                self._retire_step_dump_keys(dump_key_step_id)
             return
+        # LayerWise skips the failed_recving branch above. Mask metadata load
+        # failures here. Direct already masked failed_recving ∪ load_failed_reqs.
+        if getattr(self, "use_layerwise", False):
+            self._mask_failed_dump_keys(getattr(meta, "load_failed_reqs", None) or ())
         unhealthy_layers = getattr(meta, "unhealthy_layers", None)
         if unhealthy_layers is not None and unhealthy_layers != getattr(
             self, "_bypassed_layers", set()
@@ -4030,6 +4239,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
                             )
                         }
                     )
+        if getattr(self, "_failed_dump_keys", None) is not None:
+            self._retire_step_dump_keys(dump_key_step_id)
 
     def request_finished(
         self,
@@ -5131,15 +5342,35 @@ class UCMCPConnector(UCMLayerWiseConnector):
                 request.dump_block_ids = (ucm_block_ids, vllm_block_ids)
         super().bind_connector_metadata(connector_metadata)
 
+    def _expand_dump_keys_for_all_ranks(
+        self,
+        dump_keys: list[bytes],
+        dump_full_attn_count: int = 0,
+        dump_group_ids: Optional[list[int]] = None,
+    ) -> list[tuple[str, bytes]]:
+        if not dump_keys:
+            return []
+        dcp_size = int(getattr(self, "cp_world_size", 1) or 1)
+        if getattr(self, "is_mla", False) and dcp_size == 1:
+            return [("shared", key) for key in dump_keys]
+        # CP Scheduler lookup queries every head partition, so mask those keys.
+        expanded = [("0", key) for key in dump_keys]
+        for rank, hasher in enumerate(
+            getattr(self, "_other_rank_hashers", []), start=1
+        ):
+            expanded.extend((str(rank), hasher(key)) for key in dump_keys)
+        return expanded
+
     def _lookup_one_stage(self, store, block_ids: list[bytes]) -> int:
         # A hit must exist for every head partition, not just rank zero.
         hit = super()._lookup_one_stage(store, block_ids)
         for hasher in self._other_rank_hashers:
             if hit < 0:
                 break
+            hashed_keys = [hasher(key) for key in block_ids[: hit + 1]]
             hit = min(
                 hit,
-                store.lookup_on_prefix([hasher(key) for key in block_ids[: hit + 1]]),
+                self._rank_consistency.lookup_on_prefix(store, hashed_keys),
             )
         return hit
 
