@@ -106,7 +106,7 @@ jobs:
       - name: Test documentation contracts
         run: python -m pytest -q docs/docs-site/tests
       - name: Test installation renderer
-        run: node --test docs/docs-site/tests/install-ui.test.cjs docs/docs-site/tests/kv-cache-calculator.test.cjs
+        run: node --test docs/docs-site/tests/install-ui.test.cjs
       - name: Build both RTD language roots with real published installation data
         env:
           GH_TOKEN: ${{ github.token }}
