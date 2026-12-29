@@ -72,6 +72,7 @@ from ucm.integration.vllm.rank_consistency import RankConsistencyManager
 from ucm.integration.vllm.request_hasher import (
     RequestHasher,
     build_prompt_hash_transfer_params,
+    resolve_peer_prompt_dump_blocks,
     restore_prompt_hashes_from_transfer_params,
 )
 from ucm.logger import init_logger
@@ -2698,7 +2699,14 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     prompt_tokens // self.block_size,
                     len(ucm_block_ids) // self.cp_world_size,
                 )
-                next_dump_block = prompt_full_blocks
+                peer_prompt_blocks = (
+                    resolve_peer_prompt_dump_blocks(
+                        request, self.block_size, prompt_full_blocks
+                    )
+                    if getattr(self, "cp_world_size", 1) == 1
+                    else prompt_full_blocks
+                )
+                next_dump_block = peer_prompt_blocks
                 if prev_meta is not None:
                     next_dump_block = max(next_dump_block, prev_meta.next_dump_block)
                 self.requests_meta[request.request_id] = RequestMeta(
@@ -2707,7 +2715,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     total_hit_block_num=0,
                     num_token_ids=prompt_tokens,
                     token_processed=max(
-                        num_computed_tokens, prompt_full_blocks * self.block_size
+                        num_computed_tokens, peer_prompt_blocks * self.block_size
                     ),
                     request=request,
                     next_dump_block=next_dump_block,
@@ -4039,13 +4047,16 @@ class UCMDirectConnector(KVConnectorBase_V1):
             and getattr(self, "cp_world_size", 1) == 1
         ):
             req_meta_for_handoff = self.requests_meta.get(request.request_id)
-            if req_meta_for_handoff is not None:
-                kv_transfer_params = build_prompt_hash_transfer_params(
-                    request,
-                    req_meta_for_handoff.ucm_block_ids,
-                    self.block_size,
-                    getattr(self, "request_hasher", None),
-                )
+            kv_transfer_params = build_prompt_hash_transfer_params(
+                request,
+                (
+                    req_meta_for_handoff.ucm_block_ids
+                    if req_meta_for_handoff is not None
+                    else ()
+                ),
+                self.block_size,
+                getattr(self, "request_hasher", None),
+            )
 
         if getattr(self, "use_decode_offload", False):
             req_meta = self.requests_meta.get(request.request_id)

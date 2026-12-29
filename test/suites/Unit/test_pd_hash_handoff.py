@@ -281,6 +281,9 @@ def _build_fawa_stub(
         "build_prompt_hash_transfer_params": hasher_mod[
             "build_prompt_hash_transfer_params"
         ],
+        "resolve_peer_prompt_dump_blocks": hasher_mod[
+            "resolve_peer_prompt_dump_blocks"
+        ],
         "restore_prompt_hashes_from_transfer_params": hasher_mod[
             "restore_prompt_hashes_from_transfer_params"
         ],
@@ -732,3 +735,181 @@ def test_auto_ucm_dump_wa_handoff_from_p_to_d():
         b"\x02",
         b"\x03",
     ]
+
+
+def test_pd_truncation_block_aligned_prompt_handoff_and_dump_recovery():
+    """Mooncake truncates the last prompt token on P for stateful/compressed models.
+
+    When the original prompt is block-aligned (e.g. 12 tokens = 3 blocks of 4),
+    P sees 11 tokens (2 full blocks) and dumps blocks 0..1 while D sees 12 tokens
+    (3 full blocks). D must accept the 2-block handoff without full re-hashing,
+    incrementally hash block 2, and start dumping from block 2 so no hole forms.
+    """
+    mod = _load_hasher_module()
+    warnings = _record_warnings(mod)
+    cls = mod["RequestHasher"]
+    cls.configure(0)
+    hasher = cls("meta:pd-trunc")
+    block_hasher = hasher.make_request_block_hasher(4)
+    build_params = mod["build_prompt_hash_transfer_params"]
+    restore_hashes = mod["restore_prompt_hashes_from_transfer_params"]
+    resolve_peer_blocks = mod["resolve_peer_prompt_dump_blocks"]
+
+    full_prompt = list(range(100, 112))  # 12 tokens -> 3 full blocks
+    truncated_prompt = full_prompt[:-1]  # 11 tokens -> 2 full blocks on P
+    decode_tokens = list(range(200, 208))  # +8 decode tokens -> 20 total -> 5 blocks
+
+    p_req = _make_request(
+        truncated_prompt,
+        request_id="req-trunc",
+        num_prompt_tokens=len(truncated_prompt),
+        num_tokens=len(truncated_prompt),
+        kv_transfer_params={"do_remote_decode": True},
+    )
+    p_hashes = block_hasher(p_req)
+    assert len(p_hashes) == 2
+
+    txfer = build_params(p_req, p_hashes, 4, hasher)
+    assert txfer == {
+        "ucm_prompt_last_hash": p_hashes[1].hex(),
+        "ucm_prompt_num_blocks": 2,
+        "ucm_hash_block_size": 4,
+        "ucm_hash_seed": hasher.seed.hex(),
+    }
+
+    d_req = _make_request(
+        full_prompt + decode_tokens,
+        request_id="req-trunc",
+        num_prompt_tokens=len(full_prompt),
+        num_tokens=len(full_prompt) + len(decode_tokens),
+        kv_transfer_params=dict(txfer),
+    )
+    restored = restore_hashes(d_req, 4, hasher)
+    assert restored == [b"", p_hashes[1]]
+    assert warnings == []
+    assert resolve_peer_blocks(d_req, 4, 3) == 2
+
+    restored.extend(block_hasher(d_req, restored))
+    expected_full = block_hasher(_make_request(full_prompt + decode_tokens))
+    assert len(restored) == len(expected_full) == 5
+    assert restored[1:] == expected_full[1:]
+
+    # End-to-end FAWA P -> D stub: D starts dumping at block 2 on its first step.
+    p_stub, p_ns = _build_fawa_stub(
+        gpu_pool=None, window_group_ids=(), is_kv_consumer=False
+    )
+    p_stub_hashes = p_stub.request_block_hasher(p_req)
+    p_stub.requests_meta["req-trunc"] = p_ns["FAWARequestMeta"](
+        ucm_block_ids=p_stub_hashes,
+        hbm_hit_block_num=0,
+        total_hit_block_num=0,
+        num_token_ids=len(truncated_prompt),
+        token_processed=len(truncated_prompt),
+        request=None,
+    )
+    _, fawa_txfer = p_stub.request_finished_all_groups(p_req, ([1, 2, 3],))
+    assert fawa_txfer is not None
+    assert fawa_txfer["ucm_prompt_num_blocks"] == 2
+
+    d_stub, _ = _build_fawa_stub(
+        gpu_pool=None, window_group_ids=(1,), is_kv_consumer=True
+    )
+    d_fawa_req = _make_request(
+        full_prompt,
+        request_id="req-trunc",
+        num_prompt_tokens=len(full_prompt),
+        num_tokens=len(full_prompt),
+        num_computed_tokens=11,
+        kv_transfer_params=dict(fawa_txfer),
+        status="RUNNING",
+    )
+    d_stub.get_num_new_matched_tokens(d_fawa_req, 0)
+    d_meta = d_stub.requests_meta["req-trunc"]
+    assert d_meta.next_dump_block == 2
+    assert d_meta.last_wa_dump_block == 2
+    assert len(d_meta.ucm_block_ids) == 3
+
+    expected_fawa_full = d_stub.request_block_hasher(_make_request(full_prompt))
+    assert d_meta.ucm_block_ids[2] == expected_fawa_full[2]
+
+    # First scheduled step on D computes the truncated last prompt token (11 -> 12).
+    step1 = SimpleNamespace(
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[
+            SimpleNamespace(
+                req_id="req-trunc",
+                block_ids=([10, 11, 12], [20, 21, 22]),
+                num_computed_tokens=11,
+            )
+        ],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[],
+            new_block_ids=[],
+            resumed_req_ids=set(),
+            num_computed_tokens=[],
+        ),
+        num_scheduled_tokens={"req-trunc": 1},
+        finished_req_ids=set(),
+    )
+    conn_meta = d_stub.build_connector_meta(step1)
+    dispatch = conn_meta.request_meta["req-trunc"]
+    assert dispatch.dump_hash_start == 2
+    assert dispatch.dump_hash_end == 3
+    assert dispatch.dump_keys == [expected_fawa_full[2]]
+    assert d_meta.next_dump_block == 3
+
+
+def test_pd_truncation_single_block_and_invalid_mismatch():
+    """Single-block prompt truncated to 0 full blocks on P dumps block 0 on D,
+    while genuine mismatches (>1 block gap or peer > local) still warn."""
+    mod = _load_hasher_module()
+    warnings = _record_warnings(mod)
+    cls = mod["RequestHasher"]
+    cls.configure(0)
+    hasher = cls("meta:pd-trunc-edge")
+    build_params = mod["build_prompt_hash_transfer_params"]
+    restore_hashes = mod["restore_prompt_hashes_from_transfer_params"]
+    resolve_peer_blocks = mod["resolve_peer_prompt_dump_blocks"]
+
+    # 4-token prompt truncated to 3 tokens on P -> 0 full blocks exported.
+    p_req = _make_request(
+        [1, 2, 3],
+        request_id="req-1blk",
+        num_prompt_tokens=3,
+        num_tokens=3,
+        kv_transfer_params={"do_remote_decode": True},
+    )
+    txfer = build_params(p_req, (), 4, hasher)
+    assert txfer == {
+        "ucm_prompt_num_blocks": 0,
+        "ucm_hash_block_size": 4,
+        "ucm_hash_seed": hasher.seed.hex(),
+    }
+
+    d_req = _make_request(
+        [1, 2, 3, 4],
+        request_id="req-1blk",
+        num_prompt_tokens=4,
+        num_tokens=4,
+        kv_transfer_params=dict(txfer),
+    )
+    assert restore_hashes(d_req, 4, hasher) is None
+    assert warnings == []
+    assert resolve_peer_blocks(d_req, 4, 1) == 0
+
+    # Genuine mismatch: peer=1 vs local=3 must still warn and not alter dump start.
+    bad_req = _make_request(
+        list(range(12)),
+        request_id="req-bad",
+        num_prompt_tokens=12,
+        num_tokens=12,
+        kv_transfer_params={
+            "ucm_prompt_last_hash": (b"\xaa" * 16).hex(),
+            "ucm_prompt_num_blocks": 1,
+            "ucm_hash_block_size": 4,
+            "ucm_hash_seed": hasher.seed.hex(),
+        },
+    )
+    assert restore_hashes(bad_req, 4, hasher) is None
+    assert "ucm_prompt_num_blocks mismatch" in warnings[-1]
+    assert resolve_peer_blocks(bad_req, 4, 3) == 3
