@@ -4648,6 +4648,8 @@ def _make_decode_state_connector(
     block_size: int,
     use_decode_offload: bool = True,
     engine_keeps_decode_state: bool = False,
+    num_hash_lookahead_tokens: int = 0,
+    recompute_tokens: int = 1,
 ):
     kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
@@ -4660,6 +4662,7 @@ def _make_decode_state_connector(
     hasher = runpy.run_path(ROOT / "ucm/integration/vllm/request_hasher.py")[
         "RequestHasher"
     ]("hla-decode-state-test")
+    hasher.num_hash_lookahead_tokens = num_hash_lookahead_tokens
     manager = hla.KVCacheGroupManager(
         kv_cache_config, _cp_vllm_config(), hasher, b"base-seed"
     )
@@ -4707,7 +4710,7 @@ def _make_decode_state_connector(
         lookup_on_reverse=lambda s, ids: s.lookup(ids),
         lookup_all=lambda s, ids: s.lookup(ids),
     )
-    conn._get_full_hit_recompute_tokens = lambda: 1
+    conn._get_full_hit_recompute_tokens = lambda: recompute_tokens
     conn._prefetch_direct_hit_key_hotness = lambda *a, **kw: None
     conn._update_hit_key_hotness = lambda *a, **kw: None
     conn._skip_failed_load = lambda req_id: False
@@ -4752,6 +4755,9 @@ def _run_hla_decode_lifecycle(
     use_decode_offload: bool = True,
     zero_live_mamba_on_decode: bool = False,
     zero_final_mamba: bool = False,
+    num_hash_lookahead_tokens: int = 0,
+    recompute_tokens: int = 1,
+    offer_early_mamba_boundary: int = 0,
 ):
     store = _InMemoryHLAStore()
     conn = _make_decode_state_connector(
@@ -4760,6 +4766,8 @@ def _run_hla_decode_lifecycle(
         block_size=block_size,
         use_decode_offload=use_decode_offload,
         engine_keeps_decode_state=engine_keeps_decode_state,
+        num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        recompute_tokens=recompute_tokens,
     )
     prompt_tokens = list(range(1, prompt_len + 1))
     gen_tokens = list(range(100001, 100001 + output_len))
@@ -4847,9 +4855,16 @@ def _run_hla_decode_lifecycle(
             if zero_live_mamba_on_decode
             else list(mamba_blocks)
         )
+        step_offloads = {}
+        if offer_early_mamba_boundary > 0 and emitted_gen == 1:
+            idx = offer_early_mamba_boundary // block_size - 1
+            if 0 <= idx < len(mamba_blocks) and mamba_blocks[idx] > 0:
+                step_offloads["req1"] = [
+                    (1, mamba_blocks[idx], offer_early_mamba_boundary)
+                ]
         block_state_s = (
             SimpleNamespace(
-                boundary_state_offloads={},
+                boundary_state_offloads=step_offloads,
                 resolve_block_ids=lambda rid, lm=live_mamba: (
                     list(fa_blocks),
                     list(lm),
@@ -4937,15 +4952,15 @@ def _run_hla_decode_lifecycle(
 
 
 @pytest.mark.parametrize(
-    "block_size,prompt_len,output_len,expected_hits",
+    "block_size,prompt_len,output_len,expected_decode_dumps,expected_hits",
     [
-        (1024, 1024, 10240, 10),
-        (1024, 8192, 2048, 9),
-        (640, 640, 2048, 4),
+        (1024, 1024, 10240, 9, 10),
+        (1024, 8192, 2048, 1, 9),
+        (640, 640, 2048, 3, 4),
     ],
 )
-def test_v035_defers_decode_mamba_state_to_finish_without_decode_pin(
-    hla, block_size, prompt_len, output_len, expected_hits
+def test_v035_dumps_each_crossed_decode_mamba_boundary(
+    hla, block_size, prompt_len, output_len, expected_decode_dumps, expected_hits
 ):
     res = _run_hla_decode_lifecycle(
         hla,
@@ -4955,9 +4970,8 @@ def test_v035_defers_decode_mamba_state_to_finish_without_decode_pin(
         use_boundary_offloads=True,
         engine_keeps_decode_state=True,
     )
-    assert res.decode_state_dumps == 0
-    assert res.final_state_dumps == 1
-    assert res.delay_free is True
+    assert res.decode_state_dumps == expected_decode_dumps
+    assert res.final_state_dumps == 0
     assert res.hit_blocks == expected_hits
 
 
@@ -4966,14 +4980,278 @@ def test_v035_skips_null_final_mamba_block(hla):
         hla,
         block_size=640,
         prompt_len=640,
-        output_len=2048,
+        output_len=642,
         use_boundary_offloads=True,
         engine_keeps_decode_state=True,
-        zero_final_mamba=True,
+        step_tokens=3,
     )
     assert res.decode_state_dumps == 0
+    assert res.final_state_dumps == 1
+    assert res.delay_free is True
+    assert res.hit_blocks == 2
+
+    res_zero = _run_hla_decode_lifecycle(
+        hla,
+        block_size=640,
+        prompt_len=640,
+        output_len=642,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=True,
+        step_tokens=3,
+        zero_final_mamba=True,
+    )
+    assert res_zero.decode_state_dumps == 0
+    assert res_zero.final_state_dumps == 0
+    # Prompt boundary dumped at prefill; zeroed decode/final state is skipped.
+    assert res_zero.hit_blocks == 1
+
+
+def test_v035_decode_offload_boundary_plus_one_hits_previous_block(hla):
+    res = _run_hla_decode_lifecycle(
+        hla,
+        block_size=1024,
+        prompt_len=1024,
+        output_len=3073,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=True,
+        recompute_tokens=2,
+    )
+    assert res.decode_state_dumps == 3
     assert res.final_state_dumps == 0
-    assert res.hit_blocks == 0
+    assert res.hit_blocks == 3
+
+
+def test_v035_decode_offload_mtp_lookahead_dumps_after_lookahead_lag(hla):
+    hla.logger.error.reset_mock()
+    res = _run_hla_decode_lifecycle(
+        hla,
+        block_size=640,
+        prompt_len=640,
+        output_len=1921,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=True,
+        step_tokens=2,
+        num_hash_lookahead_tokens=5,
+        recompute_tokens=7,
+        offer_early_mamba_boundary=640,
+    )
+    assert res.decode_state_dumps == 3
+    assert res.final_state_dumps == 0
+    assert res.hit_blocks == 3
+    assert not hla.logger.error.called
+
+
+def _prepare_decode_offload_state_connector(hla, state_connector):
+    state_connector.use_decode_offload = True
+    state_connector._engine_keeps_decode_state = True
+    state_connector.is_mla = False
+    state_connector.group_manager.full_attn_groups = [
+        state_connector.group_manager.groups_by_id[0]
+    ]
+    state_connector.group_manager.state_groups = [
+        state_connector.group_manager.groups_by_id[1]
+    ]
+    state_connector.group_manager.compute_mamba_align_state_hash = MagicMock(
+        side_effect=lambda _g, seq_len, _ids: f"state-{seq_len}".encode()
+    )
+    state_connector.group_manager.compute_all_group_block_ids = MagicMock(
+        return_value=[[], []]
+    )
+    state_connector._should_defer_decode_dump = lambda _pending: False
+    state_connector._update_decode_dump_cooldown = lambda _deferred, _emitted: None
+    state_connector._reconcile_retained_hbm_partial_hit = lambda *a, **kw: None
+    return state_connector
+
+
+def test_decode_offload_prefill_step_end_and_engine_offer_priority(
+    hla, state_connector
+):
+    connector = _prepare_decode_offload_state_connector(hla, state_connector)
+    req_meta = hla.HLARequestMeta(
+        num_token_ids=12,
+        token_processed=0,
+        group_ucm_block_ids=[[b"fa0", b"fa1", b"fa2"], []],
+        group_vllm_block_ids=[[11, 12, 13], [21, 22, 23]],
+        request=SimpleNamespace(
+            request_id="req", all_token_ids=list(range(12)), num_computed_tokens=0
+        ),
+    )
+    connector.requests_meta = {"req": req_meta}
+
+    meta1 = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(
+                    req_id="req",
+                    block_ids=([11, 12, 13], [21, 22, 23]),
+                    num_computed_tokens=0,
+                )
+            ],
+            scheduled_cached_reqs=[],
+            num_scheduled_tokens={"req": 4},
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+            kv_connector_block_state=SimpleNamespace(
+                boundary_state_offloads={}, resolve_block_ids=None
+            ),
+        )
+    )
+    d1 = meta1.request_meta["req"]
+    assert d1.dump_block_ids == ([b"fa0", b"state-4"], [11, 21])
+    assert d1.dump_group_ids == [0, 1]
+
+    req_meta.request.num_computed_tokens = 4
+    meta2 = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=[
+                SimpleNamespace(
+                    req_id="req",
+                    new_block_ids=([], []),
+                    resumed_from_preemption=False,
+                    num_computed_tokens=4,
+                )
+            ],
+            num_scheduled_tokens={"req": 4},
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+            kv_connector_block_state=SimpleNamespace(
+                boundary_state_offloads={"req": [(1, 99, 8)]},
+                resolve_block_ids=lambda _rid: ([11, 12, 13], [21, 22, 23]),
+            ),
+        )
+    )
+    d2 = meta2.request_meta["req"]
+    assert d2.dump_block_ids == ([b"fa1", b"state-8"], [12, 99])
+    assert d2.dump_group_ids == [0, 1]
+
+    req_meta.request.num_computed_tokens = 8
+    meta3 = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=[
+                SimpleNamespace(
+                    req_id="req",
+                    new_block_ids=([], []),
+                    resumed_from_preemption=False,
+                    num_computed_tokens=8,
+                )
+            ],
+            num_scheduled_tokens={"req": 4},
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+            kv_connector_block_state=SimpleNamespace(
+                boundary_state_offloads={"req": [(1, 0, 12)]},
+                resolve_block_ids=lambda _rid: ([11, 12, 13], [21, 22, 23]),
+            ),
+        )
+    )
+    d3 = meta3.request_meta["req"]
+    assert d3.dump_block_ids == ([b"fa2", b"state-12"], [13, 23])
+    assert d3.dump_group_ids == [0, 1]
+
+
+def test_decode_offload_same_step_step_end_does_not_drop_smaller_engine_offer(
+    hla, state_connector
+):
+    connector = _prepare_decode_offload_state_connector(hla, state_connector)
+    req_meta = hla.HLARequestMeta(
+        num_token_ids=8,
+        token_processed=0,
+        group_ucm_block_ids=[[b"fa0", b"fa1"], []],
+        group_vllm_block_ids=[[11, 12], [21, 22]],
+        request=SimpleNamespace(
+            request_id="req", all_token_ids=list(range(8)), num_computed_tokens=0
+        ),
+    )
+    connector.requests_meta = {"req": req_meta}
+
+    meta = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(
+                    req_id="req",
+                    block_ids=([11, 12], [21, 22]),
+                    num_computed_tokens=0,
+                )
+            ],
+            scheduled_cached_reqs=[],
+            num_scheduled_tokens={"req": 8},
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+            kv_connector_block_state=SimpleNamespace(
+                boundary_state_offloads={"req": [(1, 99, 4)]},
+                resolve_block_ids=None,
+            ),
+        )
+    )
+    dispatch = meta.request_meta["req"]
+    assert dispatch.dump_block_ids == (
+        [b"fa0", b"fa1", b"state-8", b"state-4"],
+        [11, 12, 22, 99],
+    )
+    assert dispatch.dump_group_ids == [0, 0, 1, 1]
+
+
+def test_decode_offload_mid_block_prefill_crossing_does_not_arm_pending_boundary(
+    hla, state_connector
+):
+    connector = _prepare_decode_offload_state_connector(hla, state_connector)
+    req_meta = hla.HLARequestMeta(
+        num_token_ids=6,
+        token_processed=0,
+        group_ucm_block_ids=[[b"fa0"], []],
+        group_vllm_block_ids=[[11, 12], [21, 22]],
+        request=SimpleNamespace(
+            request_id="req", all_token_ids=list(range(6)), num_computed_tokens=0
+        ),
+    )
+    connector.requests_meta = {"req": req_meta}
+
+    meta0 = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(
+                    req_id="req",
+                    block_ids=([11, 12], [21, 22]),
+                    num_computed_tokens=0,
+                )
+            ],
+            scheduled_cached_reqs=[],
+            num_scheduled_tokens={"req": 6},
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+            kv_connector_block_state=SimpleNamespace(
+                boundary_state_offloads={}, resolve_block_ids=None
+            ),
+        )
+    )
+    assert meta0.request_meta["req"].dump_block_ids == ([b"fa0"], [11])
+    assert req_meta.pending_state_boundary == 0
+
+    req_meta.request.num_computed_tokens = 6
+    req_meta.request.all_token_ids.append(6)
+    meta1 = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=[
+                SimpleNamespace(
+                    req_id="req",
+                    new_block_ids=([], []),
+                    resumed_from_preemption=False,
+                    num_computed_tokens=6,
+                )
+            ],
+            num_scheduled_tokens={"req": 1},
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+            kv_connector_block_state=SimpleNamespace(
+                boundary_state_offloads={},
+                resolve_block_ids=lambda _rid: ([11, 12], [21, 22]),
+            ),
+        )
+    )
+    assert "req" not in meta1.request_meta
 
 
 @pytest.mark.parametrize(
@@ -5026,7 +5304,8 @@ def test_v034_finish_dumps_pending_crossed_boundary_on_multitoken_step(hla):
     )
     assert res_zero.decode_state_dumps == 0
     assert res_zero.final_state_dumps == 0
-    assert res_zero.hit_blocks == 0
+    # Prompt boundary dumped at prefill; zeroed decode/final state is skipped.
+    assert res_zero.hit_blocks == 1
 
 
 def test_v034_skips_freed_zero_mamba_block_from_resolve_block_ids(hla):
@@ -5040,7 +5319,8 @@ def test_v034_skips_freed_zero_mamba_block_from_resolve_block_ids(hla):
         zero_live_mamba_on_decode=True,
     )
     assert res.decode_state_dumps == 0
-    assert res.hit_blocks == 0
+    # Prompt boundary dumped at prefill; zeroed decode/final state is skipped.
+    assert res.hit_blocks == 1
 
 
 def test_legacy_no_block_state_dumps_decode_mamba_boundaries(hla):

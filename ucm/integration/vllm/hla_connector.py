@@ -3390,6 +3390,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         request_id: str = "",
         incoming_block_ids_are_full: bool = False,
         use_boundary_state_offloads: bool = False,
+        engine_offered_boundaries: frozenset[tuple[int, int]] = frozenset(),
         computed_tokens: Optional[int] = None,
     ) -> HLARequestDispatchMeta:
         """Build a flat (ucm, vllm) block id pair list across all groups."""
@@ -3557,19 +3558,21 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 )
             dump_full_attn_count = len(dump_ucm_block_ids) if self.is_mla else 0
 
-            # Pass 2: Mamba and PLE state at an LCM boundary. With async
-            # scheduling the token hash may arrive one step after crossing,
-            # while MambaManager still keeps the boundary block alive. On
-            # vLLM >= 0.35 (engine_keeps_decode_state=True), decode Mamba
-            # boundaries are deferred to request_finished_all_groups; on older
-            # vLLM (incl. v0.34 where retention_interval=0 suppresses decode
-            # boundary_state_offloads), dump each crossed decode boundary now.
+            # Pass 2: Mamba and PLE state at an LCM boundary. Dump step-end
+            # prefill boundaries not offered by the engine and every crossed
+            # decode boundary; mid-block prefill crossings are left to engine
+            # boundary_state_offloads because the running slot is overwritten.
+            # With async scheduling or lookahead hashing, the hash may arrive
+            # after crossing while MambaManager still keeps the block alive.
             crossed_boundary = (
                 (new_processed // lcm_block_size) * lcm_block_size
                 if lcm_block_size > 0
                 else 0
             )
-            if crossed_boundary > prev_processed:
+            if crossed_boundary > prev_processed and (
+                new_processed == crossed_boundary
+                or crossed_boundary > req_meta.num_token_ids
+            ):
                 req_meta.pending_state_boundary = crossed_boundary
             state_boundary = req_meta.pending_state_boundary
             if state_boundary > 0:
@@ -3584,24 +3587,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                         * primary.block_size
                     )
                     if hashed_tokens >= state_boundary:
-                        is_decode_boundary = state_boundary > req_meta.num_token_ids
-                        engine_keeps_decode = getattr(
-                            self, "_engine_keeps_decode_state", False
-                        )
                         for gid, group in enumerate(groups_by_id):
                             if not group.is_state_hash:
                                 continue
-                            if (
-                                use_boundary_state_offloads
-                                and group.is_mamba_align
-                                and not is_decode_boundary
-                            ):
-                                continue
-                            if (
-                                engine_keeps_decode
-                                and group.is_mamba_align
-                                and is_decode_boundary
-                            ):
+                            if (gid, state_boundary) in engine_offered_boundaries:
                                 continue
                             min_dumped = max(
                                 req_meta.last_dumped_state_boundary.get(gid, 0),
@@ -3628,8 +3617,17 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                             req_meta.next_dump_block, state_boundary // lcm_block_size
                         )
                         req_meta.pending_state_boundary = 0
-                    elif prev_processed > state_boundary:
-                        req_meta.pending_state_boundary = 0
+                    else:
+                        lookahead = getattr(
+                            getattr(self.group_manager, "request_hasher", None),
+                            "num_hash_lookahead_tokens",
+                            0,
+                        )
+                        if req_meta.request is None or (
+                            prev_processed > state_boundary
+                            and total_req_tokens >= state_boundary + lookahead
+                        ):
+                            req_meta.pending_state_boundary = 0
             req_meta.token_processed = new_processed
         elif req_meta.token_processed < req_meta.num_token_ids:
             dump_tok_start = req_meta.token_processed
@@ -3717,6 +3715,19 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         resolve_block_ids = getattr(block_state, "resolve_block_ids", None)
         use_boundary_state_offloads = boundary_offloads is not None
         self._use_boundary_state_offloads = use_boundary_state_offloads
+        offered_boundaries = {
+            req_id: frozenset(
+                (gid, boundary)
+                for gid, block_id, boundary in offers
+                if block_id > 0 and 0 <= gid < num_groups
+            )
+            for req_id, offers in (boundary_offloads or {}).items()
+        }
+        prev_dumped_state_boundary: dict[str, dict[int, int]] = {
+            req_id: dict(req_meta.last_dumped_state_boundary)
+            for req_id in (boundary_offloads or ())
+            if (req_meta := self.requests_meta.get(req_id)) is not None
+        }
 
         preempted_req_ids, resumed_req_ids = self._record_meta_preemptions(
             scheduler_output
@@ -3743,6 +3754,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 request_id=request_id,
                 incoming_block_ids_are_full=True,
                 use_boundary_state_offloads=use_boundary_state_offloads,
+                engine_offered_boundaries=offered_boundaries.get(
+                    request_id, frozenset()
+                ),
                 computed_tokens=getattr(request, "num_computed_tokens", None),
             )
             if (
@@ -3756,11 +3770,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         defer_fa_decode_dumps = self._should_defer_decode_dump(pending_final) and (
             engine_keeps_decode or not boundary_offloads
         )
-        has_non_mamba_state = any(
-            not g.is_mamba_align
-            for g in getattr(self.group_manager, "state_groups", ())
-        )
         groups_by_id = self.group_manager.groups_by_id
+        has_state_groups = any(g.is_state_hash for g in groups_by_id)
         full_attn_groups = getattr(self.group_manager, "full_attn_groups", None)
         if full_attn_groups is None:
             full_attn_groups = [g for g in groups_by_id if g.is_full_attention]
@@ -3809,12 +3820,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                         computed_start = req_meta.token_processed
                     computed_end = computed_start + new_tokens
                     is_prefill_chunk = computed_start < req_meta.num_token_ids
-                    need_state_steps = (
-                        (not engine_keeps_decode)
-                        or has_non_mamba_state
-                        or (is_prefill_chunk and not use_boundary_state_offloads)
-                    )
-                    has_state_work = need_state_steps and (
+                    has_state_work = has_state_groups and (
                         req_meta.pending_state_boundary > 0
                         or (
                             lcm_block_size > 0
@@ -3869,6 +3875,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 request_id=request_id,
                 incoming_block_ids_are_full=incoming_block_ids_are_full,
                 use_boundary_state_offloads=use_boundary_state_offloads,
+                engine_offered_boundaries=offered_boundaries.get(
+                    request_id, frozenset()
+                ),
                 computed_tokens=computed,
             )
             if (
@@ -3911,7 +3920,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 if (
                     lcm_block_size > 0
                     and boundary % lcm_block_size == 0
-                    and boundary <= req_meta.last_dumped_state_boundary.get(gid, 0)
+                    and boundary
+                    <= prev_dumped_state_boundary.get(request_id, {}).get(gid, 0)
                 ):
                     continue
                 if boundary % self.group_manager.lcm_block_size != 0:
@@ -3922,6 +3932,19 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                         req_meta.group_partial_block_ids,
                     )
                 else:
+                    lookahead = getattr(
+                        getattr(self.group_manager, "request_hasher", None),
+                        "num_hash_lookahead_tokens",
+                        0,
+                    )
+                    if use_decode_offload and full_attn_groups and lookahead > 0:
+                        primary = full_attn_groups[0]
+                        if (
+                            boundary
+                            > len(req_meta.group_ucm_block_ids[primary.group_id])
+                            * primary.block_size
+                        ):
+                            continue
                     key = self.group_manager.compute_mamba_align_state_hash(
                         group, boundary, req_meta.group_ucm_block_ids
                     )
