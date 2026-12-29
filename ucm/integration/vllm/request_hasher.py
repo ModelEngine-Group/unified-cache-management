@@ -351,7 +351,13 @@ def build_prompt_hash_transfer_params(
     if prompt_tokens is None:
         prompt_tokens = getattr(request, "num_tokens", 0)
     prompt_full_blocks = prompt_tokens // block_size
-    if prompt_full_blocks <= 0 or len(block_hashes) < prompt_full_blocks:
+    if prompt_full_blocks == 0:
+        return {
+            "ucm_prompt_num_blocks": 0,
+            "ucm_hash_block_size": block_size,
+            "ucm_hash_seed": bytes(seed).hex(),
+        }
+    if prompt_full_blocks < 0 or len(block_hashes) < prompt_full_blocks:
         return None
     last_hash = block_hashes[prompt_full_blocks - 1]
     if not isinstance(last_hash, (bytes, bytearray)) or not last_hash:
@@ -364,6 +370,34 @@ def build_prompt_hash_transfer_params(
     }
 
 
+def resolve_peer_prompt_dump_blocks(
+    request: Any,
+    block_size: int,
+    prompt_full_blocks: int,
+) -> int:
+    """Return how many prompt blocks P already dumped for a PD kv_consumer request.
+
+    Stateful/compressed models (e.g. DeepSeek-V4.1 under MooncakeConnectorV2)
+    truncate the last prompt token on P so D computes it. When the original
+    prompt length is an exact multiple of ``block_size``, P dumps
+    ``prompt_full_blocks - 1`` blocks and D must start dumping from that block
+    instead of skipping it.
+    """
+    if block_size <= 0 or prompt_full_blocks <= 0:
+        return max(0, prompt_full_blocks)
+    kv_params = getattr(request, "kv_transfer_params", None)
+    if not isinstance(kv_params, dict):
+        return prompt_full_blocks
+    if kv_params.get("ucm_hash_block_size") != block_size:
+        return prompt_full_blocks
+    peer_num_blocks = kv_params.get("ucm_prompt_num_blocks")
+    if isinstance(peer_num_blocks, bool) or not isinstance(peer_num_blocks, int):
+        return prompt_full_blocks
+    if peer_num_blocks in (prompt_full_blocks, prompt_full_blocks - 1):
+        return peer_num_blocks
+    return prompt_full_blocks
+
+
 def restore_prompt_hashes_from_transfer_params(
     request: Any,
     block_size: int,
@@ -373,6 +407,10 @@ def restore_prompt_hashes_from_transfer_params(
 
     Only the tail hash is needed to continue the decode block hash chain on D;
     earlier prompt slots are never dumped on D and stay empty placeholders.
+    When P truncated the final prompt token (e.g. Mooncake stateful/compressed
+    transfer on a block-aligned prompt), ``ucm_prompt_num_blocks`` is
+    ``prompt_full_blocks - 1`` and the caller extends the missing final prompt
+    block hash incrementally from the handed-off tail hash.
     """
     if block_size <= 0:
         return None
@@ -385,6 +423,7 @@ def restore_prompt_hashes_from_transfer_params(
 
     fallback_reason: str | None = None
     last_hash: bytes | None = None
+    handed_off_blocks = prompt_full_blocks
     seed = getattr(request_hasher, "seed", None) if request_hasher is not None else None
     lookahead = getattr(request_hasher, "num_hash_lookahead_tokens", 0)
     kv_params = getattr(request, "kv_transfer_params", None)
@@ -392,7 +431,22 @@ def restore_prompt_hashes_from_transfer_params(
         fallback_reason = "local request_hasher or hash seed is unavailable"
     elif lookahead != 0:
         fallback_reason = f"num_hash_lookahead_tokens={lookahead} is non-zero"
-    elif not isinstance(kv_params, dict) or "ucm_prompt_last_hash" not in kv_params:
+    elif not isinstance(kv_params, dict):
+        fallback_reason = (
+            "kv_transfer_params missing ucm_prompt_last_hash "
+            "(proxy may not forward custom fields or prefill skipped handoff)"
+        )
+    elif (
+        kv_params.get("ucm_prompt_num_blocks") == 0
+        and prompt_full_blocks == 1
+        and kv_params.get("ucm_hash_block_size") == block_size
+        and kv_params.get("ucm_hash_seed") == bytes(seed).hex()
+        and "ucm_prompt_last_hash" not in kv_params
+    ):
+        # P truncated a single-block prompt to < block_size, so it had no full
+        # block hash to export; fall back to hashing that 1 block without warning.
+        return None
+    elif "ucm_prompt_last_hash" not in kv_params:
         fallback_reason = (
             "kv_transfer_params missing ucm_prompt_last_hash "
             "(proxy may not forward custom fields or prefill skipped handoff)"
@@ -408,12 +462,18 @@ def restore_prompt_hashes_from_transfer_params(
         peer_seed_hex = kv_params.get("ucm_hash_seed")
         peer_num_blocks = kv_params.get("ucm_prompt_num_blocks")
         raw_hex = kv_params.get("ucm_prompt_last_hash")
+        valid_peer_blocks = (
+            not isinstance(peer_num_blocks, bool)
+            and isinstance(peer_num_blocks, int)
+            and peer_num_blocks > 0
+            and peer_num_blocks in (prompt_full_blocks, prompt_full_blocks - 1)
+        )
         if peer_seed_hex != local_seed_hex:
             fallback_reason = (
                 f"ucm_hash_seed mismatch "
                 f"(peer={peer_seed_hex!r}, local={local_seed_hex!r})"
             )
-        elif peer_num_blocks != prompt_full_blocks:
+        elif not valid_peer_blocks:
             fallback_reason = (
                 f"ucm_prompt_num_blocks mismatch "
                 f"(peer={peer_num_blocks!r}, local={prompt_full_blocks})"
@@ -432,6 +492,7 @@ def restore_prompt_hashes_from_transfer_params(
                     fallback_reason = "ucm_prompt_last_hash decoded to empty bytes"
                 else:
                     last_hash = decoded
+                    handed_off_blocks = peer_num_blocks
 
     if fallback_reason is not None or last_hash is None:
         warn_limit = getattr(logger, "warning_limit", logger.warning)
@@ -443,12 +504,13 @@ def restore_prompt_hashes_from_transfer_params(
             fallback_reason,
         )
         return None
-    return [b""] * (prompt_full_blocks - 1) + [last_hash]
+    return [b""] * (handed_off_blocks - 1) + [last_hash]
 
 
 __all__ = [
     "RequestHashError",
     "RequestHasher",
     "build_prompt_hash_transfer_params",
+    "resolve_peer_prompt_dump_blocks",
     "restore_prompt_hashes_from_transfer_params",
 ]
