@@ -3654,13 +3654,20 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                         )
                         req_meta.pending_state_boundary = 0
                     elif prev_processed > state_boundary:
-                        lookahead = getattr(
-                            getattr(self.group_manager, "request_hasher", None),
-                            "num_hash_lookahead_tokens",
-                            0,
-                        )
-                        if total_req_tokens >= state_boundary + lookahead:
+                        if not (
+                            use_boundary_state_offloads
+                            and getattr(self, "_engine_keeps_decode_state", False)
+                            and state_boundary > req_meta.num_token_ids
+                        ):
                             req_meta.pending_state_boundary = 0
+                        else:
+                            lookahead = getattr(
+                                getattr(self.group_manager, "request_hasher", None),
+                                "num_hash_lookahead_tokens",
+                                0,
+                            )
+                            if total_req_tokens >= state_boundary + lookahead:
+                                req_meta.pending_state_boundary = 0
             req_meta.token_processed = new_processed
         elif req_meta.token_processed < req_meta.num_token_ids:
             dump_tok_start = req_meta.token_processed
@@ -3768,7 +3775,6 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             scheduler_output
         )
         use_decode_offload = getattr(self, "use_decode_offload", False)
-        engine_keeps_decode = getattr(self, "_engine_keeps_decode_state", False)
 
         for request in scheduler_output.scheduled_new_reqs:
             request_id = request.req_id
@@ -3802,8 +3808,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 requests_dispatch_meta[request_id] = dispatch
 
         pending_final = getattr(self, "_pending_final_dump_dispatches", None)
-        defer_fa_decode_dumps = self._should_defer_decode_dump(pending_final) and (
-            engine_keeps_decode or not boundary_offloads
+        defer_fa_decode_dumps = (
+            self._should_defer_decode_dump(pending_final) and not boundary_offloads
         )
         groups_by_id = self.group_manager.groups_by_id
         has_state_groups = any(g.is_state_hash for g in groups_by_id)
