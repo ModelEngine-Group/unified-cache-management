@@ -5114,6 +5114,7 @@ def _defer_finalize_hla_connector(hla, *, layerwise: bool):
     connector._wait_for_save_called = False
     connector._flushed_final_dump_req_ids = set()
     connector._reported_dump_batch_id = False
+    connector._open_dump_batch_ids = set()
     connector._dump_batches_reaped_this_step = False
     connector._failure_req_ids = set()
     connector._pending_hla_loads = {}
@@ -5420,3 +5421,142 @@ def test_hla_direct_defer_finalize_splits_and_fin_only(hla):
     submitted[0]["done"] = True
     assert conn.get_finished(set()) == ({"r_fin2"}, None)
     assert conn._connector_worker_meta.completed_dump_batches == {14: 1}
+
+
+def test_hla_layerwise_defer_finalize_eager_fin_only_waits_for_flush_tasks(hla):
+    conn, submitted, _event_seq, _destroyed, _fin = _defer_finalize_hla_connector(
+        hla, layerwise=True
+    )
+    conn._bind(
+        hla.UCMConnectorMetadata(
+            {"r_fin": _req_meta([b"fin_0"], [1])},
+            set(),
+            dump_batch_id=15,
+        )
+    )
+
+    conn.save_kv_layer("full0", None, None)
+    assert len(submitted) == 1
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    assert conn._reported_dump_batch_id is False
+    assert 15 in conn._open_dump_batch_ids
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+
+    conn.wait_for_save()
+    assert conn._reported_dump_batch_id is True
+    assert 15 not in conn._open_dump_batch_ids
+    assert len(submitted) == 3
+
+    # Target-forward batch finishes before flushed tail/commit tasks.
+    submitted[0]["done"] = True
+    assert conn.get_finished(set()) == (None, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+
+    submitted[1]["done"] = True
+    assert conn.get_finished(set()) == (None, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+
+    submitted[2]["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin"}, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {15: 1}
+
+
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_hla_defer_finalize_empty_wait_for_save_waits_for_flushed_batch(hla, layerwise):
+    # Subcase A: wait_for_save submits no tasks while Batch_1 is still running.
+    conn, submitted, _event_seq, _destroyed, _fin = _defer_finalize_hla_connector(
+        hla, layerwise=layerwise
+    )
+    conn._failure_req_ids = {"r_active"}
+    conn._bind(
+        hla.UCMConnectorMetadata(
+            {
+                "r_fin": _req_meta([b"fin_0"], [1]),
+                "r_active": _req_meta([b"act_0"], [2]),
+            },
+            set(),
+            dump_batch_id=16,
+        )
+    )
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    assert submitted
+    conn.wait_for_save()
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+    for t in submitted:
+        t["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin"}, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {16: 1}
+
+    # Subcase B: Batch_1 finishes before wait_for_save submits no tasks.
+    conn, submitted, _event_seq, _destroyed, _fin = _defer_finalize_hla_connector(
+        hla, layerwise=layerwise
+    )
+    conn._failure_req_ids = {"r_active"}
+    conn._bind(
+        hla.UCMConnectorMetadata(
+            {
+                "r_fin": _req_meta([b"fin_1"], [3]),
+                "r_active": _req_meta([b"act_1"], [4]),
+            },
+            set(),
+            dump_batch_id=17,
+        )
+    )
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    for t in submitted:
+        t["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin"}, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+    conn.wait_for_save()
+    assert conn._connector_worker_meta.completed_dump_batches == {17: 1}
+
+
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_hla_defer_finalize_out_of_order_and_simultaneous_completion(hla, layerwise):
+    # Subcase A: Batch_2 finishes before Batch_1.
+    conn, submitted, _event_seq, _destroyed, _fin = _defer_finalize_hla_connector(
+        hla, layerwise=layerwise
+    )
+    conn._bind(
+        hla.UCMConnectorMetadata(
+            {
+                "r_fin": _req_meta([b"fin_0"], [1]),
+                "r_active": _req_meta([b"act_0"], [2]),
+            },
+            set(),
+            dump_batch_id=18,
+        )
+    )
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    batch1_count = len(submitted)
+    conn.wait_for_save()
+    assert len(submitted) > batch1_count
+    for t in submitted[batch1_count:]:
+        t["done"] = True
+    assert conn.get_finished(set()) == (None, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+    for t in submitted[:batch1_count]:
+        t["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin"}, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {18: 1}
+
+    # Subcase B: Batch_1 and Batch_2 finish in the same reap call.
+    conn, submitted, _event_seq, _destroyed, _fin = _defer_finalize_hla_connector(
+        hla, layerwise=layerwise
+    )
+    conn._bind(
+        hla.UCMConnectorMetadata(
+            {
+                "r_fin": _req_meta([b"fin_1"], [3]),
+                "r_active": _req_meta([b"act_1"], [4]),
+            },
+            set(),
+            dump_batch_id=19,
+        )
+    )
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    conn.wait_for_save()
+    for t in submitted:
+        t["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin"}, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {19: 1}
