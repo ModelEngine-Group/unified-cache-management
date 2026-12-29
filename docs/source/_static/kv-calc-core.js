@@ -108,10 +108,16 @@
             }
             const indexHeadDim = Number(config.index_head_dim) || 0;
             indexerLayers = Number(config.sparse_attention_layers) || 0;
-            indexerBytes = indexerLayers > 0 ? indexerRowBytes(indexHeadDim, indexerPrecision, true) : 0;
+            const indexNHeads = Number(config.index_n_heads) || 1;
+            const indexHeadsPerRank = config.index_head_sharded
+                ? Math.max(1, Math.floor(indexNHeads / tp))
+                : 1;
+            indexerBytes = indexerLayers > 0
+                ? indexHeadsPerRank * indexerRowBytes(indexHeadDim, indexerPrecision, true)
+                : 0;
             mainLayerBytes = 2 * kvHeadsPerRank * hdim * dtypeSize;
             blockDataSize = numLayers * blockSize * mainLayerBytes + indexerLayers * blockSize * indexerBytes;
-            blockFormula = '2 × ' + String(numLayers) + ' × ' + String(blockSize) + ' × max(1, floor(' + String(kvHeads) + '/' + String(tp) + ')=' + String(kvHeadsPerRank) + ') × ' + String(hdim) + ' × ' + String(dtypeSize) + (indexerLayers > 0 ? ' + ' + String(indexerLayers) + ' × ' + String(blockSize) + ' × ' + String(indexerBytes) : '') + ' = ' + blockDataSize.toLocaleString() + ' B';
+            blockFormula = '2 × ' + String(numLayers) + ' × ' + String(blockSize) + ' × max(1, floor(' + String(kvHeads) + '/' + String(tp) + ')=' + String(kvHeadsPerRank) + ') × ' + String(hdim) + ' × ' + String(dtypeSize) + (indexerLayers > 0 ? ' + ' + String(indexerLayers) + ' × ' + String(blockSize) + ' × ' + (config.index_head_sharded ? 'max(1, floor(' + String(indexNHeads) + '/' + String(tp) + ')=' + String(indexHeadsPerRank) + ') × ' + String(indexerRowBytes(indexHeadDim, indexerPrecision, true)) : String(indexerBytes)) : '') + ' = ' + blockDataSize.toLocaleString() + ' B';
             archLabel = 'MSA (Sparse Attention)';
         } else {
             rankShared = false;
@@ -370,22 +376,15 @@
                 capacityBytes: capacity
             };
         });
-        const swaCounts = [];
-        for (let s = 0; s < sources.length; s++) {
-            swaCounts.push(Math.max(0, Math.ceil((numLayers - s) / sources.length)));
-        }
         let poolBytesPerBlock = 0;
-        let waPayloadBytes = 0;
-        sources.forEach(function(src, idx) {
+        sources.forEach(function(src) {
             poolBytesPerBlock += src.capacityBytes;
-            waPayloadBytes += swaCounts[idx] * src.capacityBytes;
         });
         const tailBlocks = numLayers > 0 ? Math.max(Math.ceil(slidingWindow / blockSize), 1) : 0;
         // DeepSeek V4.1 Flash supports SWA replay: WA is rebuilt from the
         // compressed cache on load instead of being persisted, so UCM stores
-        // only the FA page. The physical page pool still includes the SWA page
-        // capacity because it is aliased inside each source slot.
-        const faBytesPerBlock = poolBytesPerBlock;
+        // only the FA page. io_direct pads each UCM FA record to 4096 B.
+        const faBytesPerBlock = roundUp(poolBytesPerBlock, 4096);
         const hashBlocks = Math.floor(t / blockSize);
         const actualChunk = Math.max(blockSize, Math.floor(chunkPrefill / blockSize) * blockSize);
         const numChunks = t > 0 ? cdiv(t, actualChunk) : 0;
@@ -402,7 +401,6 @@
         result.statePageBytes = statePageBytes;
         result.tailBlocks = tailBlocks;
         result.swaLayers = numLayers;
-        result.swaCounts = swaCounts;
         result.sources = sources;
         result.hbmOccupancyBytes = hashBlocks * poolBytesPerBlock;
         result.ucmBlockwiseBytes = hashBlocks * faBytesPerBlock;
@@ -411,6 +409,106 @@
         result.bytesPerToken = t > 0 ? result.hbmOccupancyBytes / t : 0;
         return result;
     }
+
+    function deriveLinearHybridParams(config, tp, isAscend, mtp) {
+        const dtypeSizes = { 'float32': 4, 'float16': 2, 'bfloat16': 2, 'int8': 1 };
+        const modelDtype = config.dtype || 'bfloat16';
+        const modelDtypeSize = dtypeSizes[modelDtype] || 2;
+        const ssmDtype = config.mamba_ssm_dtype || modelDtype;
+        const ssmDtypeSize = dtypeSizes[ssmDtype] || 4;
+        const isMLA = !!config.is_mla;
+        const isGLM = !!config.is_glm5next;
+        const safeTp = Math.max(1, Number(tp) || 1);
+
+        const numFull = config.num_full_attn_layers;
+        const numLinear = config.num_linear_layers;
+        const numFullEff = numFull + (mtp ? 1 : 0);
+        const groupSize = Math.min(numFullEff, numLinear);
+
+        const linKeyHeads = config.linear_num_key_heads;
+        const linValueHeads = config.linear_num_value_heads;
+        const linKeyDim = config.linear_key_head_dim;
+        const linValueDim = config.linear_value_head_dim;
+        const convKernel = config.linear_conv_kernel_dim;
+        const numSpec = mtp ? 1 : 0;
+
+        const valueHeadsPerRank = linValueHeads / safeTp;
+        const ssmSize = Math.floor(valueHeadsPerRank * linValueDim * linKeyDim * ssmDtypeSize);
+        const convDim = linKeyDim * linKeyHeads * 2 + linValueDim * linValueHeads;
+        const convDimPerRank = convDim / safeTp;
+        const convSize = Math.floor((convKernel - 1 + numSpec) * convDimPerRank * modelDtypeSize);
+        const mambaTotal = convSize + ssmSize;
+
+        let attnTokenPerPageToken, faArchLabel, faPerTokenFormula;
+        if (isMLA) {
+            const kvLora = config.kv_lora_rank;
+            const qkRope = config.qk_rope_head_dim;
+            attnTokenPerPageToken = (kvLora + qkRope) * 1 * modelDtypeSize;
+            faArchLabel = 'MLA (latent, rank-shared)';
+            faPerTokenFormula = '(' + kvLora + ' + ' + qkRope + ') × 1 × ' + modelDtypeSize + ' = ' + attnTokenPerPageToken + ' B/token';
+        } else {
+            const headDim = config.head_dim;
+            const kvHeadsPerRank = Math.max(1, Math.floor(config.num_key_value_heads / safeTp));
+            attnTokenPerPageToken = 2 * headDim * kvHeadsPerRank * modelDtypeSize;
+            faArchLabel = 'GQA (K+V, head-sharded)';
+            faPerTokenFormula = '2 × ' + headDim + ' × max(1, ⌊' + config.num_key_value_heads + '/' + safeTp + '⌋) × ' + modelDtypeSize + ' = ' + attnTokenPerPageToken + ' B/token';
+            if (config.is_qwen4_exp) {
+                // Per full-attention layer QSA indexer contribution (numTensors multiplies layers below).
+                const qsa = (config.indexer_kv_heads || 1)
+                    * (config.indexer_head_dim || 0) * 2 / (config.indexer_compress_ratio || 4);
+                attnTokenPerPageToken += qsa;
+                faPerTokenFormula += ' + QSA indexer ' + qsa + ' B/token/layer (BF16, compressed by ' + (config.indexer_compress_ratio || 4) + ')';
+            }
+        }
+
+        const KERNEL = resolveLinearHybridKernel(isMLA, isAscend);
+        const ratio = cdiv(mambaTotal, KERNEL * attnTokenPerPageToken);
+        const blockSize = KERNEL * ratio;
+        const pageSize = blockSize * attnTokenPerPageToken;
+        const blockSizeFormula = KERNEL + ' × ⌈' + mambaTotal.toLocaleString() + ' / (' + KERNEL + ' × ' + attnTokenPerPageToken + ')⌉ = ' + KERNEL + ' × ' + ratio + ' = ' + blockSize;
+        const pageSizeFormula = blockSize + ' × ' + attnTokenPerPageToken + ' = ' + pageSize.toLocaleString() + ' B (mamba ' + mambaTotal.toLocaleString() + ' B padded inside)';
+
+        let numTensors, numMambaGroups, blockDataSize, blockDataSizeFormula, archLabel;
+        if (isGLM) {
+            const mainSlots = isAscend ? cdiv(numLinear, 3) : numFullEff;
+            const smallCount = numFullEff;
+            const entries = blockSize / config.index_kpool;
+            const entryBytes = isAscend
+                ? config.index_head_dim * 2
+                : config.index_head_dim * 1 + 4;
+            const smallPage = entries * entryBytes;
+            numTensors = mainSlots;
+            numMambaGroups = isAscend ? 3 : cdiv(numLinear, numFullEff);
+            blockDataSize = mainSlots * pageSize + smallCount * smallPage;
+            blockDataSizeFormula = mainSlots + ' main × ' + pageSize.toLocaleString() + ' + ' + smallCount + ' small × ' + smallPage.toLocaleString() + ' = ' + blockDataSize.toLocaleString() + ' B';
+            archLabel = 'Linear-Attention Hybrid — GLM-5.3-Flash (MLA + KDA + indexer)';
+        } else {
+            numTensors = groupSize;
+            numMambaGroups = cdiv(numLinear, groupSize);
+            blockDataSize = numTensors * pageSize;
+            blockDataSizeFormula = numTensors + ' × ' + pageSize.toLocaleString() + ' = ' + blockDataSize.toLocaleString() + ' B';
+            archLabel = isMLA
+                ? 'Linear-Attention Hybrid — MLA-based (Kimi-K3)'
+                : (config.is_qwen4_exp
+                    ? 'Linear-Attention Hybrid — GQA + QSA (Qwen3.8-Flash-Next / Qwen4)'
+                    : 'Linear-Attention Hybrid — GQA-based');
+            if (mtp) archLabel += ' + MTP';
+        }
+
+        return {
+            isMLA: isMLA, mtp: !!mtp, modelDtype: modelDtype, modelDtypeSize: modelDtypeSize,
+            ssmDtype: ssmDtype, ssmDtypeSize: ssmDtypeSize,
+            numFull: numFull, numLinear: numLinear, numTensors: numTensors, numMambaGroups: numMambaGroups,
+            linKeyHeads: linKeyHeads, linValueHeads: linValueHeads, linKeyDim: linKeyDim, linValueDim: linValueDim,
+            ssmSize: ssmSize, convSize: convSize, mambaTotal: mambaTotal,
+            attnTokenPerPageToken: attnTokenPerPageToken, faArchLabel: faArchLabel, faPerTokenFormula: faPerTokenFormula,
+            blockSize: blockSize, pageSize: pageSize, blockDataSize: blockDataSize,
+            blockSizeFormula: blockSizeFormula, pageSizeFormula: pageSizeFormula,
+            blockDataSizeFormula: blockDataSizeFormula,
+            archLabel: archLabel
+        };
+    }
+
     return {
         PLATFORMS: PLATFORMS,
         getPlatform: getPlatform,
@@ -425,6 +523,7 @@
         indexerRowBytes: indexerRowBytes,
         computeStandardSpec: computeStandardSpec,
         resolveLinearHybridKernel: resolveLinearHybridKernel,
+        deriveLinearHybridParams: deriveLinearHybridParams,
         DSV4_PAGE_TABLES: DSV4_PAGE_TABLES,
         deriveDSv4Params: deriveDSv4Params,
         deriveDSv41Params: deriveDSv41Params

@@ -163,7 +163,7 @@ test('bilingual dictionary covers every data-i18n key in the calculator HTML', (
     }
     assert.equal(i18n.STATIC.zh['label.modelFamily'], '模型系列');
     assert.equal(i18n.STATIC.en['label.modelFamily'], 'Model family');
-    assert.equal(i18n.STATIC.zh['label.gpuMemory'], '可用于 KV Cache 的存储空间（GiB）');
+    assert.equal(i18n.STATIC.zh['label.gpuMemory'], '单卡可用于 KV Cache 的显存（GiB）');
     assert.equal(typeof i18n.STATIC.en['dsv41.replayNote'], 'string');
     assert.equal(typeof i18n.STATIC.zh['dsv41.replayNote'], 'string');
     assert.ok(i18n.DYNAMIC_ZH['Model Configuration']);
@@ -273,8 +273,10 @@ test('DeepSeek V4.1 1M-token Ascend HBM and UCM sizes match the shared page layo
     assert.equal(a5m.ucmBlockwiseBytes, 3702784000);
     const a3m = CORE.deriveDSv41Params(cfg, 'vllm-ascend-a2', 'auto', 1024000, opts);
     assert.equal(a3m.hbmOccupancyBytes, 4327424000);
-    assert.equal(a3m.ucmBlockwiseBytes, a3m.hbmOccupancyBytes);
-    assert.equal(a3m.ucmChunkwiseBytes, a3m.hbmOccupancyBytes);
+    // A2/A3 BF16 poolBytesPerBlock=540928 is not 4 KiB-aligned; io_direct pads FA record to 544768 B.
+    assert.equal(a3m.faBytesPerBlock, 544768);
+    assert.equal(a3m.ucmBlockwiseBytes, 8000 * 544768);
+    assert.equal(a3m.ucmChunkwiseBytes, 8000 * 544768);
 
     // Chunk prefill does not change V4.1 KV cache sizes when WA is replayed.
     for (const hw of ['vllm-ascend-a2', 'vllm-ascend-a5']) {
@@ -327,6 +329,26 @@ test('GLM-5.4 loop SWA metadata and MiniMax M3 MSA block sizes', () => {
     assert.equal(m3tp8.kvHeadsPerRank, 1);
     assert.equal(m3tp8.warnings.length, 1);
     assert.equal(m3tp8.blockDataSize, 60 * 64 * 2 * 1 * 128 * 2 + 57 * 64 * 256);
+
+    // MiniMax-M3.1-Flash has a 4D indexer with per-rank index_n_heads axis.
+    const m31 = models['MiniMaxAI/MiniMax-M3.1-Flash'];
+    const m31tp1 = CORE.computeStandardSpec(m31, { tp: 1, blockSize: 64, dtypeSize: 2, indexerPrecision: 'auto' });
+    const m31tp4 = CORE.computeStandardSpec(m31, { tp: 4, blockSize: 64, dtypeSize: 2, indexerPrecision: 'auto' });
+    assert.equal(m31tp1.indexerBytes, 4 * 256);
+    assert.equal(m31tp4.indexerBytes, 1 * 256);
+    assert.equal(m31tp1.blockDataSize, 60 * 64 * 2 * 4 * 128 * 2 + 60 * 64 * 1024);
+    assert.equal(m31tp4.blockDataSize, 60 * 64 * 2 * 1 * 128 * 2 + 60 * 64 * 256);
+});
+
+test('Qwen4 QSA indexer is per-layer (not multiplied by num_full_attn_layers twice) and MTP adds conv state row', () => {
+    const qwen4 = models['Qwen/Qwen3.8-Flash-Next'];
+    const pNoMtp = CORE.deriveLinearHybridParams(qwen4, 1, false, false);
+    const pMtp = CORE.deriveLinearHybridParams(qwen4, 1, false, true);
+    // Base GQA per-layer = 2 * 256 * 2 * 2 = 2048 B; per-layer QSA = 1 * 128 * 2 / 4 = 64 B.
+    assert.equal(pNoMtp.attnTokenPerPageToken, 2048 + 64);
+    assert.equal(pMtp.convSize > pNoMtp.convSize, true);
+    assert.equal(pMtp.numTensors, 13);
+    assert.equal(pNoMtp.numTensors, 12);
 });
 
 test('V4.1 and MSA interface keys are translated', () => {
@@ -342,6 +364,9 @@ test('V4.1 and MSA interface keys are translated', () => {
     assert.match(calc, /function onModelSelect\(\) \{[\s\S]*?calculateCurrentModel\(\);[\s\S]*?\}/);
     assert.match(calc, /function tpAffectsKvCache/);
     assert.match(calc, /function buildCacheSummaryCard/);
+    assert.match(calc, /function buildKpiStripHtml/);
+    assert.match(calc, /function scheduleRecalculate/);
+    assert.match(calc, /function setTokenPreset/);
     assert.doesNotMatch(calc, /option\.textContent = getModelShortName\(name\) \+ ' · '/);
     assert.match(calc, /option\.textContent = getModelShortName\(name\);/);
     assert.match(calc, /platformEl\.value = 'vllm-ascend-a2'/);

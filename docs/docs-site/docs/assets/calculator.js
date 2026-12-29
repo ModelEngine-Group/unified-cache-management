@@ -16,8 +16,8 @@
 let currentLanguage = 'en';
 let detailSectionNodes = [];
 let modelConfigs = {};
-let currentModelSource = 'preset';
-let currentConfigTab = 'standard';
+let lastCalcMode = 'kv';
+let recalcTimer = null;
 const Core = window.KVCalcCore;
 const I18N = window.KVCalcI18N;
 
@@ -156,71 +156,77 @@ const formulaData = {
 // Formula Display Functions
 // ============================================================
 
-function getFormulaInfo(modelArch) {
-    let archKey = 'Standard';
+function getArchKey(modelArch) {
+    if (modelArch.isMSA) return 'MSA';
+    if (modelArch.isDSA) return 'DSA';
+    if (modelArch.isMLA) return 'MLA';
+    if (modelArch.isGQA) return 'GQA';
+    const kvHeads = modelArch.kv_heads || modelArch.num_key_value_heads;
+    const attnHeads = modelArch.num_attention_heads;
+    if (kvHeads === attnHeads) return 'MHA';
+    if (kvHeads === 1) return 'MQA';
+    return 'GQA';
+}
 
-    if (modelArch.isMSA) {
-        archKey = 'MSA';
-    } else if (modelArch.isDSA) {
-        archKey = 'DSA';
-    } else if (modelArch.isMLA) {
-        archKey = 'MLA';
-    } else if (modelArch.isGQA) {
-        archKey = 'GQA';
-    } else {
-        const kvHeads = modelArch.kv_heads || modelArch.num_key_value_heads;
-        const attnHeads = modelArch.num_attention_heads;
-        if (kvHeads === attnHeads) {
-            archKey = 'MHA';
-        } else if (kvHeads === 1) {
-            archKey = 'MQA';
-        } else {
-            archKey = 'GQA';
+function getFormulaInfo(modelArch) {
+    return formulaData[getArchKey(modelArch)] || formulaData['Standard'];
+}
+
+function generateFormulaCard(formulaInfo, config, modelArch) {
+    const archKey = modelArch ? getArchKey(modelArch) : 'Standard';
+    const platform = getStandardPlatform();
+    const tpEl = document.getElementById('tp');
+    const tp = tpEl ? (parseInt(tpEl.value, 10) || 1) : 1;
+    const bsEl = document.getElementById('block-size');
+    const blockSize = bsEl ? (parseInt(bsEl.value, 10) || platform.defaultBlockSize) : platform.defaultBlockSize;
+    const dtypeEl = document.getElementById('dtype-select');
+    const dtype = dtypeEl ? dtypeEl.value : 'bfloat16';
+    const dtypeSizes = { 'float32': 4, 'float16': 2, 'bfloat16': 2, 'int8': 1, 'fp8': 1 };
+    const dtypeSize = dtypeSizes[dtype] || 2;
+    const idxEl = document.getElementById('indexer-precision');
+    const indexerPrecision = idxEl ? idxEl.value : 'auto';
+    const spec = config ? Core.computeStandardSpec(config, {
+        tp: tp, blockSize: blockSize, dtypeSize: dtypeSize,
+        indexerPrecision: indexerPrecision, modelArch: modelArch
+    }) : null;
+    const numLayers = config ? (Number(config.num_hidden_layers) || 0) : 0;
+    const mainBlockBytes = spec ? (numLayers * blockSize * spec.mainLayerBytes) : 0;
+    const idxBlockBytes = spec ? Math.max(0, spec.blockDataSize - mainBlockBytes) : 0;
+    const tpPillText = spec && spec.rankShared
+        ? getI18nText('std.ucmShared')
+        : getI18nText('std.ucmSharded', { tp: tp });
+    const pills = [
+        '<span class="formula-meta-pill">' + getI18nText('dsv4.pillPlatform') + ': <strong>' + platform.short + '</strong></span>',
+        '<span class="formula-meta-pill">' + getI18nText('std.pillDtype') + ': <strong>' + dtype + ' (' + dtypeSize + ' B)</strong></span>',
+        '<span class="formula-meta-pill">' + getI18nText('std.pillBlockSize') + ': <strong>' + blockSize + ' ' + getI18nText('kpi.tokensUnit') + '</strong></span>',
+        '<span class="formula-meta-pill">' + getI18nText('std.pillTp') + ': <strong>' + tpPillText + '</strong></span>'
+    ];
+    if (spec && spec.indexerBytes > 0) {
+        pills.push('<span class="formula-meta-pill">' + getI18nText('std.pillIndexer') + ': <strong>' + spec.indexerBytes + ' B/tok × ' + spec.indexerLayers + 'L (' + indexerPrecision + ')</strong></span>');
+    }
+    const rows = [
+        '<tr><th>' + getI18nText('std.metricGeneral') + '</th><td class="formula-cell" colspan="2">' + formulaInfo.formula + '</td></tr>'
+    ];
+    if (spec) {
+        rows.push('<tr><th>' + getI18nText('std.metricBlock') + '</th><td class="formula-cell">' + spec.blockFormula + '</td><td class="num-cell">' + spec.blockDataSize.toLocaleString() + ' B (' + formatBytes(spec.blockDataSize) + ')</td></tr>');
+        if (idxBlockBytes > 0) {
+            rows.push('<tr><th>' + getI18nText('std.metricMain') + '</th><td class="formula-cell">' + numLayers + ' × ' + blockSize + ' × ' + spec.mainLayerBytes + ' B</td><td class="num-cell">' + mainBlockBytes.toLocaleString() + ' B (' + formatBytes(mainBlockBytes) + ')</td></tr>');
+            rows.push('<tr><th>' + getI18nText('std.metricIndexer') + '</th><td class="formula-cell">' + spec.indexerLayers + ' × ' + blockSize + ' × ' + spec.indexerBytes + ' B</td><td class="num-cell">' + idxBlockBytes.toLocaleString() + ' B (' + formatBytes(idxBlockBytes) + ')</td></tr>');
         }
     }
-
-    return formulaData[archKey] || formulaData['Standard'];
-}
-
-function generateFormulaCard(formulaInfo) {
-    return `
-        <div class="formula-card" style="border-left-color: ${formulaInfo.color}; margin-bottom: 1.5rem;">
-            <div class="formula-header">
-                <span>${formulaInfo.title}</span>
-            </div>
-            <div class="formula-content">
-                <div class="formula-main" style="font-size: 0.85rem; margin-bottom: 0.75rem;">
-                    ${formulaInfo.formula}
-                </div>
-                <div style="background: rgba(${hexToRgb(formulaInfo.color)}, 0.1); padding: 0.5rem; border-radius: 6px; margin-bottom: 0.75rem;">
-                    <strong style="color: ${formulaInfo.color};">Key Point:</strong>
-                    <span style="color: var(--text-primary); margin-left: 0.25rem;">${formulaInfo.keyPoint}</span>
-                </div>
-                <div style="font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 0.75rem;">
-                    <strong>Why:</strong> ${formulaInfo.why}
-                </div>
-                <div class="formula-breakdown">
-                    ${formulaInfo.params.map(param => `
-                        <div class="formula-step">
-                            <span class="formula-step-label">${param.name}:</span>
-                            <span class="formula-step-value">${param.desc}</span>
-                        </div>
-                    `).join('')}
-                </div>
-                <div style="margin-top: 0.75rem; font-size: 0.8rem; color: var(--text-secondary); line-height: 1.4;">
-                    <strong>Note:</strong> ${formulaInfo.note}
-                </div>
-                <div style="margin-top: 0.75rem; font-size: 0.8rem; color: var(--text-secondary);">
-                    <strong>Models:</strong> ${formulaInfo.models}
-                </div>
-            </div>
-        </div>
-    `;
-}
-
-function hexToRgb(hex) {
-    const result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
-    return result ? `${parseInt(result[1], 16)}, ${parseInt(result[2], 16)}, ${parseInt(result[3], 16)}` : '59, 130, 246';
+    return [
+        '<div class="formula-card">',
+        '    <div class="formula-header"><span>' + formulaInfo.title + '</span></div>',
+        '    <div class="formula-content">',
+        '        <div class="formula-main">' + getI18nText('std.lead.' + archKey) + '</div>',
+        '        <div class="formula-meta-pills">' + pills.join('') + '</div>',
+        '        <div class="table-scroll"><table class="reference-table">',
+        '            <thead><tr><th>' + getI18nText('formula.colMetric') + '</th><th>' + getI18nText('formula.colFormula') + '</th><th>' + getI18nText('formula.colSize') + '</th></tr></thead>',
+        '            <tbody>' + rows.join('') + '</tbody>',
+        '        </table></div>',
+        '    </div>',
+        '</div>'
+    ].join('');
 }
 
 function updateFormulaReference(config) {
@@ -231,7 +237,7 @@ function updateFormulaReference(config) {
         container.innerHTML = `
             <div class="text-center" style="padding: 2rem;">
                 <div style="font-size: 3rem; margin-bottom: 1rem;">📊</div>
-                <div class="subtitle" style="color: var(--text-secondary);">' + getI18nText('empty.formula') + '</div>
+                <div class="subtitle" style="color: var(--text-secondary);">${getI18nText('empty.formula')}</div>
             </div>
         `;
         return;
@@ -242,42 +248,7 @@ function updateFormulaReference(config) {
     modelArch.num_attention_heads = config.num_attention_heads;
 
     const formulaInfo = getFormulaInfo(modelArch);
-    container.innerHTML = generateFormulaCard(formulaInfo);
-}
-
-// ============================================================
-// Configuration Tab Switching
-// ============================================================
-
-function switchConfigTab(tab) {
-    currentConfigTab = tab;
-
-    // Update tab buttons
-    document.querySelectorAll('.model-type-option').forEach(item => {
-        item.classList.remove('active');
-    });
-    document.getElementById('config-tab-' + tab).classList.add('active');
-
-    // Update tab content
-    document.querySelectorAll('.config-tab-content').forEach(content => {
-        content.classList.remove('active');
-    });
-    document.getElementById('config-content-' + tab).classList.add('active');
-
-    clearResults();
-
-    if (tab === 'standard') {
-        const presetSelect = document.getElementById('preset-model-select');
-        if (presetSelect && presetSelect.value && modelConfigs[presetSelect.value]) {
-            updateFormulaReference(modelConfigs[presetSelect.value]);
-        } else {
-            updateFormulaReference(null);
-        }
-    } else if (tab === 'hybrid') {
-        const hybridSelect = document.getElementById('preset-model-select');
-        updateHybridInputsVisibility();
-        updateHybridFormulaReference(hybridSelect ? hybridSelect.value : 'deepseek-ai/DeepSeek-V4-Pro');
-    }
+    container.innerHTML = generateFormulaCard(formulaInfo, config, modelArch);
 }
 
 // ============================================================
@@ -331,37 +302,6 @@ window.onload = function() {
     initializeEventListeners();
     initializePlatformControls();
 };
-
-// ============================================================
-// Model Source Management
-// ============================================================
-
-function setModelSource(source) {
-    currentModelSource = source;
-
-    const presetOption = document.getElementById('preset-option');
-    const customOption = document.getElementById('custom-option');
-
-    presetOption.classList.remove('active');
-    customOption.classList.remove('active');
-
-    document.getElementById('preset-model-section').classList.add('hidden');
-    document.getElementById('custom-model-section').classList.add('hidden');
-
-    if (source === 'custom') {
-        customOption.classList.add('active');
-        document.getElementById('custom-model-section').classList.remove('hidden');
-        updateFormulaReference(null);
-    } else {
-        presetOption.classList.add('active');
-        document.getElementById('preset-model-section').classList.remove('hidden');
-        populateModelDropdown();
-        const presetSelect = document.getElementById('preset-model-select');
-        if (presetSelect && presetSelect.value && modelConfigs[presetSelect.value]) {
-            updateFormulaReference(modelConfigs[presetSelect.value]);
-        }
-    }
-}
 
 // ============================================================
 // Model Configuration Loading
@@ -517,9 +457,84 @@ function onModelFamilyChange() {
 function onModelSelect() {
     updateModelInputsVisibility();
     updateCurrentFormulaReference();
+    updateResultsArchBadge(getSelectedConfig());
     translateDynamicContent();
     // Recalculate immediately after the user picks a model (or model family).
     if (getSelectedConfig()) calculateCurrentModel();
+}
+
+function setTokenPreset(tokens) {
+    const input = document.getElementById('token-input');
+    if (input) input.value = String(tokens);
+    syncTokenPresetChips();
+    calculateCurrentModel();
+}
+
+function syncTokenPresetChips() {
+    const input = document.getElementById('token-input');
+    const current = input ? parseInt(input.value, 10) : NaN;
+    document.querySelectorAll('.token-chip').forEach(function(btn) {
+        const val = parseInt(btn.getAttribute('data-tokens'), 10);
+        btn.classList.toggle('active', val === current);
+    });
+}
+
+function updateResultsArchBadge(config) {
+    const badge = document.getElementById('results-arch-badge');
+    if (!badge) return;
+    if (!config) { badge.classList.add('hidden'); badge.textContent = ''; return; }
+    const typeLabel = getI18nText(getModelTypeKey(config));
+    const parts = [typeLabel];
+    if (config.is_dsv41) {
+        parts[0] = 'DSv4.1';
+        if (getPlatform().isAscend) parts.push(getI18nText('badge.swaReplay'));
+    } else if (config.is_dsv4) {
+        parts[0] = 'DSv4';
+    } else if (config.is_linear_hybrid) {
+        parts[0] = config.is_mla ? 'MLA + Linear' : (config.is_qwen4_exp ? 'GQA + QSA' : 'GQA + Linear');
+    }
+    parts.push(tpAffectsKvCache(config) ? getI18nText('badge.tpSharded') : getI18nText('badge.tpShared'));
+    badge.textContent = parts.join(' · ');
+    badge.classList.remove('hidden');
+}
+
+function buildKpiStripHtml(items) {
+    if (!items || !items.length) return '';
+    return '<div class="kpi-strip">' + items.map(function(it) {
+        return '<div class="kpi-card">' +
+            '<div class="kpi-label">' + it.label + '</div>' +
+            '<div class="kpi-value">' + it.value + '</div>' +
+            (it.sub ? '<div class="kpi-sub">' + it.sub + '</div>' : '') +
+            '</div>';
+    }).join('') + '</div>';
+}
+
+function buildBreakdownBarHtml(segments) {
+    const valid = (segments || []).filter(function(s) { return s && s.bytes > 0; });
+    if (valid.length < 2) return '';
+    const total = valid.reduce(function(sum, s) { return sum + s.bytes; }, 0);
+    if (total <= 0) return '';
+    const bar = valid.map(function(s) {
+        const pct = Math.max(0.5, (s.bytes / total) * 100);
+        return '<div class="breakdown-seg" style="width:' + pct.toFixed(2) + '%;background:' + s.color + ';" title="' + s.label + ': ' + formatBytes(s.bytes) + '"></div>';
+    }).join('');
+    const legend = valid.map(function(s) {
+        const pct = ((s.bytes / total) * 100).toFixed(1);
+        return '<span class="breakdown-item"><span class="breakdown-dot" style="background:' + s.color + ';"></span>' + s.label + ' ' + pct + '% (' + formatBytes(s.bytes) + ')</span>';
+    }).join('');
+    return '<div class="breakdown-wrap"><div class="breakdown-bar">' + bar + '</div><div class="breakdown-legend">' + legend + '</div></div>';
+}
+
+function scheduleRecalculate(immediate, mode) {
+    if (recalcTimer) { clearTimeout(recalcTimer); recalcTimer = null; }
+    const run = function() {
+        const targetMode = mode || lastCalcMode;
+        if (!getSelectedConfig()) return;
+        if (targetMode === 'maxTokens') calculateCurrentMaxTokens();
+        else calculateCurrentModel();
+    };
+    if (immediate) run();
+    else recalcTimer = setTimeout(run, 150);
 }
 
 function getPlatform() {
@@ -563,6 +578,8 @@ function onPlatformChange() {
     updatePlatformHint();
     updateModelInputsVisibility();
     updateCurrentFormulaReference();
+    updateResultsArchBadge(getSelectedConfig());
+    scheduleRecalculate(true);
 }
 
 function onStandardPlatformChange() { onPlatformChange(); }
@@ -656,13 +673,17 @@ function updateCurrentFormulaReference() {
 function onHybridModelSelect() { onModelSelect(); }
 
 function calculateCurrentModel() {
+    lastCalcMode = 'kv';
     const config = getSelectedConfig();
+    updateResultsArchBadge(config);
     if (isHybridConfig(config)) calculateHybrid();
     else calculateKVCache();
 }
 
 function calculateCurrentMaxTokens() {
+    lastCalcMode = 'maxTokens';
     const config = getSelectedConfig();
+    updateResultsArchBadge(config);
     if (isHybridConfig(config)) calculateHybridMaxTokens();
     else calculateMaxTokens();
 }
@@ -694,14 +715,26 @@ function updateHybridFormulaReference(modelName) {
             '<div class="formula-card">',
             '    <div class="formula-header">' + headerLabel + '</div>',
             '    <div class="formula-content">',
-            '        <div class="formula-main">block_data_size = ' + (isGLM ? 'main_slots × main_page + num_full × small_page (two page families)' : 'num_tensors × page_size') + '<br>UCM dump = (fa_blocks × fa_tp_factor + mamba_blocks × TP) × block_data_size</div>',
-            '        <div class="notice-box"><strong>Platform:</strong> ' + platform.label + '. Hybrid alignment kernel = <strong>' + kernel + '</strong> on this platform (CUDA GQA uses 16; vLLM-Ascend reports [128]).</div>',
-            '        <div class="formula-code">block_size = ' + p.blockSizeFormula + '<br>page_size = ' + p.pageSizeFormula + '<br>block_data_size = ' + p.blockDataSizeFormula + '</div>',
+            '        <div class="formula-main">' + getI18nText('lh.lead') + '</div>',
+            '        <div class="formula-meta-pills">',
+            '            <span class="formula-meta-pill">' + getI18nText('dsv4.pillPlatform') + ': <strong>' + platform.short + '</strong></span>',
+            '            <span class="formula-meta-pill">' + getI18nText('lh.pillKernel') + ': <strong>' + kernel + '</strong></span>',
+            '            <span class="formula-meta-pill">' + getI18nText('lh.pillFaType') + ': <strong>' + (isMLA ? 'MLA (×1)' : 'GQA (×TP)') + '</strong></span>',
+            '            <span class="formula-meta-pill">' + getI18nText('lh.pillMambaGroups') + ': <strong>' + p.numMambaGroups + '</strong></span>',
+            '        </div>',
+            '        <div class="table-scroll"><table class="reference-table">',
+            '            <thead><tr><th>' + getI18nText('formula.colMetric') + '</th><th>' + getI18nText('formula.colFormula') + '</th><th>' + getI18nText('formula.colSize') + '</th></tr></thead>',
+            '            <tbody>',
+            '                <tr><th>' + getI18nText('lh.metricMambaState') + '</th><td class="formula-cell">ssm ' + p.ssmSize.toLocaleString() + ' B + conv ' + p.convSize.toLocaleString() + ' B</td><td class="num-cell">' + p.mambaTotal.toLocaleString() + ' B (' + formatBytes(p.mambaTotal) + ')</td></tr>',
+            '                <tr><th>' + getI18nText('lh.metricBlockSize') + '</th><td class="formula-cell">' + p.blockSizeFormula + '</td><td class="num-cell">' + p.blockSize.toLocaleString() + ' ' + getI18nText('kpi.tokensUnit') + '</td></tr>',
+            '                <tr><th>' + getI18nText('lh.metricPageSize') + '</th><td class="formula-cell">' + p.pageSizeFormula + '</td><td class="num-cell">' + p.pageSize.toLocaleString() + ' B (' + formatBytes(p.pageSize) + ')</td></tr>',
+            '                <tr><th>' + getI18nText('lh.metricBlockData') + '</th><td class="formula-cell">' + p.blockDataSizeFormula + '</td><td class="num-cell">' + p.blockDataSize.toLocaleString() + ' B (' + formatBytes(p.blockDataSize) + ')</td></tr>',
+            '            </tbody>',
+            '        </table></div>',
             '        <ul class="mini-list">',
-            '            <li>fa_blocks = batch × floor(seq_len / block_size); mamba_blocks = batch × num_chunks × num_mamba_groups</li>',
-            '            <li>FA TP factor: ' + (isMLA ? 'MLA latent rank-shared → UCM stores once (×1)' : 'GQA KV head-sharded → every TP rank stored (×TP)') + '; Mamba state is head-sharded → ×TP</li>',
-            '            <li>Chunked prefill controls state dumps: num_chunks = ceil(seq_len / (floor(chunk_prefill / block_size) × block_size))</li>',
-            '            <li>Models: Qwen3.5/3.6/3.8, Qwen3-Next, Qwen4, Kimi-K3, GLM-5.3-Flash</li>',
+            '            <li>' + getI18nText('lh.noteBlocks') + '</li>',
+            '            <li>' + getI18nText(isMLA ? 'lh.noteTpMla' : 'lh.noteTpGqa') + '</li>',
+            '            <li>' + getI18nText('lh.noteChunk') + '</li>',
             '        </ul>',
             '    </div>',
             '</div>'
@@ -723,21 +756,34 @@ function updateHybridFormulaReference(modelName) {
             container.innerHTML = '<div class="warning-box"><strong>Unsupported combination:</strong> ' + e.message + '</div>';
             return;
         }
-        const pageInfo = p.pagePads
-            ? '<li>DSV4 page table (' + p.pageTableKey + '): layout [' + p.pageLayout.join(', ') + '], page padding ' + p.pagePads[0].toLocaleString() + ' / ' + p.pagePads[1].toLocaleString() + ' B</li>'
+        const pagePill = p.pagePads
+            ? '<span class="formula-meta-pill">' + getI18nText('dsv4.pillPageTable') + ' (' + p.pageTableKey + '): <strong>[' + p.pageLayout.join(', ') + ']</strong> · ' + p.pagePads[0].toLocaleString() + ' / ' + p.pagePads[1].toLocaleString() + ' B</span>'
             : '';
         const html = [
             '<div class="formula-card">',
             '    <div class="formula-header">DeepSeek V4 (MLA + SWA + Compressor)</div>',
             '    <div class="formula-content">',
-            '        <div class="formula-main">HBM per block_id ≠ UCM dump per hash block — computed separately.</div>',
-            '        <div class="notice-box"><strong>Platform:</strong> ' + platform.label + ' · effective KV dtype: <strong>' + p.kvDtype + '</strong> · rows main/SWA/indexer = ' + p.rows.main + '/' + p.rows.swa + '/' + p.rows.indexer + ' B.</div>',
-            '        <div class="formula-code">hash_block_size = ' + p.hashBlockSize + ' tokens<br>HBM = ' + p.hbmFormula + ' = ' + p.hbmBlockDataSize.toLocaleString() + ' B<br>FA = round_up(' + p.faFormula + ', 4096) = ' + p.faFile.toLocaleString() + ' B<br>WA = round_up(' + p.waFormula + ', 4096) = ' + p.waFile.toLocaleString() + ' B</div>',
+            '        <div class="formula-main">' + getI18nText('dsv4.formulaLead') + '</div>',
+            '        <div class="formula-meta-pills">',
+            '            <span class="formula-meta-pill">' + getI18nText('dsv4.pillPlatform') + ': <strong>' + platform.short + '</strong></span>',
+            '            <span class="formula-meta-pill">' + getI18nText('dsv4.pillDtype') + ': <strong>' + p.kvDtype + '</strong></span>',
+            '            <span class="formula-meta-pill">' + getI18nText('dsv4.pillRows') + ': <strong>' + p.rows.main + ' / ' + p.rows.swa + ' / ' + p.rows.indexer + ' B</strong></span>',
+            '            <span class="formula-meta-pill">' + getI18nText('dsv4.pillHashBs') + ': <strong>' + p.hashBlockSize + ' ' + getI18nText('kpi.tokensUnit') + '</strong></span>',
+            pagePill,
+            '        </div>',
+            '        <div class="table-scroll"><table class="reference-table">',
+            '            <thead><tr><th>' + getI18nText('formula.colMetric') + '</th><th>' + getI18nText('formula.colFormula') + '</th><th>' + getI18nText('formula.colSize') + '</th></tr></thead>',
+            '            <tbody>',
+            '                <tr><th>' + getI18nText('dsv4.metricHbm') + '</th><td class="formula-cell">' + p.hbmFormula + '</td><td class="num-cell">' + p.hbmBlockDataSize.toLocaleString() + ' B (' + formatBytes(p.hbmBlockDataSize) + ')</td></tr>',
+            '                <tr><th>' + getI18nText('dsv4.metricFa') + '</th><td class="formula-cell">round_up(' + p.faFormula + ', 4096)</td><td class="num-cell">' + p.faFile.toLocaleString() + ' B (' + formatBytes(p.faFile) + ')</td></tr>',
+            '                <tr><th>' + getI18nText('dsv4.metricWa') + '</th><td class="formula-cell">round_up(' + p.waFormula + ', 4096)</td><td class="num-cell">' + p.waFile.toLocaleString() + ' B (' + formatBytes(p.waFile) + ')</td></tr>',
+            '                <tr><th>' + getI18nText('dsv4.metricTotal') + '</th><td class="formula-cell">FA + WA</td><td class="num-cell">' + (p.faFile + p.waFile).toLocaleString() + ' B (' + formatBytes(p.faFile + p.waFile) + ')</td></tr>',
+            '            </tbody>',
+            '        </table></div>',
             '        <ul class="mini-list">',
-            pageInfo,
-            '            <li>TP: FA and WA are partitioned across TP ranks → UCM stores each hash block once (×1).</li>',
-            '            <li>DeepSeek V4 Pro: 30 C4A + 31 C128A; Flash: 21 C4A + 20 C128A + 2 SWA-only.</li>',
-            '            <li>A2/A3 vs A5 use different DSV4 page tables and supported dtypes. See platform notes below.</li>',
+            '            <li>' + getI18nText('dsv4.noteTp') + '</li>',
+            '            <li>' + getI18nText('dsv4.noteArch') + '</li>',
+            '            <li>' + getI18nText('dsv4.notePlatform') + '</li>',
             '        </ul>',
             '    </div>',
             '</div>'
@@ -769,12 +815,17 @@ function updateHybridFormulaReference(modelName) {
                 '    <div class="formula-header">' + getI18nText('dsv41.formulaTitle') + '</div>',
                 '    <div class="formula-content">',
                 '        <div class="formula-main">' + getI18nText('dsv41.pageFormulaMain') + '</div>',
-                '        <div class="notice-box"><strong>' + getI18nText('dsv41.platformLabel') + ':</strong> ' + platform.label + ' · ' + getI18nText('dsv41.effectiveDtype') + ': <strong>' + p.kvDtype + '</strong> · ' + getI18nText('dsv41.blockSizeLabel') + ': <strong>' + p.blockSize + '</strong> · ' + getI18nText('dsv41.rowsLabel') + ': ' + p.kvEntryBytes + '/' + (p.swaPageBytes / p.blockSize) + '/' + p.indexerEntryBytes + ' B.</div>',
+                '        <div class="formula-meta-pills">',
+                '            <span class="formula-meta-pill">' + getI18nText('dsv41.platformLabel') + ': <strong>' + platform.short + '</strong></span>',
+                '            <span class="formula-meta-pill">' + getI18nText('dsv41.effectiveDtype') + ': <strong>' + p.kvDtype + '</strong></span>',
+                '            <span class="formula-meta-pill">' + getI18nText('dsv41.blockSizeLabel') + ': <strong>' + p.blockSize + '</strong></span>',
+                '            <span class="formula-meta-pill">' + getI18nText('dsv41.rowsLabel') + ': <strong>' + p.kvEntryBytes + ' / ' + (p.swaPageBytes / p.blockSize) + ' / ' + p.indexerEntryBytes + ' B</strong></span>',
+                '        </div>',
                 '        <div class="table-scroll"><table class="reference-table">',
                 '            <thead><tr><th>' + getI18nText('dsv41.slotTable.source') + '</th><th>' + getI18nText('dsv41.slotTable.ratio') + '</th><th>' + getI18nText('dsv41.slotTable.longIndex') + '</th><th>' + getI18nText('dsv41.slotTable.swaPage') + '</th><th>' + getI18nText('dsv41.slotTable.statePage') + '</th><th>' + getI18nText('dsv41.slotTable.page') + '</th></tr></thead>',
                 '            <tbody>' + slotRowsHtml + '</tbody>',
                 '        </table></div>',
-                '        <div class="formula-code">pool/block = ' + p.sources.map(function(s) { return s.capacityBytes.toLocaleString(); }).join(' + ') + ' = ' + p.poolBytesPerBlock.toLocaleString() + ' B<br>HBM = floor(' + p.tokens.toLocaleString() + '/' + p.blockSize + ') × ' + p.poolBytesPerBlock.toLocaleString() + ' = ' + p.hashBlocks.toLocaleString() + ' × ' + p.poolBytesPerBlock.toLocaleString() + ' = ' + p.hbmOccupancyBytes.toLocaleString() + ' B<br>' + getI18nText('dsv41.replayShort') + '</div>',
+                '        <div class="formula-code">pool/block = ' + p.sources.map(function(s) { return s.capacityBytes.toLocaleString(); }).join(' + ') + ' = ' + p.poolBytesPerBlock.toLocaleString() + ' B' + (p.faBytesPerBlock !== p.poolBytesPerBlock ? '<br>UCM FA/block = round_up(' + p.poolBytesPerBlock.toLocaleString() + ', 4096) = ' + p.faBytesPerBlock.toLocaleString() + ' B' : '') + '<br>HBM = floor(' + p.tokens.toLocaleString() + '/' + p.blockSize + ') × ' + p.poolBytesPerBlock.toLocaleString() + ' = ' + p.hashBlocks.toLocaleString() + ' × ' + p.poolBytesPerBlock.toLocaleString() + ' = ' + p.hbmOccupancyBytes.toLocaleString() + ' B<br>' + getI18nText('dsv41.replayShort') + '</div>',
                 '        <ul class="mini-list">',
                 '            <li>' + getI18nText('dsv41.pageNote') + '</li>',
                 '            <li>' + getI18nText('dsv41.tpNote') + '</li>',
@@ -790,7 +841,11 @@ function updateHybridFormulaReference(modelName) {
             '    <div class="formula-header">' + getI18nText('dsv41.formulaTitle') + '</div>',
             '    <div class="formula-content">',
             '        <div class="formula-main">' + getI18nText('dsv41.formulaMain') + '</div>',
-            '        <div class="notice-box"><strong>Platform:</strong> ' + platform.label + ' · effective KV dtype: <strong>' + p.kvDtype + '</strong> · rows KV/indexer = ' + p.kvEntryBytes + ' / ' + p.indexerEntryBytes + ' B.</div>',
+            '        <div class="formula-meta-pills">',
+            '            <span class="formula-meta-pill">' + getI18nText('dsv41.platformLabel') + ': <strong>' + platform.short + '</strong></span>',
+            '            <span class="formula-meta-pill">' + getI18nText('dsv41.effectiveDtype') + ': <strong>' + p.kvDtype + '</strong></span>',
+            '            <span class="formula-meta-pill">' + getI18nText('dsv41.kvEntry') + ' / ' + getI18nText('dsv41.idxEntry') + ': <strong>' + p.kvEntryBytes + ' / ' + p.indexerEntryBytes + ' B</strong></span>',
+            '        </div>',
             '        <div class="formula-code">entries = ' + p.ratio2Sources + ' × floor(' + p.tokens + '/2) + ' + p.ratio1Sources + ' × ' + p.tokens + ' = ' + p.entries.toLocaleString() + '<br>bytes/seq = ' + p.entries.toLocaleString() + ' × (' + p.kvEntryBytes + ' + ' + p.indexerEntryBytes + ') = ' + p.bytesPerSequence.toLocaleString() + ' B<br>bytes/token = ' + p.bytesPerToken.toFixed(2) + ' B</div>',
             '        <ul class="mini-list">',
             '            <li>' + getI18nText('dsv41.cudaNote') + '</li>',
@@ -899,55 +954,19 @@ async function calculateKVCache() {
     }
 
     try {
-        if (currentModelSource === 'preset') {
-            const presetSelect = document.getElementById('preset-model-select');
-            modelName = presetSelect.value;
-            if (!modelName || !modelConfigs[modelName]) {
-                displayError('Model Not Found', 'The selected preset model configuration is not available.');
-                hasError = true;
-                throw new Error('Model not found');
-            }
-            config = modelConfigs[modelName];
-        } else {
-            const modelUrlInput = document.getElementById('model-url');
-            const modelUrl = modelUrlInput.value.trim();
-            if (!modelUrl) {
-                displayError('Invalid URL', 'Please enter a model URL.');
-                modelUrlInput.focus();
-                hasError = true;
-                throw new Error('Invalid model URL');
-            }
-
-            try {
-                new URL(modelUrl);
-            } catch (urlError) {
-                displayError('Invalid URL', 'The URL format is invalid.');
-                modelUrlInput.focus();
-                hasError = true;
-                throw new Error('Invalid URL');
-            }
-
-            try {
-                config = await fetchModelConfigFromUrl(modelUrl);
-                modelName = config._modelName || modelUrl;
-            } catch (fetchError) {
-                displayError('Fetch Failed', fetchError.message || 'Failed to fetch model configuration.');
-                hasError = true;
-                throw fetchError;
-            }
+        const presetSelect = document.getElementById('preset-model-select');
+        modelName = presetSelect.value;
+        if (!modelName || !modelConfigs[modelName]) {
+            displayError('Model Not Found', 'The selected preset model configuration is not available.');
+            hasError = true;
+            throw new Error('Model not found');
         }
+        config = modelConfigs[modelName];
 
         if (!config || !config.num_attention_heads || !config.num_hidden_layers || (!config.hidden_size && !config.head_dim)) {
             displayError('Invalid Configuration', 'The model configuration is incomplete.');
             hasError = true;
             throw new Error('Incomplete model configuration');
-        }
-
-        // Check if it's a hybrid model from Custom Model input
-        const modelArch = detectArchitectureType(config);
-        if (modelArch.isHybridModel && currentModelSource === 'custom') {
-            showToast('warning', 'Hybrid Model Warning',
-                'This appears to be a Hybrid model (e.g., DeepSeek V4, Qwen Hybrid). The calculation result may not be accurate. For Hybrid models, please use the Hybrid Models tab.');
         }
 
         const result = performCalculation(config, tokens, dtype, modelName);
@@ -1051,15 +1070,9 @@ async function calculateMaxTokens() {
     }
 
     try {
-        if (currentModelSource === 'preset') {
-            const presetSelect = document.getElementById('preset-model-select');
-            modelName = presetSelect.value;
-            config = modelConfigs[modelName];
-        } else {
-            const modelUrl = document.getElementById('model-url').value.trim();
-            config = await fetchModelConfigFromUrl(modelUrl);
-            modelName = config._modelName || modelUrl;
-        }
+        const presetSelect = document.getElementById('preset-model-select');
+        modelName = presetSelect.value;
+        config = modelConfigs[modelName];
 
         const result = calculateMaxTokensForMemory(config, gpuMemoryGiB, dtype, modelName);
         displayMaxTokensResults(result);
@@ -1181,133 +1194,7 @@ function reachableHashCount(tokens, lbs, sw, alignment) {
 //        fa_blocks / mamba_blocks / num_mamba_groups are unaffected (MTP reuses
 //        the FA group's block ids).
 function deriveLinearHybridParams(config, tp, isAscend, mtp) {
-    const dtypeSizes = { 'float32': 4, 'float16': 2, 'bfloat16': 2, 'int8': 1 };
-    const modelDtype = config.dtype || 'bfloat16';
-    const modelDtypeSize = dtypeSizes[modelDtype] || 2;
-    const ssmDtype = config.mamba_ssm_dtype || modelDtype;
-    const ssmDtypeSize = dtypeSizes[ssmDtype] || 4;
-    const isMLA = !!config.is_mla;
-    const isGLM = !!config.is_glm5next;
-
-    // Layer partitioning (1 full-attn group + N mamba-align groups).
-    // MTP adds one full-attn layer → group_size grows by 1 (for Qwen3.8 where
-    // num_linear = 3×num_full, group_size = num_full + (mtp?1:0)).
-    const numFull = config.num_full_attn_layers;
-    const numLinear = config.num_linear_layers;
-    const numFullEff = numFull + (mtp ? 1 : 0);
-    const groupSize = Math.min(numFullEff, numLinear);
-
-    // GDN state sizes (per rank; conv/ssm are head-sharded → divided by TP)
-    const linKeyHeads = config.linear_num_key_heads;
-    const linValueHeads = config.linear_num_value_heads;
-    const linKeyDim = config.linear_key_head_dim;
-    const linValueDim = config.linear_value_head_dim;
-    const convKernel = config.linear_conv_kernel_dim;
-
-    const valueHeadsPerRank = linValueHeads / tp;
-    const ssmSize = valueHeadsPerRank * linValueDim * linKeyDim * ssmDtypeSize;
-    const convDim = linKeyDim * linKeyHeads * 2 + linValueDim * linValueHeads; // ×2 = GDN double key
-    const convDimPerRank = convDim / tp;
-    const convSize = (convKernel - 1) * convDimPerRank * modelDtypeSize;
-    const mambaTotal = convSize + ssmSize;
-
-    // Full-attention per-token size:
-    //   GQA: K+V = 2 × head_dim × (kv_heads/TP) × dtype (head-sharded)
-    //   MLA: latent = (kv_lora_rank + qk_rope_head_dim) × 1 × dtype (num_kv_heads=1, rank-shared, NOT /TP)
-    //   GLM-5.3-Flash: pure nope latent (qk_rope_head_dim = 0) → 512 × 2 = 1024 B/token
-    let attnTokenPerPageToken, faArchLabel, faPerTokenFormula;
-    if (isMLA) {
-        const kvLora = config.kv_lora_rank;
-        const qkRope = config.qk_rope_head_dim;
-        attnTokenPerPageToken = (kvLora + qkRope) * 1 * modelDtypeSize;
-        faArchLabel = 'MLA (latent, rank-shared)';
-        faPerTokenFormula = `(${kvLora} + ${qkRope}) × 1 × ${modelDtypeSize} = ${attnTokenPerPageToken} B/token`;
-    } else {
-        const headDim = config.head_dim;
-        // vLLM divides GQA KV heads by TP and replicates when there are
-        // fewer KV heads than TP ranks (max(1, kv_heads // tp),
-        // ModelConfig.get_num_kv_heads) — each rank then stores one head.
-        const kvHeadsPerRank = Math.max(1, Math.floor(config.num_key_value_heads / tp));
-        attnTokenPerPageToken = 2 * headDim * kvHeadsPerRank * modelDtypeSize;
-        faArchLabel = 'GQA (K+V, head-sharded)';
-        faPerTokenFormula = `2 × ${headDim} × max(1, ⌊${config.num_key_value_heads}/${tp}⌋) × ${modelDtypeSize} = ${attnTokenPerPageToken} B/token`;
-        if (config.is_qwen4_exp) {
-            const qsa = (config.num_full_attn_layers || 0) * (config.indexer_kv_heads || 1)
-                * (config.indexer_head_dim || 0) * 2 / (config.indexer_compress_ratio || 4);
-            attnTokenPerPageToken += qsa;
-            faPerTokenFormula += ` + QSA indexer ${qsa} B/token (BF16, compressed by ${config.indexer_compress_ratio || 4})`;
-        }
-    }
-
-    // Padded hybrid pages: the alignment kernel is the attention backend
-    // granularity. vLLM CUDA GQA uses 16; vLLM-Ascend reports [128] for
-    // attention/MLA kernels, so the derived block size can differ by platform:
-    //   block_size = kernel × ⌈mamba_total / (kernel × attn_token)⌉
-    //   page_size  = block_size × attn_token   (conv+ssm padded INSIDE the page)
-    // The kernel is the attention type's native block granularity, not a
-    // platform property (verified against vLLM 0.30 layouts):
-    //   GQA hybrid (Qwen3.8-27B): CUDA 16 → 784; Ascend 128 → 896
-    //   MLA hybrid (Kimi-K3):     128 → 5,760 = 128 × ⌈6,512,640 / 147,456⌉
-    //   MLA hybrid (GLM-5.3):     128 → 4,352 = 128 × ⌈4,341,760 / 131,072⌉
-    const KERNEL = Core.resolveLinearHybridKernel(isMLA, isAscend);
-    const ratio = cdiv(mambaTotal, KERNEL * attnTokenPerPageToken);
-    const blockSize = KERNEL * ratio;
-    const pageSize = blockSize * attnTokenPerPageToken;
-    const blockSizeFormula = `${KERNEL} × ⌈${mambaTotal.toLocaleString()} / (${KERNEL} × ${attnTokenPerPageToken})⌉ = ${KERNEL} × ${ratio} = ${blockSize}`;
-    const pageSizeFormula = `${blockSize} × ${attnTokenPerPageToken} = ${pageSize.toLocaleString()} B (mamba ${mambaTotal.toLocaleString()} B padded inside)`;
-
-    let numTensors, numMambaGroups, blockDataSize, blockDataSizeFormula, archLabel;
-    if (isGLM) {
-        // GLM-5.3-Flash: one block id spans TWO physical page families.
-        // Main slots (MLA latent / KDA state aliasing one page each):
-        //   CUDA: per-layer descriptors, mamba round-robin into cdiv(34,11)=4
-        //         groups (9/9/8/8) → main slots = num_full_attn_layers (11)
-        //   Ascend: per-slot descriptors, mamba run-stride into 3 groups
-        //         (12/11/11) → main slots = cdiv(num_linear, 3) (12)
-        // Small slots (one per MLA layer: indexer compressed K, with the
-        // request-local kpool tail ring padded inside — negligible):
-        //   entries/page = block_size / index_kpool (4352/4 = 1,088)
-        //   CUDA fp8:  index_head_dim × 1 B + 4 B fp32 scale = 132 B/entry
-        //   Ascend bf16 (unquantized): index_head_dim × 2 B = 256 B/entry
-        // MTP adds a DSA layer: one more main-slot consumer on CUDA
-        // (per-layer descriptors) and one more small page on both platforms.
-        // Ascend main slots are driven by the mamba grouping (cdiv(34,3)=12,
-        // unchanged by MTP).
-        const mainSlots = isAscend ? cdiv(numLinear, 3) : numFullEff;
-        const smallCount = numFullEff;
-        const entries = blockSize / config.index_kpool;
-        const entryBytes = isAscend
-            ? config.index_head_dim * 2
-            : config.index_head_dim * 1 + 4;
-        const smallPage = entries * entryBytes;
-        numTensors = mainSlots;
-        numMambaGroups = isAscend ? 3 : cdiv(numLinear, numFullEff);
-        blockDataSize = mainSlots * pageSize + smallCount * smallPage;
-        blockDataSizeFormula = `${mainSlots} main × ${pageSize.toLocaleString()} + ${smallCount} small × ${smallPage.toLocaleString()} = ${blockDataSize.toLocaleString()} B`;
-        archLabel = 'Linear-Attention Hybrid — GLM-5.3-Flash (MLA + KDA + indexer)';
-    } else {
-        numTensors = groupSize;
-        numMambaGroups = cdiv(numLinear, groupSize);
-        blockDataSize = numTensors * pageSize;
-        blockDataSizeFormula = `${numTensors} × ${pageSize.toLocaleString()} = ${blockDataSize.toLocaleString()} B`;
-        archLabel = isMLA
-            ? 'Linear-Attention Hybrid — MLA-based (Kimi-K3)'
-            : (config.is_qwen4_exp
-                ? 'Linear-Attention Hybrid — GQA + QSA (Qwen3.8-Flash-Next / Qwen4)'
-                : 'Linear-Attention Hybrid — GQA-based');
-        if (mtp) archLabel += ' + MTP';
-    }
-
-    return {
-        isMLA, mtp, modelDtype, modelDtypeSize, ssmDtype, ssmDtypeSize,
-        numFull, numLinear, numTensors, numMambaGroups,
-        linKeyHeads, linValueHeads, linKeyDim, linValueDim,
-        ssmSize, convSize, mambaTotal,
-        attnTokenPerPageToken, faArchLabel, faPerTokenFormula,
-        blockSize, pageSize, blockDataSize, blockSizeFormula, pageSizeFormula,
-        blockDataSizeFormula,
-        archLabel
-    };
+    return Core.deriveLinearHybridParams(config, tp, isAscend, mtp);
 }
 
 // One card when HBM (single-card) and UCM dump totals are identical; otherwise two cards.
@@ -1396,9 +1283,21 @@ function calculateLinearHybrid() {
         mergedLabel: 'KV Cache Occupancy (HBM = UCM, ' + (batchSize > 1 ? batchSize + ' reqs' : '1 req') + ')',
         mergedDetail: totalHashBlocks.toLocaleString() + ' hash blocks × ' + p.blockDataSize.toLocaleString() + ' B = ' + formatBytes(hbmOccupancyBytes)
     });
+    const bytesPerTokHbm = tokens > 0 ? (hbmOccupancyBytes / batchSize / tokens) : 0;
+    const kpiStrip = buildKpiStripHtml([
+        { label: getI18nText('kpi.bytesPerToken'), value: formatBytes(Math.round(bytesPerTokHbm)) },
+        { label: getI18nText('kpi.blockSize'), value: p.blockSize.toLocaleString() + ' ' + getI18nText('kpi.tokensUnit') },
+        { label: getI18nText('kpi.blocksPerReq'), value: hashBlocksPerReq.toLocaleString(), sub: 'FA ' + faHashPerReq + ' + Mamba ' + mambaHashPerReq }
+    ]);
+    const breakdownBar = buildBreakdownBarHtml([
+        { label: 'FA', bytes: faBlocks * p.blockDataSize * faTpFactor, color: 'var(--accent-primary)' },
+        { label: 'Mamba', bytes: mambaBlocks * p.blockDataSize * mambaTpFactor, color: '#f59e0b' }
+    ]);
     const resultsContainer = document.getElementById('results-container');
     resultsContainer.innerHTML = `
         ${summaryCard}
+        ${kpiStrip}
+        ${breakdownBar}
 
         <!-- Sub-panel 1: Model Configuration -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
@@ -1432,34 +1331,7 @@ function calculateLinearHybrid() {
             </div>
         </div>
 
-        <!-- Sub-panel 2: Block Data Size (derived vLLM block_size + page) -->
-        <div class="formula-card" style="margin-bottom: 0.625rem;">
-            <div class="formula-header">
-                <span>📦</span>
-                <span>Block Data Size</span>
-            </div>
-            <div class="formula-content" style="font-size: 0.7rem;">
-                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.25rem; margin-bottom: 0.5rem;">
-                    <div style="color: var(--text-secondary);">vLLM block_size:</div>
-                    <div style="color: var(--text-primary); font-weight: 600;">${p.blockSize} tokens/block <span style="font-weight: 400; color: var(--text-secondary);">(derived, not user-set)</span></div>
-                    <div style="color: var(--text-secondary);">page_size:</div>
-                    <div style="color: var(--text-primary); font-weight: 500;">${p.pageSize.toLocaleString()} B</div>
-                    <div style="color: var(--text-secondary);">block_data_size:</div>
-                    <div style="color: var(--text-primary); font-weight: 600;">${p.blockDataSize.toLocaleString()} B = ${formatBytes(p.blockDataSize)}</div>
-                </div>
-                <div style="font-size: 0.68rem; color: var(--text-primary); background: var(--accent-soft); padding: 0.4rem; border-radius: 4px; margin-bottom: 0.3rem; font-family: monospace;">
-                    block_size = ${p.blockSizeFormula}<br>
-                    page_size = ${p.pageSizeFormula}<br>
-                    block_data_size = ${p.blockDataSizeFormula}
-                </div>
-                <div style="font-size: 0.68rem; color: var(--text-secondary); line-height: 1.4;">
-                    ssm_state (per rank) = ${p.ssmSize.toLocaleString()} B | conv_state (per rank) = ${p.convSize.toLocaleString()} B | mamba_total = ${p.mambaTotal.toLocaleString()} B<br>
-                    FA per-token (per rank) = ${p.faPerTokenFormula}
-                </div>
-            </div>
-        </div>
-
-        <!-- Sub-panel 3: KV Cache HBM Occupancy -->
+        <!-- Sub-panel 2: KV Cache HBM Occupancy -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
             <div class="formula-header">
                 <span>💾</span>
@@ -1500,7 +1372,7 @@ function calculateLinearHybrid() {
                     <div style="color: var(--text-secondary);">vLLM block_size:</div>
                     <div style="color: var(--text-primary); font-weight: 500;">${p.blockSize}</div>
                     <div style="color: var(--text-secondary);">FA blocks:</div>
-                    <div style="color: var(--text-primary); font-weight: 500;">${batchSize} × ⌈${tokens.toLocaleString()}/${p.blockSize}⌉ = ${faBlocks.toLocaleString()}</div>
+                    <div style="color: var(--text-primary); font-weight: 500;">${batchSize} × ⌊${tokens.toLocaleString()}/${p.blockSize}⌋ = ${faBlocks.toLocaleString()}</div>
                     <div style="color: var(--text-secondary);">Chunk prefill:</div>
                     <div style="color: var(--text-primary); font-weight: 500;">${chunkPrefill} → aligned ${actualChunk} → ${numChunks} chunks</div>
                     <div style="color: var(--text-secondary);">Mamba blocks:</div>
@@ -1711,7 +1583,7 @@ function calculateDSv4() {
     // both modes; WA differs:
     //   block-wise (default): WA dumped at every hash-block boundary
     //   chunk-wise:           WA dumped only at chunk-end boundaries (1 per chunk)
-    const numHashBlocks = cdiv(tokens, p.hashBlockSize);
+    const numHashBlocks = Math.floor(tokens / p.hashBlockSize);
     const totalHashBlocks = batchSize * numHashBlocks;
     // chunk aligned to hash_block_size (WA is dumped at hash-block boundaries)
     const actualChunk = Math.max(p.hashBlockSize,
@@ -1739,6 +1611,16 @@ function calculateDSv4() {
     const totalHBMHashBlocks = batchSize * hashBlocksPerReq;
     const hbmOccupancyBytes = totalHBMHashBlocks * p.hbmBlockDataSize;
 
+    const dsv4BytesPerTok = tokens > 0 ? (hbmOccupancyBytes / batchSize / tokens) : 0;
+    const dsv4KpiStrip = buildKpiStripHtml([
+        { label: getI18nText('kpi.bytesPerToken'), value: formatBytes(Math.round(dsv4BytesPerTok)) },
+        { label: getI18nText('kpi.blockSize'), value: p.hashBlockSize.toLocaleString() + ' ' + getI18nText('kpi.tokensUnit') },
+        { label: getI18nText('kpi.blocksPerReq'), value: hashBlocksPerReq.toLocaleString(), sub: 'UCM ' + numHashBlocks + ' hash blks' }
+    ]);
+    const dsv4Breakdown = buildBreakdownBarHtml([
+        { label: 'FA', bytes: totalHashBlocks * p.faFile, color: 'var(--accent-primary)' },
+        { label: 'WA (block-wise)', bytes: totalHashBlocks * p.waFile, color: '#f59e0b' }
+    ]);
     const resultsContainer = document.getElementById('results-container');
     resultsContainer.innerHTML = `
         <div class="result-display" style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-bottom: 1rem;">
@@ -1763,6 +1645,8 @@ function calculateDSv4() {
                 <div class="result-label" style="font-size: 0.8rem; color: var(--text-secondary);">KV Cache UCM Dump ${batchSize > 1 ? `(${batchSize} reqs)` : '(1 req)'} (TP ×1)</div>
             </div>
         </div>
+        ${dsv4KpiStrip}
+        ${dsv4Breakdown}
 
         <!-- Sub-panel 1: Model Configuration -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
@@ -1794,46 +1678,7 @@ function calculateDSv4() {
             </div>
         </div>
 
-        <!-- Sub-panel 2: HBM Block Data Size (per block_id) -->
-        <div class="formula-card" style="margin-bottom: 0.625rem;">
-            <div class="formula-header"><span>💽</span><span>HBM Block Data Size (per block_id)</span></div>
-            <div class="formula-content" style="font-size: 0.7rem;">
-                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.25rem; margin-bottom: 0.5rem;">
-                    <div style="color: var(--text-secondary);">Value:</div>
-                    <div style="color: var(--text-primary); font-weight: 600;">${p.hbmBlockDataSize.toLocaleString()} B = ${formatBytes(p.hbmBlockDataSize)}</div>
-                </div>
-                <div style="font-size: 0.68rem; color: var(--text-primary); background: var(--accent-soft); padding: 0.4rem; border-radius: 4px; margin-bottom: 0.3rem; font-family: monospace;">
-                    ${isAscend ? `Ascend: ${p.hbmFormula} = ${p.hbmBlockDataSize.toLocaleString()}` : `CUDA block_stride = ${p.hbmFormula} = ${p.hbmBlockDataSize.toLocaleString()}`}
-                </div>
-                <div style="font-size: 0.68rem; color: var(--text-secondary); line-height: 1.4;">
-                    One block_id's physical HBM footprint. HBM block count = single-card HBM ÷ this value.
-                </div>
-            </div>
-        </div>
-
-        <!-- Sub-panel 3: UCM Dump Block Data Size (per hash block) -->
-        <div class="formula-card" style="margin-bottom: 0.625rem;">
-            <div class="formula-header"><span>📦</span><span>UCM Dump Block Data Size (per hash block)</span></div>
-            <div class="formula-content" style="font-size: 0.7rem;">
-                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.25rem; margin-bottom: 0.5rem;">
-                    <div style="color: var(--text-secondary);">FA file_size:</div>
-                    <div style="color: var(--text-primary); font-weight: 600;">${p.faFile.toLocaleString()} B</div>
-                    <div style="color: var(--text-secondary);">WA file_size:</div>
-                    <div style="color: var(--text-primary); font-weight: 600;">${p.waFile.toLocaleString()} B</div>
-                    <div style="color: var(--text-secondary);">Total per hash block:</div>
-                    <div style="color: var(--text-primary); font-weight: 600;">${(p.faFile + p.waFile).toLocaleString()} B = ${formatBytes(p.faFile + p.waFile)}</div>
-                </div>
-                <div style="font-size: 0.68rem; color: var(--text-primary); background: var(--accent-soft); padding: 0.4rem; border-radius: 4px; margin-bottom: 0.3rem; font-family: monospace;">
-                    FA = round_up(${p.faFormula}, 4096) = ${p.faFile.toLocaleString()}<br>
-                    WA = round_up(${p.waFormula}, 4096) = ${p.waFile.toLocaleString()}
-                </div>
-                <div style="font-size: 0.68rem; color: var(--text-secondary); line-height: 1.4;">
-                    hash_block_size = ${p.hashBlockSize} tokens (Ascend: bs×4; CUDA: 256 fixed). FA = MLA indexer (C4/C128), WA = SWA + Compressor tail.
-                </div>
-            </div>
-        </div>
-
-        <!-- Sub-panel 4: KV Cache HBM Occupancy -->
+        <!-- Sub-panel 2: KV Cache HBM Occupancy -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
             <div class="formula-header"><span>💾</span><span>KV Cache HBM Occupancy (single card, after prefill)</span></div>
             <div class="formula-content" style="font-size: 0.7rem;">
@@ -1867,7 +1712,7 @@ function calculateDSv4() {
                     <div style="color: var(--text-secondary);">Batch size:</div>
                     <div style="color: var(--text-primary); font-weight: 500;">${batchSize}</div>
                     <div style="color: var(--text-secondary);">hash blocks / request:</div>
-                    <div style="color: var(--text-primary); font-weight: 500;">⌈${tokens.toLocaleString()}/${p.hashBlockSize}⌉ = ${numHashBlocks}</div>
+                    <div style="color: var(--text-primary); font-weight: 500;">⌊${tokens.toLocaleString()}/${p.hashBlockSize}⌋ = ${numHashBlocks}</div>
                     <div style="color: var(--text-secondary);">Total hash blocks:</div>
                     <div style="color: var(--text-primary); font-weight: 500;">${batchSize} × ${numHashBlocks} = ${totalHashBlocks.toLocaleString()}</div>
                     <div style="color: var(--text-secondary);">chunks / request:</div>
@@ -2102,22 +1947,30 @@ function calculateDSv41() {
     const hbmBytes = batchSize * p.hbmOccupancyBytes;
     const ucmBytes = batchSize * p.ucmBlockwiseBytes;
     const batchLabel = batchSize > 1 ? '(' + batchSize + ' reqs)' : '(1 req)';
-    const detail = p.isPagePacked
+    const hbmDetail = p.isPagePacked
         ? batchSize + ' × ' + p.hashBlocks.toLocaleString() + ' hash blocks × ' + p.poolBytesPerBlock.toLocaleString() + ' B = ' + formatBytes(hbmBytes)
         : batchSize + ' × ' + p.entries.toLocaleString() + ' entries × ' + perEntry + ' B = ' + formatBytes(hbmBytes);
+    const ucmDetail = p.isPagePacked
+        ? batchSize + ' × ' + p.hashBlocks.toLocaleString() + ' hash blocks × ' + p.faBytesPerBlock.toLocaleString() + ' B = ' + formatBytes(ucmBytes)
+        : hbmDetail;
     const summary = buildCacheSummaryCard({
         hbmBytes: hbmBytes,
         ucmBytes: ucmBytes,
         hbmLabel: 'KV Cache HBM Occupancy ' + batchLabel,
-        ucmLabel: 'KV Cache UCM Dump ' + batchLabel,
-        hbmDetail: detail,
-        ucmDetail: detail,
+        ucmLabel: 'KV Cache UCM Dump ' + batchLabel + ' (TP ×1)',
+        hbmDetail: hbmDetail,
+        ucmDetail: ucmDetail,
         mergedLabel: getI18nText('dsv41.mergedLabel'),
-        mergedDetail: detail
+        mergedDetail: hbmDetail
     });
+    const kpiStrip = buildKpiStripHtml([
+        { label: getI18nText('kpi.bytesPerToken'), value: p.bytesPerToken.toFixed(1) + ' B' },
+        { label: getI18nText('kpi.blockSize'), value: p.blockSize.toLocaleString() + ' ' + getI18nText('kpi.tokensUnit') },
+        { label: getI18nText('kpi.blocksPerReq'), value: (p.isPagePacked ? p.hashBlocks : p.entries).toLocaleString() }
+    ]);
     const resultsContainer = document.getElementById('results-container');
     if (resultsContainer) {
-        resultsContainer.innerHTML = summary + dsv41ConfigCardHtml(modelName, config, platform, p);
+        resultsContainer.innerHTML = summary + kpiStrip + dsv41ConfigCardHtml(modelName, config, platform, p);
     }
     moveDetailCards();
 }
@@ -2196,150 +2049,6 @@ function calculateDSv41MaxTokens() {
         resultsContainer.innerHTML = summary + dsv41ConfigCardHtml(modelName, config, platform, p) + calcCard;
     }
     moveDetailCards();
-}
-
-// ============================================================
-// Fetch Model Configuration from URL
-// ============================================================
-
-async function fetchModelConfigFromUrl(url) {
-    try {
-        let normalizedUrl = url.trim().replace(/\/+$/, '');
-        normalizedUrl = normalizedUrl.replace(/\/(files|tree\/main|blob\/main|raw\/main|commits|issues|discussions).*$/, '');
-
-        const urlObj = new URL(normalizedUrl);
-        let modelIdentifier;
-        let platform = '';
-
-        if (urlObj.hostname.includes('huggingface.co')) {
-            platform = 'huggingface';
-            const pathParts = urlObj.pathname.split('/').filter(part => part && part !== 'models');
-            const modelPathParts = pathParts.filter(part =>
-                !['tree', 'blob', 'raw', 'commit', 'discussions', 'issues', 'pull'].includes(part)
-            );
-            if (modelPathParts.length >= 2) {
-                modelIdentifier = modelPathParts.slice(0, 2).join('/');
-            }
-        } else if (urlObj.hostname.includes('modelscope.cn')) {
-            platform = 'modelscope';
-            const pathParts = urlObj.pathname.split('/').filter(part => part);
-            if (pathParts.length >= 3 && pathParts[0] === 'models') {
-                modelIdentifier = pathParts.slice(1, 3).join('/');
-            }
-        }
-
-        if (!modelIdentifier) {
-            throw new Error('Could not extract model identifier from URL.');
-        }
-
-        console.log('Fetching config for ' + platform + ' model: ' + modelIdentifier);
-
-        let configData = null;
-
-        // Try direct fetch
-        try {
-            if (platform === 'huggingface') {
-                const apiUrl = 'https://huggingface.co/' + modelIdentifier + '/raw/main/config.json';
-                const response = await fetch(apiUrl);
-                if (response.ok) {
-                    configData = await response.json();
-                }
-            } else if (platform === 'modelscope') {
-                const endpoints = [
-                    'https://modelscope.cn/api/v1/models/' + modelIdentifier + '/repo?Revision=master&FilePath=config.json',
-                    'https://modelscope.cn/' + modelIdentifier + '/raw/master/config.json'
-                ];
-                for (const apiUrl of endpoints) {
-                    try {
-                        const response = await fetch(apiUrl);
-                        if (response.ok) {
-                            const contentType = response.headers.get('content-type');
-                            if (contentType && contentType.includes('application/json')) {
-                                const data = await response.json();
-                                let rawContent = data.Data || data.data || data;
-                                if (rawContent && rawContent.Content) {
-                                    try {
-                                        const decodedContent = atob(rawContent.Content);
-                                        configData = JSON.parse(decodedContent);
-                                    } catch (e) {
-                                        configData = JSON.parse(rawContent.Content);
-                                    }
-                                } else if (typeof rawContent === 'object') {
-                                    configData = rawContent;
-                                }
-                            } else {
-                                const textData = await response.text();
-                                configData = JSON.parse(textData);
-                            }
-                            if (configData && configData.hidden_size) break;
-                        }
-                    } catch (e) {
-                        continue;
-                    }
-                }
-            }
-        } catch (e) {
-            console.log('Direct fetch failed:', e);
-        }
-
-        // Check local configs
-        if (!configData && modelConfigs[modelIdentifier]) {
-            return modelConfigs[modelIdentifier];
-        }
-
-        if (!configData) {
-            throw new Error('Unable to fetch model configuration. Please check the URL.');
-        }
-
-        const sourceConfig = configData.text_config || configData;
-
-        // Preserve all fields including hybrid model indicators
-        const transformedConfig = {
-            hidden_size: sourceConfig.hidden_size,
-            num_attention_heads: sourceConfig.num_attention_heads,
-            num_hidden_layers: sourceConfig.num_hidden_layers,
-            num_key_value_heads: sourceConfig.num_key_value_heads,
-            kv_lora_rank: sourceConfig.kv_lora_rank,
-            qk_rope_head_dim: sourceConfig.qk_rope_head_dim,
-            head_dim: sourceConfig.head_dim,
-            index_head_dim: sourceConfig.index_head_dim,
-            compress_ratios: sourceConfig.compress_ratios || configData.compress_ratios,
-            // Hybrid model indicators
-            hybrid_layer_pattern: sourceConfig.hybrid_layer_pattern || configData.hybrid_layer_pattern,
-            sliding_window: sourceConfig.sliding_window || configData.sliding_window,
-            sliding_window_size: sourceConfig.sliding_window_size || configData.sliding_window_size,
-            swa_num_key_value_heads: sourceConfig.swa_num_key_value_heads || configData.swa_num_key_value_heads,
-            swa_num_attention_heads: sourceConfig.swa_num_attention_heads || configData.swa_num_attention_heads,
-            swa_head_dim: sourceConfig.swa_head_dim || configData.swa_head_dim,
-            add_swa_attention_sink_bias: sourceConfig.add_swa_attention_sink_bias || configData.add_swa_attention_sink_bias,
-            layer_types: sourceConfig.layer_types,
-            linear_attention: sourceConfig.linear_attention,
-            linear_num_key_heads: sourceConfig.linear_num_key_heads,
-            linear_key_head_dim: sourceConfig.linear_key_head_dim,
-            global_head_dim: sourceConfig.global_head_dim,
-            num_global_key_value_heads: sourceConfig.num_global_key_value_heads,
-            window_attention: sourceConfig.window_attention || configData.window_attention,
-            attention_window: sourceConfig.attention_window || configData.attention_window,
-            mixed_attention: sourceConfig.mixed_attention || configData.mixed_attention,
-            sparse_attention: sourceConfig.sparse_attention || configData.sparse_attention,
-            full_attention_layers: sourceConfig.full_attention_layers || configData.full_attention_layers,
-            sliding_attention_layers: sourceConfig.sliding_attention_layers || configData.sliding_attention_layers,
-            linear_attention_layers: sourceConfig.linear_attention_layers || configData.linear_attention_layers,
-            _modelName: modelIdentifier
-        };
-
-        Object.keys(transformedConfig).forEach(key => {
-            if (key !== '_modelName' && transformedConfig[key] === undefined) {
-                delete transformedConfig[key];
-            }
-        });
-
-        return transformedConfig;
-
-    } catch (error) {
-        console.error('Error fetching model config:', error);
-        throw error;
-    }
 }
 
 // ============================================================
@@ -2451,11 +2160,19 @@ function normalizeDetailCard(card) {
             i++;
             continue;
         }
+        const styleAttr = node.getAttribute ? (node.getAttribute('style') || '') : '';
+        if (node.tagName === 'DIV' && styleAttr.indexOf('font-family: monospace') !== -1) {
+            node.removeAttribute('style');
+            node.className = 'formula-code';
+        }
         i++;
     }
 }
 
 function clearDetailSections() {
+    document.querySelectorAll('.formula-detail-grid').forEach(function(grid) {
+        if (grid.parentNode) grid.parentNode.removeChild(grid);
+    });
     detailSectionNodes.forEach(function(section) {
         if (section.parentNode) section.parentNode.removeChild(section);
     });
@@ -2470,7 +2187,13 @@ function attachDetailSections() {
     if (!card) return;
     const content = card.querySelector('.formula-content');
     if (!content) return;
-    detailSectionNodes.forEach(function(section) { content.appendChild(section); });
+    let grid = content.querySelector('.formula-detail-grid');
+    if (!grid) {
+        grid = document.createElement('div');
+        grid.className = 'formula-detail-grid';
+        content.appendChild(grid);
+    }
+    detailSectionNodes.forEach(function(section) { grid.appendChild(section); });
 }
 
 function moveDetailCards() {
@@ -2489,7 +2212,12 @@ function moveDetailCards() {
         if (header) {
             const title = document.createElement('div');
             title.className = 'formula-detail-title';
-            title.innerHTML = header.innerHTML;
+            const spans = header.querySelectorAll(':scope > span');
+            if (spans.length >= 2) {
+                title.textContent = spans[spans.length - 1].textContent;
+            } else {
+                title.textContent = header.textContent.trim();
+            }
             section.appendChild(title);
         }
         while (body.firstChild) section.appendChild(body.firstChild);
@@ -2518,8 +2246,22 @@ function displayResults(result) {
         mergedLabel: 'KV Cache Occupancy (HBM = UCM, ' + (result.batchSize > 1 ? result.batchSize + ' reqs' : '1 req') + ')',
         mergedDetail: result.totalHashBlocks.toLocaleString() + ' hash blocks × ' + result.blockDataSize.toLocaleString() + ' B = ' + formatBytes(result.hbmOccupancyBytes)
     });
+    const stdBytesPerTok = result.tokens > 0 ? (result.hbmOccupancyBytes / result.batchSize / result.tokens) : 0;
+    const stdKpiStrip = buildKpiStripHtml([
+        { label: getI18nText('kpi.bytesPerToken'), value: formatBytes(Math.round(stdBytesPerTok)) },
+        { label: getI18nText('kpi.blockSize'), value: result.blockSize.toLocaleString() + ' ' + getI18nText('kpi.tokensUnit') },
+        { label: getI18nText('kpi.blocksPerReq'), value: result.hashBlocksPerRequest.toLocaleString() }
+    ]);
+    const mainBlockBytes = (config.num_hidden_layers || 0) * result.blockSize * result.mainLayerBytes;
+    const idxBlockBytes = Math.max(0, result.blockDataSize - mainBlockBytes);
+    const stdBreakdown = idxBlockBytes > 0 ? buildBreakdownBarHtml([
+        { label: 'Main KV', bytes: mainBlockBytes * result.totalHashBlocks, color: 'var(--accent-primary)' },
+        { label: 'Indexer', bytes: idxBlockBytes * result.totalHashBlocks, color: '#8b5cf6' }
+    ]) : '';
     resultsContainer.innerHTML = `
         ${summaryCard}
+        ${stdKpiStrip}
+        ${stdBreakdown}
 
         ${(result.warnings && result.warnings.length) ? `<div class="warning-box"><strong>Notice:</strong> ${result.warnings.join(' ')}</div>` : ''}
         ${result.showHybridWarning ? `
@@ -2570,29 +2312,7 @@ function displayResults(result) {
             </div>
         </div>
 
-        <!-- Sub-panel 2: Block Data Size -->
-        <div class="formula-card" style="margin-bottom: 0.625rem;">
-            <div class="formula-header">
-                <span>📦</span>
-                <span>Block Data Size</span>
-            </div>
-            <div class="formula-content" style="font-size: 0.7rem;">
-                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.25rem; margin-bottom: 0.5rem;">
-                    <div style="color: var(--text-secondary);">Value:</div>
-                    <div style="color: var(--text-primary); font-weight: 600;">${result.blockDataSize.toLocaleString()} B (= ${(result.blockDataSize / 1024).toFixed(2)} KiB)</div>
-                    <div style="color: var(--text-secondary);">Rank-shared:</div>
-                    <div style="color: var(--text-primary);">${result.rankShared ? 'yes (latent replicated across TP; UCM stores one copy)' : 'no (KV head-sharded; UCM stores each TP rank)'}</div>
-                </div>
-                <div style="font-size: 0.7rem; color: var(--text-primary); background: var(--accent-soft); padding: 0.4rem; border-radius: 4px; margin-bottom: 0.4rem; font-family: monospace;">
-                    ${result.blockFormula}
-                </div>
-                <div style="font-size: 0.7rem; color: var(--text-secondary); line-height: 1.4;">
-                    Single-TP-rank, one block's physical bytes in HBM. For standard models this equals the UCM dump file's block-data-size (vLLM allocates N blocks → UCM dumps N blocks).
-                </div>
-            </div>
-        </div>
-
-        <!-- Sub-panel 3: KV Cache HBM Occupancy -->
+        <!-- Sub-panel 2: KV Cache HBM Occupancy -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
             <div class="formula-header">
                 <span>💾</span>
@@ -2817,13 +2537,43 @@ function initializeEventListeners() {
         tokenInput.addEventListener('keydown', function(e) {
             if (e.key === 'Enter') calculateCurrentModel();
         });
+        tokenInput.addEventListener('input', function() {
+            syncTokenPresetChips();
+            scheduleRecalculate(false, 'kv');
+        });
     }
-    ['hybrid-base-block-size', 'hybrid-kv-dtype', 'hybrid-mtp', 'tp', 'hybrid-chunk-prefill', 'batch-size'].forEach(function(id) {
+    const gpuMemInput = document.getElementById('gpu-memory-input');
+    if (gpuMemInput) {
+        gpuMemInput.addEventListener('keydown', function(e) {
+            if (e.key === 'Enter') calculateCurrentMaxTokens();
+        });
+        gpuMemInput.addEventListener('input', function() {
+            if (lastCalcMode === 'maxTokens') scheduleRecalculate(false, 'maxTokens');
+        });
+    }
+    ['dtype-select', 'indexer-precision', 'hybrid-base-block-size', 'hybrid-kv-dtype', 'hybrid-mtp'].forEach(function(id) {
         const el = document.getElementById(id);
-        if (el) el.addEventListener('change', function() { updateModelInputsVisibility(); updateCurrentFormulaReference(); });
+        if (el) el.addEventListener('change', function() {
+            updateModelInputsVisibility();
+            updateCurrentFormulaReference();
+            scheduleRecalculate(true);
+        });
     });
-    const blockSizeEl = document.getElementById('block-size');
-    if (blockSizeEl) blockSizeEl.addEventListener('change', function() { updateCurrentFormulaReference(); });
+    ['tp', 'hybrid-chunk-prefill', 'batch-size', 'block-size'].forEach(function(id) {
+        const el = document.getElementById(id);
+        if (el) {
+            el.addEventListener('input', function() {
+                updateModelInputsVisibility();
+                updateCurrentFormulaReference();
+                scheduleRecalculate(false);
+            });
+            el.addEventListener('change', function() {
+                updateModelInputsVisibility();
+                updateCurrentFormulaReference();
+                scheduleRecalculate(true);
+            });
+        }
+    });
 }
 
 function initializePlatformControls() {
@@ -2835,8 +2585,11 @@ function initializePlatformControls() {
     updatePlatformHint();
     updateModelInputsVisibility();
     applyLanguage();
+    syncTokenPresetChips();
+    updateResultsArchBadge(getSelectedConfig());
     setupTranslationObserver();
     setupEmbeddedIntegration();
+    if (getSelectedConfig()) calculateCurrentModel();
 }
 
 function detectInitialLanguage() {

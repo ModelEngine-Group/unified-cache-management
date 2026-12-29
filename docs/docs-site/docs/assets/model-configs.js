@@ -1084,6 +1084,7 @@ function getEmbeddedModelConfigs() {
         "MiniMaxAI/MiniMax-M3.1-Flash": {
             "family": "MiniMax",
             "sparse_attention": true,
+            "index_head_sharded": true,
             "num_hidden_layers": 60,
             "num_attention_heads": 64,
             "num_key_value_heads": 4,

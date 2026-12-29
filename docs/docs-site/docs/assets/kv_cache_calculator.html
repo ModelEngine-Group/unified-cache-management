@@ -43,9 +43,9 @@
                         </select>
                     </div>
                     <div class="form-group hidden" id="indexer-precision-group">
-                        <label class="form-label" for="indexer-precision" data-i18n="label.indexer">DSA Indexer Cache</label>
+                        <label class="form-label" for="indexer-precision" data-i18n="label.indexer">Indexer Cache Precision</label>
                         <select id="indexer-precision" class="form-select">
-                            <option value="auto" data-i18n="indexer.auto">auto · uint8 + fp32 scale</option>
+                            <option value="auto" data-i18n="indexer.auto">auto (DSA: uint8+fp32 / MSA: bf16)</option>
                             <option value="bf16" data-i18n="indexer.bf16">bf16 / fp16 (2 bytes)</option>
                             <option value="fp8" data-i18n="indexer.fp8">fp8 / int8 (1 byte, no scale)</option>
                         </select>
@@ -77,6 +77,13 @@
                     <div class="form-group">
                         <label class="form-label" for="token-input" data-i18n="label.tokens">Tokens per Sequence</label>
                         <input type="number" id="token-input" class="form-input" value="4096" min="1">
+                        <div class="token-presets" id="token-presets">
+                            <button type="button" class="token-chip active" data-tokens="4096" onclick="setTokenPreset(4096)">4K</button>
+                            <button type="button" class="token-chip" data-tokens="32768" onclick="setTokenPreset(32768)">32K</button>
+                            <button type="button" class="token-chip" data-tokens="131072" onclick="setTokenPreset(131072)">128K</button>
+                            <button type="button" class="token-chip" data-tokens="262144" onclick="setTokenPreset(262144)">256K</button>
+                            <button type="button" class="token-chip" data-tokens="1048576" onclick="setTokenPreset(1048576)">1M</button>
+                        </div>
                     </div>
                     <div class="form-group">
                         <label class="form-label" for="batch-size" data-i18n="label.batchSize">Number of Sequences</label>
@@ -119,7 +126,10 @@
             </section>
 
             <section class="card results-card">
-                <h2 class="section-title" data-i18n="section.results">Results</h2>
+                <div class="section-header-row">
+                    <h2 class="section-title" data-i18n="section.results">Results</h2>
+                    <span id="results-arch-badge" class="arch-badge hidden"></span>
+                </div>
                 <div id="results-container">
                     <div class="empty-state">
                         <div class="empty-state-icon">∑</div>
