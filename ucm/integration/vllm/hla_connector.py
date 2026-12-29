@@ -2955,22 +2955,19 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             seen.add(item)
             expanded.append(item)
 
-        def add_per_rank(keys: list[bytes]) -> None:
-            rank_hashers = self._hla_rank_hashers_for_stage()
-            for key in keys:
-                add("0", key)
-                for rank, hasher in enumerate(rank_hashers, start=1):
-                    add(str(rank), hasher(key))
-
         for stage in range(pp_size):
-            stage_fa = self._hla_dcp_fa_keys(self._hla_stage_dump_keys(stage, fa_keys))
+            # HLA Scheduler lookup uses stage-scoped rank-0 / shared keys.
+            # Other TP/PCP ranks and Worker DCP shards are not lookup keys.
+            stage_fa = self._hla_stage_dump_keys(stage, fa_keys)
             stage_state = self._hla_stage_dump_keys(stage, state_keys)
             if fa_shared:
                 for key in stage_fa:
                     add("shared", key)
             else:
-                add_per_rank(stage_fa)
-            add_per_rank(stage_state)
+                for key in stage_fa:
+                    add("0", key)
+            for key in stage_state:
+                add("0", key)
         return expanded
 
     def _record_step_dump_keys(

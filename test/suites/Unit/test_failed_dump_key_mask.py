@@ -90,7 +90,7 @@ def _cp_connector_cls(direct_cls):
     except ModuleNotFoundError:
         return _load_class_methods(
             "UCMCPConnector",
-            {"_lookup_one_stage"},
+            {"_lookup_one_stage", "_expand_dump_keys_for_all_ranks"},
             bases=(direct_cls,),
         )
 
@@ -416,6 +416,18 @@ def test_gqa_expands_rank0_and_other_rank_dump_keys():
     rank0 = b"r0-key"
     rank1 = connector._other_rank_hashers[0](rank0)
     expanded = connector._expand_dump_keys_for_all_ranks([rank0])
+    assert expanded == [("0", rank0)]
+    assert rank1 not in {key for _, key in expanded}
+
+
+def test_cp_expands_other_rank_lookup_keys():
+    connector = UCMCPConnector.__new__(UCMCPConnector)
+    connector.is_mla = False
+    connector.cp_world_size = 1
+    connector._other_rank_hashers = [RequestHasher("rank=1")]
+    rank0 = b"r0-key"
+    rank1 = connector._other_rank_hashers[0](rank0)
+    expanded = connector._expand_dump_keys_for_all_ranks([rank0])
     assert ("0", rank0) in expanded
     assert ("1", rank1) in expanded
 
@@ -433,10 +445,9 @@ def test_dcp_records_scheduler_shard_keys_without_rehash():
     rank1 = connector._other_rank_hashers[0]
     expanded = connector._expand_dump_keys_for_all_ranks(shard_keys)
     expanded_keys = {key for _, key in expanded}
-    assert ("0", shard_keys[0]) in expanded
-    assert ("0", shard_keys[1]) in expanded
-    assert ("1", rank1(shard_keys[0])) in expanded
-    assert ("1", rank1(shard_keys[1])) in expanded
+    assert expanded == [("0", shard_keys[0]), ("0", shard_keys[1])]
+    assert rank1(shard_keys[0]) not in expanded_keys
+    assert rank1(shard_keys[1]) not in expanded_keys
     wrong = RequestHasher("dcp_rank=1")
     assert wrong(shard_keys[0]) not in expanded_keys
     assert wrong(shard_keys[1]) not in expanded_keys
@@ -604,7 +615,7 @@ def test_hla_mla_records_fa_as_shared_and_state_keys_for_other_ranks():
     recorded_keys = {key for _, key in recorded}
     assert ("shared", b"fa-key") in recorded
     assert ("0", b"state-key") in recorded
-    assert ("1", rank1(b"state-key")) in recorded
+    assert rank1(b"state-key") not in recorded_keys
     assert rank1(b"fa-key") not in recorded_keys
     assert ("shared", b"state-key") not in recorded
 
@@ -616,9 +627,9 @@ def test_hla_non_mla_records_full_attention_keys_per_rank():
     recorded = connector._expand_recorded_dump_keys(connector._step_dump_keys["req-a"])
     recorded_keys = {key for _, key in recorded}
     assert ("0", b"fa-key") in recorded
-    assert ("1", rank1(b"fa-key")) in recorded
+    assert rank1(b"fa-key") not in recorded_keys
     assert ("0", b"state-key") in recorded
-    assert ("1", rank1(b"state-key")) in recorded
+    assert rank1(b"state-key") not in recorded_keys
     assert ("shared", b"fa-key") not in recorded
     assert b"fa-key" in recorded_keys
 
@@ -635,11 +646,11 @@ def test_hla_non_mla_dcp_records_fa_shards_per_rank_and_keeps_state_unsharded():
         )
     }
     assert b"fa-key" in recorded_keys
-    assert dcp1(b"fa-key") in recorded_keys
-    assert rank1(b"fa-key") in recorded_keys
-    assert rank1(dcp1(b"fa-key")) in recorded_keys
+    assert dcp1(b"fa-key") not in recorded_keys
+    assert rank1(b"fa-key") not in recorded_keys
+    assert rank1(dcp1(b"fa-key")) not in recorded_keys
     assert b"state-key" in recorded_keys
-    assert rank1(b"state-key") in recorded_keys
+    assert rank1(b"state-key") not in recorded_keys
     assert dcp1(b"state-key") not in recorded_keys
     assert rank1(dcp1(b"state-key")) not in recorded_keys
 
@@ -659,8 +670,8 @@ def test_hla_pp_records_stage_scoped_lookup_keys():
     assert stage1(b"fa-key") in recorded_keys
     assert b"state-key" in recorded_keys
     assert stage1(b"state-key") in recorded_keys
-    assert rank1(b"state-key") in recorded_keys
-    assert rank1(stage1(b"state-key")) in recorded_keys
+    assert rank1(b"state-key") not in recorded_keys
+    assert rank1(stage1(b"state-key")) not in recorded_keys
     assert rank1(b"fa-key") not in recorded_keys
     assert rank1(stage1(b"fa-key")) not in recorded_keys
 
@@ -677,7 +688,7 @@ def test_hla_tp1_pcp_records_other_pcp_rank_state_keys():
     }
     assert b"fa-key" in recorded_keys
     assert b"state-key" in recorded_keys
-    assert pcp1(b"state-key") in recorded_keys
+    assert pcp1(b"state-key") not in recorded_keys
     assert pcp1(b"fa-key") not in recorded_keys
 
 
@@ -693,9 +704,9 @@ def test_hla_tp1_pcp_pp_records_stage_scoped_pcp_state_keys():
         )
     }
     assert b"state-key" in recorded_keys
-    assert pcp1(b"state-key") in recorded_keys
+    assert pcp1(b"state-key") not in recorded_keys
     assert stage1(b"state-key") in recorded_keys
-    assert pcp1(stage1(b"state-key")) in recorded_keys
+    assert pcp1(stage1(b"state-key")) not in recorded_keys
     assert stage1(stage1(b"state-key")) not in recorded_keys
     assert pcp1(b"fa-key") not in recorded_keys
     assert pcp1(stage1(b"fa-key")) not in recorded_keys
@@ -713,9 +724,9 @@ def test_hla_dcp_records_fa_shard_keys_and_keeps_state_unsharded():
         )
     }
     assert b"fa-key" in recorded_keys
-    assert dcp1(b"fa-key") in recorded_keys
+    assert dcp1(b"fa-key") not in recorded_keys
     assert b"state-key" in recorded_keys
-    assert rank1(b"state-key") in recorded_keys
+    assert rank1(b"state-key") not in recorded_keys
     assert dcp1(b"state-key") not in recorded_keys
     assert rank1(b"fa-key") not in recorded_keys
 
@@ -771,17 +782,17 @@ def test_load_failure_masks_recorded_dump_keys_even_if_metadata_popped():
     connector = make_direct_scheduler(is_mla=False, tp_size=2)
     connector._failed_dump_keys = FailedDumpKeySet(capacity=16)
     connector._rank_consistency.bind_failed_dump_keys(connector._failed_dump_keys)
-    connector._step_dump_keys = {
-        "bad": [("0", b"b0"), ("1", b"b1")],
-        "good": [("0", b"g0")],
-    }
+    connector._begin_step_dump_keys()
+    connector._record_step_dump_keys("bad", [b"b0"])
+    connector._record_step_dump_keys("good", [b"g0"])
     connector.requests_meta = {"bad": object(), "good": object()}
     meta = NS(load_failed_reqs={"bad"}, missing_reqs=set(), completed_dump_batches={})
     connector.update_connector_output(
         NS(finished_sending=None, failed_recving=set(), kv_connector_worker_meta=meta)
     )
+    rank1_b0 = connector._other_rank_hashers[0](b"b0")
     assert b"b0" in connector._failed_dump_keys
-    assert b"b1" in connector._failed_dump_keys
+    assert rank1_b0 not in connector._failed_dump_keys
     assert b"g0" not in connector._failed_dump_keys
 
 
@@ -801,17 +812,17 @@ def test_failed_recving_masks_recorded_dump_keys():
     connector = make_direct_scheduler(is_mla=False, tp_size=2)
     connector._failed_dump_keys = FailedDumpKeySet(capacity=16)
     connector._rank_consistency.bind_failed_dump_keys(connector._failed_dump_keys)
-    connector._step_dump_keys = {
-        "bad": [("0", b"b0"), ("1", b"b1")],
-        "good": [("0", b"g0")],
-    }
+    connector._begin_step_dump_keys()
+    connector._record_step_dump_keys("bad", [b"b0"])
+    connector._record_step_dump_keys("good", [b"g0"])
     connector.requests_meta = {"bad": object(), "good": object()}
     meta = NS(load_failed_reqs=set(), missing_reqs=set(), completed_dump_batches={})
     connector.update_connector_output(
         NS(finished_sending=None, failed_recving={"bad"}, kv_connector_worker_meta=meta)
     )
+    rank1_b0 = connector._other_rank_hashers[0](b"b0")
     assert b"b0" in connector._failed_dump_keys
-    assert b"b1" in connector._failed_dump_keys
+    assert rank1_b0 not in connector._failed_dump_keys
     assert b"g0" not in connector._failed_dump_keys
 
 
@@ -820,10 +831,9 @@ def test_layerwise_load_failure_masks_recorded_dump_keys():
     connector.use_layerwise = True
     connector._failed_dump_keys = FailedDumpKeySet(capacity=16)
     connector._rank_consistency.bind_failed_dump_keys(connector._failed_dump_keys)
-    connector._step_dump_keys = {
-        "bad": [("0", b"b0"), ("1", b"b1")],
-        "good": [("0", b"g0")],
-    }
+    connector._begin_step_dump_keys()
+    connector._record_step_dump_keys("bad", [b"b0"])
+    connector._record_step_dump_keys("good", [b"g0"])
     connector.requests_meta = {"bad": object(), "good": object()}
     meta = _worker_metadata(
         load_failed_reqs={"bad"},
@@ -833,8 +843,9 @@ def test_layerwise_load_failure_masks_recorded_dump_keys():
     connector.update_connector_output(
         NS(finished_sending=None, failed_recving=set(), kv_connector_worker_meta=meta)
     )
+    rank1_b0 = connector._other_rank_hashers[0](b"b0")
     assert b"b0" in connector._failed_dump_keys
-    assert b"b1" in connector._failed_dump_keys
+    assert rank1_b0 not in connector._failed_dump_keys
     assert b"g0" not in connector._failed_dump_keys
 
 
@@ -1257,8 +1268,10 @@ def test_finished_request_keeps_unmasked_dump_key_drafts():
         )
     )
     dirty = {key for _, key in connector._expand_dump_keys_for_all_ranks([b"dirty"])}
+    rank1_dirty = connector._other_rank_hashers[0](b"dirty")
     for key in dirty:
         assert key in connector._failed_dump_keys
+    assert rank1_dirty not in connector._failed_dump_keys
 
 
 def test_resume_range_detects_masked_middle_key():

@@ -2250,15 +2250,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
         dcp_size = int(getattr(self, "cp_world_size", 1) or 1)
         if getattr(self, "is_mla", False) and dcp_size == 1:
             return [("shared", key) for key in dump_keys]
-        # Scheduler dump keys are already lookup/store keys, including DCP
-        # shards from CP request_block_hasher. Expand other head partitions
-        # with the existing rank hashers; do not rehash DCP shards.
-        expanded = [("0", key) for key in dump_keys]
-        for rank, hasher in enumerate(
-            getattr(self, "_other_rank_hashers", []), start=1
-        ):
-            expanded.extend((str(rank), hasher(key)) for key in dump_keys)
-        return expanded
+        # Direct / LayerWise Scheduler lookup only queries these dump keys,
+        # including DCP shards already present in the Scheduler key list.
+        return [("0", key) for key in dump_keys]
 
     def _begin_step_dump_keys(self) -> int:
         pending = getattr(self, "_pending_step_dump_keys", None)
@@ -5327,6 +5321,25 @@ class UCMCPConnector(UCMLayerWiseConnector):
                 )
                 request.dump_block_ids = (ucm_block_ids, vllm_block_ids)
         super().bind_connector_metadata(connector_metadata)
+
+    def _expand_dump_keys_for_all_ranks(
+        self,
+        dump_keys: list[bytes],
+        dump_full_attn_count: int = 0,
+        dump_group_ids: Optional[list[int]] = None,
+    ) -> list[tuple[str, bytes]]:
+        if not dump_keys:
+            return []
+        dcp_size = int(getattr(self, "cp_world_size", 1) or 1)
+        if getattr(self, "is_mla", False) and dcp_size == 1:
+            return [("shared", key) for key in dump_keys]
+        # CP Scheduler lookup queries every head partition, so mask those keys.
+        expanded = [("0", key) for key in dump_keys]
+        for rank, hasher in enumerate(
+            getattr(self, "_other_rank_hashers", []), start=1
+        ):
+            expanded.extend((str(rank), hasher(key)) for key in dump_keys)
+        return expanded
 
     def _lookup_one_stage(self, store, block_ids: list[bytes]) -> int:
         # A hit must exist for every head partition, not just rank zero.
