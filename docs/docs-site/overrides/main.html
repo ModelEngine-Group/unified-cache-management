@@ -29,6 +29,9 @@
 <!-- KaTeX math rendering (CDN-loaded so it works under the i18n folder layout) -->
 {% block extrahead %}
   {{ super() }}
+  {% if page and page.file.src_uri == "zh/reference/troubleshooting.md" %}
+    <link rel="stylesheet" href="{{ 'assets/stylesheets/diagnosis.css' | url }}">
+  {% endif %}
   {% if page and page.file.src_uri in ["en/index.md", "zh/index.md"] %}
     <link rel="stylesheet" href="{{ 'assets/stylesheets/home.css' | url }}">
   {% endif %}
@@ -168,6 +171,9 @@
 
 {% block scripts %}
   {{ super() }}
+  {% if page and page.file.src_uri == "zh/reference/troubleshooting.md" %}
+    <script src="{{ 'assets/diagnosis.js' | url }}"></script>
+  {% endif %}
   {% if page and page.file.src_uri in ["en/user-guide/quick_start/index.md", "zh/user-guide/quick_start/index.md"] %}
     <script src="{{ 'assets/quickstart.js' | url }}"></script>
   {% endif %}
