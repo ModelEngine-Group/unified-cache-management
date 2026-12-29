@@ -210,8 +210,7 @@ private:
         if (backend_ != nullptr) { backendDesc.reserve(task->desc.size()); }
         for (auto& shard : task->desc) {
             const auto remaining = RemainingTimeout(waiter);
-            auto handleRes =
-                buffer_->Get(shard.owner, shard.index, false, kInvalid, remaining, true);
+            auto handleRes = buffer_->Get(shard.owner, shard.index, false, kInvalid, remaining);
             if (!handleRes) [[unlikely]] {
                 UC_ERROR("Failed({}) to acquire cache buffer slot for dump task({}) shard({}).",
                          handleRes.Error(), task->id, shard.index);
