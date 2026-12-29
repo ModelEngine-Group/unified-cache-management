@@ -34,6 +34,7 @@ def scheduler(ranks=1, *, synthetic_keys=True):
         num_hash_lookahead_tokens=0,
         use_prefetch=True,
         use_layerwise=True,
+        drop_eagle_block=False,
     )
     engine = EarlyConnectorScheduler(context)
     engine._cache_windows = True
@@ -49,12 +50,12 @@ def scheduler(ranks=1, *, synthetic_keys=True):
     if synthetic_keys:
         # These Store fixtures use human-readable, already sharded IDs.
         engine._lookup_keys = lambda hashes, policy: tuple(hashes)
+        engine._lookup_hit_tokens = lambda hashes, _n, local: (
+            len(hashes) * 128 - local,
+            hashes[local // 128 :],
+        )
     engine._chunk_hasher = lambda req: tuple(
         f"{req.request_id}:{n}".encode() for n in range(req.num_tokens // 128)
-    )
-    engine._lookup_hit_tokens = lambda hashes, _n, local: (
-        len(hashes) * 128 - local,
-        hashes[local // 128 :],
     )
     return engine
 
@@ -462,19 +463,28 @@ def test_arrival_cancellation_clears_undispatched_work():
 
 
 def test_capacity_retry_needs_last_rank_and_rechecks_shared_blocks():
-    engine = scheduler(ranks=4)
+    from ucm.integration.vllm.v2.runtime import make_ucm_chunk_ids
+
+    engine = scheduler(ranks=4, synthetic_keys=False)
     store = engine._store_scheduler
-    store.prepare_prefetch.side_effect = [(b"owner:0",), (), (), (b"wait:1",)]
-    for key in ("owner", "wait", "shared"):
-        park(engine, request(key, 1 if key == "owner" else 2))
-    job = dispatch(engine).requests["owner"].prefetch_job
-    engine.request_finished("owner")
-    lookup = engine._lookup_hit_tokens = Mock(
-        side_effect=lambda hashes, *_: (
-            256,
-            (b"wait:1",) if hashes[0] == b"wait:0" else (),
-        )
+    requests = (request("owner", 1), request("wait"), request("shared"))
+    owner_keys, wait_keys, shared_keys = (
+        make_ucm_chunk_ids(engine._chunk_hasher(req), group_id=0) for req in requests
     )
+    published = set()
+    store.lookup_on_prefix.side_effect = lambda keys: (
+        len(keys) - 1,
+        not published.issuperset(keys),
+    )
+    store.prepare_prefetch.side_effect = [owner_keys, (), (), wait_keys[1:]]
+    for req in requests:
+        park(engine, req)
+    job = dispatch(engine).requests["owner"].prefetch_job
+    assert set(engine._capacity_waiters) == {"shared", "wait"}
+    engine.request_finished("owner")
+    lookup = engine._lookup_hit_tokens = Mock(wraps=engine._lookup_hit_tokens)
+    # Other producers can publish while the last rank still owns the window.
+    published.update((*shared_keys, wait_keys[0]))
     for rank in (1, 0, 1, 3):
         complete(engine, job, rank=rank)
         assert not dispatch(engine).requests
@@ -482,7 +492,11 @@ def test_capacity_retry_needs_last_rank_and_rechecks_shared_blocks():
     complete(engine, job, rank=2)
     meta = dispatch(engine)
     assert list(meta.requests) == ["wait"]
-    assert meta.requests["wait"].prefetch_job.ucm_keys == (b"wait:1",)
+    assert meta.requests["wait"].prefetch_job.ucm_keys == wait_keys[1:]
+    store.prepare_prefetch.assert_called_with(wait_keys[1:])
+    assert engine._resident_windows["shared"] == shared_keys
+    assert engine._resident_windows["wait"] == wait_keys[:1]
+    assert "shared" in engine._ready and "wait" in engine.preparing
     assert store.prepare_prefetch.call_count == 4
     assert not engine._capacity_waiters
 
@@ -731,31 +745,49 @@ def test_shared_resident_confirmation_at_limit():
 
 
 def test_joint_budget_tracks_only_native_grants_through_all_receipts():
-    engine = scheduler(ranks=2)
+    from ucm.integration.vllm.v2.runtime import make_ucm_chunk_ids
+
+    engine = scheduler(ranks=2, synthetic_keys=False)
     engine._prefetch_budget = 3
     store = engine._store_scheduler
-    store.lookup_on_prefix.return_value = (0, True)
-    store.prepare_prefetch.side_effect = [(b"first:0",), ()]
-    req = request("first", 4)
-    park(engine, req)
+    first, second = request("first", 4), request("second", 2)
+    first_keys, second_keys = (
+        make_ucm_chunk_ids(engine._chunk_hasher(req), group_id=0)
+        for req in (first, second)
+    )
+    published = set(second_keys)
+    store.lookup_on_prefix.side_effect = lambda keys: (
+        len(keys) - 1,
+        not published.issuperset(keys),
+    )
+    store.prepare_prefetch.side_effect = lambda keys: keys[:1]
+    store.finish_prefetch.side_effect = lambda keys, ok: (
+        published.update(keys) if ok else None
+    )
+    park(engine, first)
     job = dispatch(engine).requests["first"].prefetch_job
-    assert [c.args[0] for c in store.prepare_prefetch.call_args_list] == [
-        (b"first:0", b"first:1", b"first:2"),
-    ]
-    assert engine._reserved_prefetch == {b"first:0"}
+    store.prepare_prefetch.assert_called_once_with(first_keys[:3])
+    assert engine._reserved_prefetch == set(first_keys[:1])
+    assert engine._protected_count == 1
 
-    store.lookup_on_prefix.side_effect = lambda keys: (len(keys) - 1, False)
-    engine._pin_confirmed("second", 1.0, (b"x", b"y", b"z", b"first:0"))
-    assert engine._resident_windows["second"] == (b"x", b"y")
+    # Admission needs the second request's full claim to prove it can finish.
+    park(engine, second)
+    engine.advance(idle=False)
+    assert engine._resident_windows["second"] == second_keys
+    assert "second" in engine._ready
+    assert not engine._window_keys(first_keys)
     complete(engine, job, rank=1)
     complete(engine, job, rank=1)
-    assert engine._reserved_prefetch == {b"first:0"}
+    store.finish_prefetch.assert_not_called()
+    assert engine._reserved_prefetch == set(first_keys[:1])
     assert engine._protected_count == 3
     complete(engine, job, rank=0)
+    store.finish_prefetch.assert_called_once_with(first_keys[:1], True)
     assert not engine._reserved_prefetch
     assert engine._protected_count == 3
     assert engine._resident_windows["first"] == job.ucm_keys
-    engine._release_resident("second")
+    engine.request_finished("second")
+    assert engine._protected_count == 1
     engine.request_finished("first")
     assert not engine._protection_counts
 
