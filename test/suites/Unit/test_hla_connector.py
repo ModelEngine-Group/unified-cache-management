@@ -161,6 +161,9 @@ def hla():
             "handle_preemptions",
             "get_finished",
             "get_transfer_results",
+            "_ensure_dump_plan",
+            "_submit_direct_dump_plan",
+            "_flush_finished_req_dumps",
             "wait_for_save",
             "request_finished_all_groups",
             "shutdown",
@@ -184,6 +187,7 @@ def hla():
             "wait_for_layer_load",
             "save_kv_layer",
             "_plan_row_saves",
+            "_flush_finished_req_dumps",
             "wait_for_save",
             "start_load_kv",
             "_submit_request_load_tasks_for_row",
@@ -365,6 +369,12 @@ def hla():
     namespace["UCMHybridLinearAttentionConnector"].use_decode_offload = False
     namespace["UCMHybridLinearAttentionLayerWiseConnector"].handle_preemptions = (
         namespace["UCMHybridLinearAttentionConnector"].handle_preemptions
+    )
+    namespace["UCMHybridLinearAttentionLayerWiseConnector"]._ensure_dump_plan = (
+        namespace["UCMHybridLinearAttentionConnector"]._ensure_dump_plan
+    )
+    namespace["UCMHybridLinearAttentionLayerWiseConnector"]._submit_direct_dump_plan = (
+        namespace["UCMHybridLinearAttentionConnector"]._submit_direct_dump_plan
     )
     namespace["UCMHybridLinearAttentionLayerWiseConnector"].get_finished = namespace[
         "UCMHybridLinearAttentionConnector"
@@ -5091,3 +5101,322 @@ def test_detect_engine_keeps_decode_mamba_state(
     )
     kv_cfg = SimpleNamespace(prefix_cache_retention_interval=kv_retention)
     assert hla._detect_engine_keeps_decode_mamba_state(vllm_cfg, kv_cfg) is expected
+
+
+def _defer_finalize_hla_connector(hla, *, layerwise: bool):
+    cls = (
+        hla.UCMHybridLinearAttentionLayerWiseConnector
+        if layerwise
+        else hla.UCMHybridLinearAttentionConnector
+    )
+    connector = cls()
+    connector.use_decode_offload = True
+    connector._wait_for_save_called = False
+    connector._flushed_final_dump_req_ids = set()
+    connector._reported_dump_batch_id = False
+    connector._dump_batches_reaped_this_step = False
+    connector._failure_req_ids = set()
+    connector._pending_hla_loads = {}
+    connector._finished_async_load_req_ids = set()
+    connector._failed_hla_loads = set()
+    connector._dump_batches = []
+    connector._dump_tasks = []
+    connector._dump_plan = None
+    connector._dumped_layers = set()
+    connector._dumped_group_slots = set()
+    connector._submitted_group_slots = set()
+    connector._waited_group_slots = set()
+    connector._step_dumped_req_ids = set()
+    connector._step_dumped_state = False
+    connector._async_dump_req_ids = set()
+    connector._finished_dumping_req_ids = set()
+    connector._dump_event_refs = {}
+    connector._save_bytes_total = 0
+    connector._load_bytes_total = 0
+    connector._load_bytes_recorded = False
+    connector.is_save = False
+    connector.need_load = False
+    connector.enable_event_sync = True
+    connector._state_group_ids = {0}
+    connector._connector_worker_meta = hla.HLAWorkerMetadata(is_mla=False)
+    connector.tp_rank = 0
+    connector.tp_size = 1
+    connector.dcp_rank = 0
+    connector.dcp_world_size = 1
+    connector.pcp_rank = 0
+    connector.pcp_world_size = 1
+    connector.is_mla = False
+    connector._scope_blocks = lambda ucm, vllm, gids, n, is_dump: (
+        list(ucm),
+        list(ucm),
+        list(vllm),
+        list(gids),
+    )
+    connector._keep_owned = lambda ctx, ucm, vllm, gids: (ctx, ucm, vllm, gids)
+
+    event_seq = [10]
+    destroyed = []
+
+    def next_event():
+        val = event_seq[0]
+        event_seq[0] += 1
+        return val
+
+    connector._get_event_handle = next_event
+    connector.device = SimpleNamespace(destroy_event_handle=destroyed.append)
+
+    class FakeStore:
+        def __init__(self):
+            self.tasks = []
+
+        def check(self, task):
+            return task["done"]
+
+    connector.store = FakeStore()
+    submitted = []
+    finished_dumps = []
+
+    def submit_dump(store, block_ids_by_request, keys, slots, ptrs, event_handle):
+        task = {
+            "keys": list(keys),
+            "slots": list(slots),
+            "event": event_handle,
+            "done": False,
+        }
+        store.tasks.append(task)
+        submitted.append(task)
+        return task
+
+    connector._rank_consistency = SimpleNamespace(
+        submit_dump=submit_dump,
+        wait_dump=lambda task: None,
+        finish_dump=lambda req_ids: finished_dumps.append(set(req_ids)),
+    )
+    layout = object.__new__(hla.HybridLinearAttentionLayout)
+    layout.width = 1
+    layout.direct_group_bytes = {0: 16}
+    layout.layer_column_bytes = {"full0": 8, "tail0": 4, "mtp0": 4}
+    layout.extract_block_addrs = lambda vllm_ids, gids: np.zeros(
+        (len(vllm_ids), 1), dtype=np.uint64
+    )
+    layout.extract_layer_addrs = lambda layer_name, vllm_ids: np.zeros(
+        (len(vllm_ids), 1), dtype=np.uint64
+    )
+    layout.group_pairs = {0: {0, 1}}
+    connector.kv_cache_layout = layout
+    if layerwise:
+        connector.layer_order = ["full0", "tail0", "mtp0"]
+        connector.checkpoint_windows = [["full0"], ["tail0"], ["mtp0"]]
+        connector._checkpoint_to_window = {"full0": 0}
+        connector.layer_to_group = {"full0": 0, "tail0": 0, "mtp0": 0}
+        connector.layer_to_slot = {"full0": 0, "tail0": 1, "mtp0": 2}
+        connector._max_slot = 2
+        connector._deferred_dump_layers = {"mtp0"}
+        connector._group_commit_layer = {0: "mtp0"}
+        connector.kv_cache_layout.group_pairs = {0: {0, 1, 2}}
+
+    def bind(metadata):
+        connector._connector_metadata = metadata
+        connector._wait_for_save_called = False
+        connector._flushed_final_dump_req_ids = set()
+        connector._reported_dump_batch_id = False
+        connector._dump_batches_reaped_this_step = False
+
+    connector._get_connector_metadata = lambda: connector._connector_metadata
+    connector._poll_pending_hla_loads = lambda: set()
+    connector._record_load_bytes = lambda: None
+    connector._bind = bind
+    return connector, submitted, event_seq, destroyed, finished_dumps
+
+
+def _req_meta(keys, vllm_ids, gids=None):
+    return SimpleNamespace(
+        dump_block_ids=(list(keys), list(vllm_ids)),
+        dump_group_ids=list(gids if gids is not None else [0] * len(keys)),
+        dump_full_attn_count=0,
+    )
+
+
+def test_hla_layerwise_defer_finalize_aclgraph_splits_finished_and_active(hla):
+    conn, submitted, event_seq, _destroyed, _fin = _defer_finalize_hla_connector(
+        hla, layerwise=True
+    )
+    meta = hla.UCMConnectorMetadata(
+        {
+            "r_fin": _req_meta([b"fin_0"], [1]),
+            "r_active": _req_meta([b"act_0"], [2]),
+        },
+        set(),
+        dump_batch_id=7,
+    )
+    conn._bind(meta)
+
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    assert conn._wait_for_save_called is False
+    assert conn._dumped_layers == set()
+    assert conn._dumped_group_slots == set()
+    assert conn._dump_tasks == []
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+    assert {(k, s) for t in submitted for k, s in zip(t["keys"], t["slots"])} == {
+        (b"fin_0", 0),
+        (b"fin_0", 1),
+        (b"fin_0", 2),
+    }
+    assert all(t["event"] == 10 for t in submitted)
+
+    # Complete r_fin before wait_for_save to ensure wait_for_save does not
+    # re-add r_fin to _async_dump_req_ids.
+    for t in submitted:
+        t["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin"}, None)
+    assert "r_fin" not in conn._async_dump_req_ids
+
+    # Simulate speculator.propose() advancing the compute stream.
+    event_seq[0] = 20
+    conn.wait_for_save()
+
+    pairs = [(k, s) for t in submitted for k, s in zip(t["keys"], t["slots"])]
+    assert len(pairs) == len(set(pairs)) == 6
+    active_tasks = [t for t in submitted if b"act_0" in t["keys"]]
+    assert len(active_tasks) == 3
+    assert all(t["event"] == 20 for t in active_tasks)
+    assert "r_fin" not in conn._async_dump_req_ids
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+
+    for t in active_tasks:
+        t["done"] = True
+    conn._dump_batches_reaped_this_step = False
+    assert conn.get_finished(set()) == (None, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {7: 1}
+
+
+def test_hla_layerwise_defer_finalize_eager_holds_r_fin_until_target_tasks_finish(hla):
+    conn, submitted, event_seq, _destroyed, _fin = _defer_finalize_hla_connector(
+        hla, layerwise=True
+    )
+    meta = hla.UCMConnectorMetadata(
+        {
+            "r_fin": _req_meta([b"fin_0"], [1]),
+            "r_active": _req_meta([b"act_0"], [2]),
+        },
+        set(),
+        dump_batch_id=9,
+    )
+    conn._bind(meta)
+
+    # Eager target forward submits slot 0 for both requests.
+    conn.save_kv_layer("full0", None, None)
+    assert len(submitted) == 1
+    assert set(submitted[0]["keys"]) == {b"fin_0", b"act_0"}
+    assert submitted[0]["slots"] == [0, 0]
+    assert submitted[0]["event"] == 10
+
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    assert conn._wait_for_save_called is False
+    assert conn._dumped_layers == {"full0"}
+    assert conn._dumped_group_slots == {(0, 0)}
+    assert len(conn._dump_tasks) == 1
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+    flush_tasks = submitted[1:]
+    assert {(k, s) for t in flush_tasks for k, s in zip(t["keys"], t["slots"])} == {
+        (b"fin_0", 1),
+        (b"fin_0", 2),
+    }
+
+    # Even if r_fin's tail/commit finish early, slot 0 is still in flight.
+    for t in flush_tasks:
+        t["done"] = True
+    assert conn.get_finished(set()) == (None, None)
+
+    event_seq[0] = 20
+    conn.wait_for_save()
+    pairs = [(k, s) for t in submitted for k, s in zip(t["keys"], t["slots"])]
+    assert len(pairs) == len(set(pairs)) == 6
+    active_tail = submitted[3:]
+    assert {(k, s) for t in active_tail for k, s in zip(t["keys"], t["slots"])} == {
+        (b"act_0", 1),
+        (b"act_0", 2),
+    }
+    assert all(t["event"] == 20 for t in active_tail)
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+
+    for t in submitted:
+        t["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin"}, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {9: 1}
+
+
+def test_hla_layerwise_defer_finalize_fin_only_reports_batch_id_once(hla):
+    conn, submitted, _event_seq, _destroyed, _fin = _defer_finalize_hla_connector(
+        hla, layerwise=True
+    )
+    meta = hla.UCMConnectorMetadata(
+        {"r_fin": _req_meta([b"fin_0"], [1])},
+        set(),
+        dump_batch_id=11,
+    )
+    conn._bind(meta)
+
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    assert conn._reported_dump_batch_id is True
+    assert len(submitted) == 3
+
+    conn.wait_for_save()
+    assert len(submitted) == 3
+    for t in submitted:
+        t["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin"}, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {11: 1}
+
+
+def test_hla_direct_defer_finalize_splits_and_fin_only(hla):
+    conn, submitted, event_seq, _destroyed, _fin = _defer_finalize_hla_connector(
+        hla, layerwise=False
+    )
+    conn._bind(
+        hla.UCMConnectorMetadata(
+            {
+                "r_fin": _req_meta([b"fin_0"], [1]),
+                "r_active": _req_meta([b"act_0"], [2]),
+            },
+            set(),
+            dump_batch_id=13,
+        )
+    )
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    assert conn._wait_for_save_called is False
+    assert [t["keys"] for t in submitted] == [[b"fin_0"]]
+    assert submitted[0]["event"] == 10
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+
+    submitted[0]["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin"}, None)
+    assert "r_fin" not in conn._async_dump_req_ids
+
+    event_seq[0] = 20
+    conn.wait_for_save()
+    assert [t["keys"] for t in submitted] == [[b"fin_0"], [b"act_0"]]
+    assert submitted[1]["event"] == 20
+    assert "r_fin" not in conn._async_dump_req_ids
+    submitted[1]["done"] = True
+    conn._dump_batches_reaped_this_step = False
+    assert conn.get_finished(set()) == (None, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {13: 1}
+
+    submitted.clear()
+    conn._connector_worker_meta.completed_dump_batches.clear()
+    conn._bind(
+        hla.UCMConnectorMetadata(
+            {"r_fin2": _req_meta([b"fin_1"], [3])},
+            set(),
+            dump_batch_id=14,
+        )
+    )
+    assert conn.get_finished({"r_fin2"}) == (None, None)
+    assert conn.get_finished({"r_fin2"}) == (None, None)
+    conn.wait_for_save()
+    assert [t["keys"] for t in submitted] == [[b"fin_1"]]
+    submitted[0]["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin2"}, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {14: 1}

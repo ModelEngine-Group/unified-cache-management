@@ -2108,6 +2108,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._pending_load_tasks: dict[str, PendingLoadTask] = {}
         self._wait_for_save_called: bool = False
         self._flushed_final_dump_req_ids: set[str] = set()
+        self._reported_dump_batch_id: bool = False
         self._bound_async_load_event = 0
         self._async_load_event_refs: dict[int, int] = {}
         self._finished_async_load_req_ids: set[str] = set()
@@ -3396,6 +3397,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._release_bound_async_load_event()
         self._wait_for_save_called = False
         self._flushed_final_dump_req_ids = set()
+        self._reported_dump_batch_id = False
         self._dump_batches_reaped_this_step = False
         if getattr(self, "_failure_req_ids", None):
             self._failure_req_ids.clear()
@@ -3838,6 +3840,12 @@ class UCMDirectConnector(KVConnectorBase_V1):
             for batch in self._dump_batches
             for request_id in batch.request_ids
         }
+        if getattr(self, "_dump_tasks", None):
+            step_dumped = getattr(self, "_step_dumped_req_ids", None)
+            if step_dumped:
+                dumping_req_ids.update(step_dumped)
+            elif getattr(self, "_dump_plan", None) is not None:
+                dumping_req_ids.update(self._dump_plan[3])
         dump_done_req_ids = self._finished_dumping_req_ids - dumping_req_ids
         self._finished_dumping_req_ids -= dump_done_req_ids
         self._async_dump_req_ids.difference_update(dump_done_req_ids)

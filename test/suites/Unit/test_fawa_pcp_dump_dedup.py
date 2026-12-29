@@ -261,7 +261,9 @@ ALL_KEYS = sorted(k for r in _requests().values() for k in r.dump_keys)
 
 
 def _run_wait_for_save(owner_rank, owner_size, *, wa_block_wise):
-    methods = _load_hma_methods({"wait_for_save", "_get_mla_dump_slice"})
+    methods = _load_hma_methods(
+        {"_submit_fawa_dump_plans", "wait_for_save", "_get_mla_dump_slice"}
+    )
     methods["UCMFAWAConnectorMetadata"] = NS
     methods["ucmmetrics"] = NS(update_stats=lambda _stats: None)
     submitted = {}
@@ -305,6 +307,9 @@ def _run_wait_for_save(owner_rank, owner_size, *, wa_block_wise):
     )
     connector._get_mla_dump_slice = types.MethodType(
         methods["_get_mla_dump_slice"], connector
+    )
+    connector._submit_fawa_dump_plans = types.MethodType(
+        methods["_submit_fawa_dump_plans"], connector
     )
     methods["wait_for_save"](connector)
     assert connector._async_dump_req_ids == {
