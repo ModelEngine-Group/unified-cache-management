@@ -4,7 +4,7 @@
 
 典型收益场景：同一批图片/视频被多个请求反复引用，例如多轮图文问答、重复素材审核、批量图片打标等。图片越大、重复次数越多，收益越明显。
 
-本文介绍如何拉起服务、配置 YAML 并验证效果。内部实现（chunk 切分、key 编码、失败语义等）见 [UCM EC Connector 设计](../design-docs/ucm-ec-connector.md)。
+本文介绍如何拉起服务、配置 YAML 并验证效果。内部实现（chunk 切分、key 编码、失败语义等）见 [UCM EC Connector 设计](../../developer-guide/design-docs/ucm-ec-connector.md)。
 
 ## 前提条件
 
@@ -101,7 +101,7 @@ ucm_ec_connector:
   - **何时需要手配**：仅当部署**独立的 `ec_consumer`**（不经过 E 节点 EPD 宽度透传、自身也不作为 Producer 执行启动实测），**且**开启了多模态视频剪枝（如 EVS / VidCom2）或使用了特殊输出宽度的模型时，才需要手动配置。
   - **如何获取准确值**：**不要只查模型 `config.json`**——视频剪枝附加的位置通道（如 Qwen2.5-VL `+4`、Qwen3-VL `+5`）是模型前向时动态拼接的，`config.json` 中没有记录。最可靠的获取方式是启动一次 Producer（开启 `UCM_LOG_LEVEL=debug`），直接取日志 `EC dump item ...: shape=[N, D]` 中的 `D`（或 vLLM 实测的 `mm_encoder_output_widths`）填入。
 
-完整内部设计与字段说明见[设计文档](../design-docs/ucm-ec-connector.md)。
+完整内部设计与字段说明见[设计文档](../../developer-guide/design-docs/ucm-ec-connector.md)。
 
 ## 测试效果
 
@@ -314,7 +314,7 @@ python -m unittest discover -s test -p test_ucm_ec_config.py -v
 | PD：`EC load item` | 首次请求从 UCM 加载对应 identifier |
 | PD：`EC local cache reuse` | 重复请求直接复用本地 EC |
 
-测试只检查本次请求新增的日志，避免历史记录满足交接断言。第二次和第三次请求要求该 identifier 的 PD load 增量为零。参数与实现见[设计文档](../design-docs/ucm-ec-connector.md)。
+测试只检查本次请求新增的日志，避免历史记录满足交接断言。第二次和第三次请求要求该 identifier 的 PD load 增量为零。参数与实现见[设计文档](../../developer-guide/design-docs/ucm-ec-connector.md)。
 
 当前 Cache2 对 DRAM READY 命中跳过后端写入。共享文件被删除后，冷 PD 可能在可见性等待处超时；热 PD 可继续复用本地 EC。
 
@@ -345,7 +345,7 @@ ucm_ec_connector:
 ```
 
 - **与 UCM KV Connector 共存时**：Store 层底层指标由 KV Connector 统一注册与暴露，EC Connector 仅注册 `ec_*` 指标，避免重复注册冲突；单独启用 EC Connector 时，EC 会一并接管 Store 层指标。
-- **Grafana 可视化**：可直接导入仓库模板 `examples/metrics/grafana_connector.json`，展开页面最底部默认折叠的 **Encoder Cache Connector (EC)** 分组即可查看全部 29 项 EC 指标（命中率对比、四分类评估速率、读写带宽、块粒度、在途保存、耗时分布、EPD 与异常计数）；单独启用 EC 时还可配合 `examples/metrics/grafana_store.json` 查看底层 Store 指标。配置 Prometheus 抓取见[观测能力指南](../../user-guide/observability/metrics.md)。
+- **Grafana 可视化**：可直接导入仓库模板 `examples/metrics/grafana_connector.json`，展开页面最底部默认折叠的 **Encoder Cache Connector (EC)** 分组即可查看全部 29 项 EC 指标（命中率对比、四分类评估速率、读写带宽、块粒度、在途保存、耗时分布、EPD 与异常计数）；单独启用 EC 时还可配合 `examples/metrics/grafana_store.json` 查看底层 Store 指标。配置 Prometheus 抓取见[观测能力指南](../observability/metrics.md)。
 - **分层日志**：`INFO` 级别在每条请求结束时打印一条 `EC request summary` 四分类汇总；开启 `UCM_LOG_LEVEL=debug` 后可查看逐条 `EC load item` / `EC dump item` / `EC cached saves` / `EC local cache reuse` 细节。
 
 ## 进阶：与 KV Connector 同时启用
@@ -376,4 +376,4 @@ vllm serve /models/Qwen3.8-27B-w8a8 \
 
 - 为同一节点上所有 Cache2 memfd 分配预留足够的主机内存；
 - 前台服务通过 Ctrl+C 退出；容器服务使用正常的停止流程释放设备资源；
-- load 失败会使实例进入错误状态，通过重启恢复服务；处理细节见[设计文档](../design-docs/ucm-ec-connector.md)第 7 节。
+- load 失败会使实例进入错误状态，通过重启恢复服务；处理细节见[设计文档](../../developer-guide/design-docs/ucm-ec-connector.md)第 7 节。
