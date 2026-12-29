@@ -1630,6 +1630,37 @@ def test_dump_uses_exact_engine_checkpoint_block(
     assert dispatch.dump_full_attn_count == 1
 
 
+def test_step_end_dump_does_not_swallow_smaller_engine_offer(hla, state_connector):
+    # The step ends on the prompt's last LCM boundary while the engine only
+    # offers the smaller internal checkpoint. The per-step dump must not
+    # raise the watermark that suppresses the engine's offer.
+    state_connector.group_manager.compute_mamba_align_state_hash = MagicMock(
+        side_effect=lambda group, seq_len, ids: b"state-%d" % seq_len
+    )
+    req_meta = _restore_request_meta(hla)
+    req_meta.token_processed = 0
+    state_connector.requests_meta = {"req": req_meta}
+    state_connector._async_load_req_ids.add("req")
+    output = SimpleNamespace(
+        scheduled_new_reqs=[
+            SimpleNamespace(req_id="req", block_ids=([11, 12], [21, 22, 23]))
+        ],
+        scheduled_cached_reqs=[],
+        num_scheduled_tokens={"req": 8},
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        kv_connector_block_state=SimpleNamespace(
+            boundary_state_offloads={"req": [(1, 99, 4)]}
+        ),
+    )
+    dispatch = state_connector.build_connector_meta(output).request_meta["req"]
+    assert dispatch.dump_block_ids == (
+        [b"fa0", b"fa1", b"state-8", b"state-4"],
+        [11, 12, 22, 99],
+    )
+    assert dispatch.dump_group_ids == [0, 0, 1, 1]
+
+
 def test_cuda_blhnc_store_aligns_io_without_padding_copy_lengths(hla):
     hla.current_platform.is_cuda = lambda: True
     connector = hla.UCMHybridLinearAttentionConnector()

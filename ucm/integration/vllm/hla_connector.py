@@ -3730,6 +3730,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             req_id: frozenset((gid, boundary) for gid, _block_id, boundary in offers)
             for req_id, offers in (boundary_offloads or {}).items()
         }
+        dumped_before_step: dict[str, dict[int, int]] = {}
 
         preempted_req_ids, resumed_req_ids = self._record_meta_preemptions(
             scheduler_output
@@ -3748,6 +3749,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 request, "num_computed_tokens", req_meta.token_processed
             )
             self._reconcile_retained_hbm_partial_hit(req_meta, engine_hit_tokens)
+            dumped_before_step[request_id] = dict(req_meta.last_dumped_state_boundary)
             dispatch = self._generate_hla_dispatch_meta(
                 req_meta,
                 scheduler_output.num_scheduled_tokens[request_id],
@@ -3877,6 +3879,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 new_block_ids = (
                     empty_per_group if raw_new_block_ids is None else raw_new_block_ids
                 )
+            dumped_before_step[request_id] = dict(req_meta.last_dumped_state_boundary)
             dispatch = self._generate_hla_dispatch_meta(
                 req_meta,
                 new_tokens,
@@ -3912,6 +3915,12 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             req_meta = self.requests_meta.get(request_id)
             if req_meta is None:
                 continue
+            # Dedup against the watermark from before this step: the per-step
+            # dump may have raised it for a larger boundary, which must not
+            # swallow a smaller offer from the same step.
+            prev_dumped = dumped_before_step.get(
+                request_id, req_meta.last_dumped_state_boundary
+            )
             # Multiple offers for one prefix share a Store key. Use the last
             # snapshot and preserve the full-attention prefix of the dump list.
             checkpoints = {
@@ -3930,7 +3939,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 if (
                     lcm_block_size > 0
                     and boundary % lcm_block_size == 0
-                    and boundary <= req_meta.last_dumped_state_boundary.get(gid, 0)
+                    and boundary <= prev_dumped.get(gid, 0)
                 ):
                     continue
                 if boundary % self.group_manager.lcm_block_size != 0:
