@@ -908,6 +908,7 @@ class UCMFAWAConnectorMetadata(KVConnectorMetadata):
     # Set when the scheduler holds a block-pool reference on the window blocks
     # this step dumps. Each worker must report the id once its dumps finish.
     dump_batch_id: Optional[int] = None
+    step_id: int = 0
 
 
 @dataclass
@@ -1137,7 +1138,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 self._seed = self.request_hasher.seed
 
     def _expand_dump_keys_for_all_ranks(
-        self, dump_keys: list[bytes]
+        self,
+        dump_keys: list[bytes],
+        dump_full_attn_count: int = 0,
+        dump_group_ids: Optional[list[int]] = None,
     ) -> list[tuple[str, bytes]]:
         # FAWA workers dump and lookup the Scheduler dump_keys themselves.
         # MLA and non-MLA share that namespace; do not rehash other TP ranks.
@@ -2798,13 +2802,15 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 for block_id in group_block_ids
             )
             dump_batch_id = self._pin_dump_blocks(window_block_ids)
-        self._begin_step_dump_keys()
+        step_id = self._begin_step_dump_keys()
         for request_id, dispatch in requests_dispatch_meta.items():
-            self._record_step_dump_keys(request_id, dispatch.dump_keys)
+            if self._should_record_step_dump_keys(request_id, dispatch):
+                self._record_step_dump_keys(request_id, dispatch.dump_keys)
         return UCMFAWAConnectorMetadata(
             requests_dispatch_meta,
             preempted_req_ids,
             dump_batch_id=dump_batch_id,
+            step_id=step_id,
         )
 
     def request_finished_all_groups(

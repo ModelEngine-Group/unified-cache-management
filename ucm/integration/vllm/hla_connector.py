@@ -132,6 +132,7 @@ class HLAWorkerMetadata(UCMWorkerMetadata):
         assert self.is_mla == other.is_mla
         assert self.dcp_world_size == other.dcp_world_size
 
+        self._merge_dump_key_step_id(other)
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
@@ -2858,6 +2859,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         """
         if not dump_keys:
             return [], []
+        if getattr(self, "group_manager", None) is not None:
+            self._refresh_hla_state_group_ids()
         group_ids = list(dump_group_ids or [])
         state_ids = getattr(self, "_state_group_ids", None) or set()
         if group_ids and len(group_ids) == len(dump_keys) and state_ids:
@@ -2889,10 +2892,28 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             return list(keys)
         return [hasher(key) for key in keys]
 
+    def _refresh_hla_state_group_ids(self) -> None:
+        manager = getattr(self, "group_manager", None)
+        if manager is None:
+            return
+        self._state_group_ids = {
+            group.group_id for group in getattr(manager, "state_groups", ())
+        }
+
+    def _ensure_hla_dcp_shard_hashers(self) -> dict[int, RequestHasher]:
+        hashers = getattr(self, "_dcp_shard_hashers", None)
+        if hashers is None:
+            hashers = self._dcp_shard_hashers = {}
+        dcp_world_size = int(getattr(self, "dcp_world_size", 1) or 1)
+        for dcp_rank in range(1, dcp_world_size):
+            hashers.setdefault(dcp_rank, RequestHasher(f"dcp_rank={dcp_rank}"))
+        return hashers
+
     def _hla_dcp_fa_keys(self, stage_fa_keys: list[bytes]) -> list[bytes]:
         keys = list(stage_fa_keys)
+        hashers = self._ensure_hla_dcp_shard_hashers()
         for dcp_rank in range(1, int(getattr(self, "dcp_world_size", 1) or 1)):
-            shard_hasher = RequestHasher(f"dcp_rank={dcp_rank}")
+            shard_hasher = hashers[dcp_rank]
             keys.extend(shard_hasher(key) for key in stage_fa_keys)
         return keys
 
@@ -2964,8 +2985,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         recorded = getattr(self, "_step_dump_keys", None)
         if recorded is None:
             recorded = self._step_dump_keys = {}
-        recorded[request_id] = self._expand_dump_keys_for_all_ranks(
-            dump_keys, dump_full_attn_count, dump_group_ids
+        super()._record_step_dump_keys(
+            request_id, dump_keys, dump_full_attn_count, dump_group_ids
         )
 
     def _lookup_all_stages(
@@ -3112,6 +3133,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             ),
             block_hash_cache_size=getattr(self, "block_hash_cache_size", 0),
         )
+        self._refresh_hla_state_group_ids()
         lcm_block_size = self.group_manager.lcm_block_size
         self.block_size = lcm_block_size
         self.hash_block_size = lcm_block_size
@@ -4165,19 +4187,21 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             self._pin_dump_blocks(state_block_ids) if state_block_ids else None
         )
 
-        self._begin_step_dump_keys()
+        step_id = self._begin_step_dump_keys()
         for request_id, dispatch in requests_dispatch_meta.items():
-            self._record_step_dump_keys(
-                request_id,
-                dispatch.dump_block_ids[0],
-                getattr(dispatch, "dump_full_attn_count", 0),
-                getattr(dispatch, "dump_group_ids", []),
-            )
+            if self._should_record_step_dump_keys(request_id, dispatch):
+                self._record_step_dump_keys(
+                    request_id,
+                    dispatch.dump_block_ids[0],
+                    getattr(dispatch, "dump_full_attn_count", 0),
+                    getattr(dispatch, "dump_group_ids", []),
+                )
 
         return UCMConnectorMetadata(
             requests_dispatch_meta,
             preempted_req_ids,
             dump_batch_id=dump_batch_id,
+            step_id=step_id,
         )
 
     def _scope_blocks(self, ucm_ids, vllm_ids, group_ids, full_attn_count, is_dump):

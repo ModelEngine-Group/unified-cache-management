@@ -26,6 +26,14 @@ from ucm.logger import init_logger
 
 logger = init_logger(__name__)
 
+_LOG_KEY_LIMIT = 8
+
+
+def _format_ranked_keys(ranked_keys: list[tuple[str, bytes]]) -> str:
+    return ", ".join(
+        f"rank={rank} key={key.hex()}" for rank, key in ranked_keys[:_LOG_KEY_LIMIT]
+    )
+
 
 class FailedDumpKeySet:
     def __init__(self, capacity: int = 2_000_000) -> None:
@@ -34,24 +42,33 @@ class FailedDumpKeySet:
 
     def add(self, request_id: str, ranked_keys: list[tuple[str, bytes]]) -> None:
         inserted: list[tuple[str, bytes]] = []
+        evicted: list[tuple[str, str, bytes]] = []
         for rank, key in ranked_keys:
             if key in self._keys:
                 continue
             while len(self._keys) >= self._capacity:
-                evicted_key, (evicted_rank, _) = self._keys.popitem(last=False)
-                logger.warning(
-                    "Evicted failed dump key; lookup may hit it again. "
-                    "rank=%s key=%s",
-                    evicted_rank,
-                    evicted_key.hex(),
+                evicted_key, (evicted_rank, evicted_req) = self._keys.popitem(
+                    last=False
                 )
+                evicted.append((evicted_req, evicted_rank, evicted_key))
             self._keys[key] = (rank, request_id)
             inserted.append((rank, key))
+        if evicted:
+            logger.warning(
+                "Evicted failed dump keys; lookup may hit them again. "
+                "count=%s examples=%s",
+                len(evicted),
+                ", ".join(
+                    f"request={req} rank={rank} key={key.hex()}"
+                    for req, rank, key in evicted[:_LOG_KEY_LIMIT]
+                ),
+            )
         if inserted:
             logger.warning(
-                "Recorded failed dump keys for request %s: %s",
+                "Recorded failed dump keys for request %s: total=%s examples=%s",
                 request_id,
-                ", ".join(f"rank={rank} key={key.hex()}" for rank, key in inserted),
+                len(inserted),
+                _format_ranked_keys(inserted),
             )
 
     def __contains__(self, key: bytes) -> bool:

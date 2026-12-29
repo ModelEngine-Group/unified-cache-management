@@ -48,6 +48,9 @@ def connector(layerwise=False):
         "_clear_load_failure",
         "_expand_dump_keys_for_all_ranks",
         "_begin_step_dump_keys",
+        "_dispatch_dump_keys",
+        "_dispatch_has_load",
+        "_should_record_step_dump_keys",
         "_record_step_dump_keys",
     }
     cls.body = [
@@ -112,9 +115,11 @@ def connector(layerwise=False):
 
 
 class Metadata:
-    def __init__(self, plans, preempted):
+    def __init__(self, plans, preempted, dump_batch_id=None, step_id=0):
         self.request_meta = plans
         self.preempted_req_ids = preempted
+        self.dump_batch_id = dump_batch_id
+        self.step_id = step_id
 
 
 def schedule(obj, new_dump=False):

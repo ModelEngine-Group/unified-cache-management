@@ -349,7 +349,8 @@ def _build_fawa_stub(
         _gpu_block_pool=gpu_pool,
         request_hasher=req_hasher,
         request_block_hasher=req_hasher.make_request_block_hasher(hash_block_size),
-        _begin_step_dump_keys=lambda: None,
+        _begin_step_dump_keys=lambda: 1,
+        _should_record_step_dump_keys=lambda *_args, **_kwargs: True,
         _record_step_dump_keys=lambda *_args, **_kwargs: None,
     )
     for name in hma_method_names | ucm_method_names:

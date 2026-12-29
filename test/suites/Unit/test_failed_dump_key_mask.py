@@ -66,11 +66,18 @@ def _direct_connector_cls():
                 "_step_dump_key_maps_for_mask",
                 "_retire_step_dump_keys",
                 "_record_step_dump_keys",
+                "_dispatch_dump_keys",
+                "_dispatch_has_load",
+                "_should_record_step_dump_keys",
+                "_expand_recorded_dump_keys",
                 "_lookup_one_stage",
                 "_lookup_all_stages",
                 "_get_lookup_pool",
                 "update_connector_output",
                 "_mask_failed_dump_keys",
+                "_retire_finished_req_id",
+                "_clear_load_failure",
+                "_resume_range_has_failed_dump_key",
             },
         )
 
@@ -123,6 +130,8 @@ def _hla_connector_cls(direct_cls):
                 "_hla_stage_dump_keys",
                 "_hla_dcp_fa_keys",
                 "_hla_rank_hashers_for_stage",
+                "_refresh_hla_state_group_ids",
+                "_ensure_hla_dcp_shard_hashers",
                 "_lookup_all_stages",
             },
             bases=(direct_cls,),
@@ -140,6 +149,7 @@ def make_direct_scheduler(is_mla: bool, tp_size: int):
     connector = UCMDirectConnector.__new__(UCMDirectConnector)
     connector.is_mla = is_mla
     connector.dcp_world_size = 1
+    connector.cp_world_size = 1
     connector._other_rank_hashers = (
         []
         if is_mla
@@ -263,6 +273,27 @@ def test_fifo_evicts_oldest_key_when_full():
     assert b"a" not in keys
     assert b"b" in keys
     assert b"c" in keys
+
+
+def test_insert_and_evict_logs_are_summarized(caplog):
+    keys = FailedDumpKeySet(capacity=2)
+    ranked = [("0", bytes([i])) for i in range(10)]
+    with caplog.at_level("WARNING"):
+        keys.add("req-a", ranked[:2])
+        keys.add("req-b", ranked[2:])
+    insert_logs = [
+        r.message for r in caplog.records if "Recorded failed dump keys" in r.message
+    ]
+    evict_logs = [
+        r.message for r in caplog.records if "Evicted failed dump keys" in r.message
+    ]
+    assert insert_logs
+    assert "total=8" in insert_logs[-1]
+    assert insert_logs[-1].count("key=") <= 8
+    assert evict_logs
+    assert "count=" in evict_logs[-1]
+    assert "req-a" in evict_logs[-1]
+    assert evict_logs[-1].count("key=") <= 8
 
 
 def test_valid_prefix_truncates_at_first_masked_key():
@@ -413,7 +444,15 @@ def test_dcp_records_scheduler_shard_keys_without_rehash():
 
 def test_mla_dcp_records_already_expanded_shard_keys():
     connector = make_direct_scheduler(is_mla=True, tp_size=2)
-    connector.dcp_world_size = 2
+    connector.cp_world_size = 2
+    expanded = connector._expand_dump_keys_for_all_ranks([b"shard-0", b"shard-1"])
+    assert expanded == [("0", b"shard-0"), ("0", b"shard-1")]
+
+
+def test_cp_mla_dcp_uses_cp_world_size_for_shard_labels():
+    connector = make_direct_scheduler(is_mla=True, tp_size=2)
+    connector.dcp_world_size = 1
+    connector.cp_world_size = 2
     expanded = connector._expand_dump_keys_for_all_ranks([b"shard-0", b"shard-1"])
     assert expanded == [("0", b"shard-0"), ("0", b"shard-1")]
 
@@ -422,24 +461,60 @@ def test_record_step_dump_keys_stores_expanded_rank_keys():
     connector = make_direct_scheduler(is_mla=False, tp_size=2)
     rank0 = b"r0-key"
     connector._record_step_dump_keys("req-a", [rank0])
-    assert connector._step_dump_keys["req-a"] == (
-        connector._expand_dump_keys_for_all_ranks([rank0])
+    assert connector._step_dump_keys["req-a"]["dump_keys"] == [rank0]
+    assert connector._expand_recorded_dump_keys(
+        connector._step_dump_keys["req-a"]
+    ) == connector._expand_dump_keys_for_all_ranks([rank0])
+
+
+def test_record_keeps_raw_dump_keys_until_mask():
+    connector = make_direct_scheduler(is_mla=False, tp_size=2)
+    step_id = connector._begin_step_dump_keys()
+    connector._record_step_dump_keys("req-a", [b"r0-key"])
+    assert step_id == 1
+    assert connector._step_dump_keys["req-a"]["dump_keys"] == [b"r0-key"]
+
+
+def test_decode_dump_without_load_is_not_recorded():
+    connector = make_direct_scheduler(is_mla=False, tp_size=2)
+    connector._begin_step_dump_keys()
+    dispatch = NS(load_block_ids=([], []), dump_block_ids=([b"decode"], [1]))
+    if connector._should_record_step_dump_keys("req-a", dispatch):
+        connector._record_step_dump_keys("req-a", dispatch.dump_block_ids[0])
+    assert "req-a" not in connector._step_dump_keys
+
+
+def test_load_step_dump_keys_are_recorded():
+    connector = make_direct_scheduler(is_mla=False, tp_size=2)
+    connector._begin_step_dump_keys()
+    dispatch = NS(load_block_ids=([b"load"], [1]), dump_block_ids=([b"dump"], [2]))
+    if connector._should_record_step_dump_keys("req-a", dispatch):
+        connector._record_step_dump_keys("req-a", dispatch.dump_block_ids[0])
+    assert connector._step_dump_keys["req-a"]["dump_keys"] == [b"dump"]
+
+
+def test_direct_record_helper_keeps_only_load_step_dump_keys():
+    connector = make_direct_scheduler(is_mla=False, tp_size=2)
+    step_id = connector._begin_step_dump_keys()
+    load_dispatch = NS(
+        load_block_ids=([b"l0"], [1]),
+        dump_block_ids=([b"d0"], [2]),
     )
-
-
-def test_direct_build_connector_meta_records_scheduler_dump_keys():
-    meta_src = _class_method_source("UCMDirectConnector", "build_connector_meta")
-    begin_src = _class_method_source("UCMDirectConnector", "_begin_step_dump_keys")
-    assert "_begin_step_dump_keys" in meta_src
-    assert "self._step_dump_keys = {}" in begin_src
-    assert "pending.append(self._step_dump_keys)" in begin_src
-    assert "dispatch.dump_block_ids[0]" in meta_src
-    assert "_record_step_dump_keys" in meta_src
-    record_at = meta_src.find("_record_step_dump_keys")
-    return_at = meta_src.rfind("return UCMConnectorMetadata")
-    assert record_at != -1
-    assert return_at != -1
-    assert record_at < return_at
+    decode_dispatch = NS(
+        load_block_ids=([], []),
+        dump_block_ids=([b"d1"], [3]),
+    )
+    for req_id, dispatch in (
+        ("load-req", load_dispatch),
+        ("decode-req", decode_dispatch),
+    ):
+        if connector._should_record_step_dump_keys(req_id, dispatch):
+            connector._record_step_dump_keys(req_id, dispatch.dump_block_ids[0])
+    assert step_id == 1
+    assert connector._pending_step_dump_keys[step_id] is connector._step_dump_keys
+    assert "load-req" in connector._step_dump_keys
+    assert "decode-req" not in connector._step_dump_keys
+    assert connector._step_dump_keys["load-req"]["dump_keys"] == [b"d0"]
 
 
 def test_layerwise_inherits_direct_dump_key_recording():
@@ -475,35 +550,48 @@ def test_fawa_records_dump_keys_for_failed_request():
     connector = make_fawa_scheduler(is_mla=False, tp_size=2)
     connector._step_dump_keys = {}
     connector._record_step_dump_keys("req-a", [b"fa-key"])
-    ranks_and_keys = connector._step_dump_keys["req-a"]
+    ranks_and_keys = connector._expand_recorded_dump_keys(
+        connector._step_dump_keys["req-a"]
+    )
     assert ranks_and_keys == [("shared", b"fa-key")]
 
 
 def test_fawa_mla_records_shared_dump_keys_once():
     connector = make_fawa_scheduler(is_mla=True, tp_size=2)
     connector._record_step_dump_keys("req-a", [b"shared-key"])
-    assert connector._step_dump_keys["req-a"] == [("shared", b"shared-key")]
+    assert connector._expand_recorded_dump_keys(connector._step_dump_keys["req-a"]) == [
+        ("shared", b"shared-key")
+    ]
 
 
-def test_fawa_build_connector_meta_records_dispatch_dump_keys():
-    meta_src = _class_method_source(
-        "UCMFAWAConnector", "build_connector_meta", path=HMA_CONNECTOR_PATH
-    )
-    assert "_begin_step_dump_keys" in meta_src
-    assert "dispatch.dump_keys" in meta_src
-    assert "_record_step_dump_keys" in meta_src
-    record_at = meta_src.find("_record_step_dump_keys")
-    return_at = meta_src.rfind("return UCMFAWAConnectorMetadata")
-    assert record_at != -1
-    assert return_at != -1
-    assert record_at < return_at
+def test_fawa_record_helper_keeps_only_load_step_dump_keys():
+    connector = make_fawa_scheduler(is_mla=False, tp_size=2)
+    connector._async_load_req_ids = set()
+    step_id = connector._begin_step_dump_keys()
+    load_dispatch = NS(load_keys=[b"l0"], dump_keys=[b"fa-load"])
+    decode_dispatch = NS(load_keys=[], dump_keys=[b"fa-decode"])
+    for req_id, dispatch in (
+        ("load-req", load_dispatch),
+        ("decode-req", decode_dispatch),
+    ):
+        if connector._should_record_step_dump_keys(req_id, dispatch):
+            connector._record_step_dump_keys(req_id, dispatch.dump_keys)
+    assert step_id == 1
+    assert "load-req" in connector._step_dump_keys
+    assert "decode-req" not in connector._step_dump_keys
+    assert connector._step_dump_keys["load-req"]["dump_keys"] == [b"fa-load"]
 
 
 def test_hla_records_fa_and_state_dump_keys():
     connector = make_hla_scheduler(is_mla=True, tp_size=2)
     connector._step_dump_keys = {}
     connector._record_step_dump_keys("req-a", [b"fa-key", b"state-key"])
-    recorded = {key for _, key in connector._step_dump_keys["req-a"]}
+    recorded = {
+        key
+        for _, key in connector._expand_recorded_dump_keys(
+            connector._step_dump_keys["req-a"]
+        )
+    }
     assert b"fa-key" in recorded
     assert b"state-key" in recorded
 
@@ -512,7 +600,7 @@ def test_hla_mla_records_fa_as_shared_and_state_keys_for_other_ranks():
     connector = make_hla_scheduler(is_mla=True, tp_size=2)
     rank1 = connector._other_rank_hashers[0]
     _record_hla_dump_keys(connector, "req-a", [b"fa-key", b"state-key"], 1, [0, 1])
-    recorded = connector._step_dump_keys["req-a"]
+    recorded = connector._expand_recorded_dump_keys(connector._step_dump_keys["req-a"])
     recorded_keys = {key for _, key in recorded}
     assert ("shared", b"fa-key") in recorded
     assert ("0", b"state-key") in recorded
@@ -525,7 +613,7 @@ def test_hla_non_mla_records_full_attention_keys_per_rank():
     connector = make_hla_scheduler(is_mla=False, tp_size=2)
     rank1 = connector._other_rank_hashers[0]
     _record_hla_dump_keys(connector, "req-a", [b"fa-key", b"state-key"], 0, [0, 1])
-    recorded = connector._step_dump_keys["req-a"]
+    recorded = connector._expand_recorded_dump_keys(connector._step_dump_keys["req-a"])
     recorded_keys = {key for _, key in recorded}
     assert ("0", b"fa-key") in recorded
     assert ("1", rank1(b"fa-key")) in recorded
@@ -540,7 +628,12 @@ def test_hla_non_mla_dcp_records_fa_shards_per_rank_and_keeps_state_unsharded():
     dcp1 = RequestHasher("dcp_rank=1")
     rank1 = connector._other_rank_hashers[0]
     _record_hla_dump_keys(connector, "req-a", [b"fa-key", b"state-key"], 0, [0, 1])
-    recorded_keys = {key for _, key in connector._step_dump_keys["req-a"]}
+    recorded_keys = {
+        key
+        for _, key in connector._expand_recorded_dump_keys(
+            connector._step_dump_keys["req-a"]
+        )
+    }
     assert b"fa-key" in recorded_keys
     assert dcp1(b"fa-key") in recorded_keys
     assert rank1(b"fa-key") in recorded_keys
@@ -556,7 +649,12 @@ def test_hla_pp_records_stage_scoped_lookup_keys():
     stage1 = connector._stage_hashers[1]
     rank1 = RequestHasher("rank=1")
     _record_hla_dump_keys(connector, "req-a", [b"fa-key", b"state-key"], 1, [0, 1])
-    recorded_keys = {key for _, key in connector._step_dump_keys["req-a"]}
+    recorded_keys = {
+        key
+        for _, key in connector._expand_recorded_dump_keys(
+            connector._step_dump_keys["req-a"]
+        )
+    }
     assert b"fa-key" in recorded_keys
     assert stage1(b"fa-key") in recorded_keys
     assert b"state-key" in recorded_keys
@@ -571,7 +669,12 @@ def test_hla_tp1_pcp_records_other_pcp_rank_state_keys():
     connector = make_hla_scheduler(is_mla=True, tp_size=1, pcp_world_size=2)
     pcp1 = connector._other_rank_hashers[0]
     _record_hla_dump_keys(connector, "req-a", [b"fa-key", b"state-key"], 1, [0, 1])
-    recorded_keys = {key for _, key in connector._step_dump_keys["req-a"]}
+    recorded_keys = {
+        key
+        for _, key in connector._expand_recorded_dump_keys(
+            connector._step_dump_keys["req-a"]
+        )
+    }
     assert b"fa-key" in recorded_keys
     assert b"state-key" in recorded_keys
     assert pcp1(b"state-key") in recorded_keys
@@ -583,7 +686,12 @@ def test_hla_tp1_pcp_pp_records_stage_scoped_pcp_state_keys():
     pcp1 = RequestHasher("pcp=1")
     stage1 = connector._stage_hashers[1]
     _record_hla_dump_keys(connector, "req-a", [b"fa-key", b"state-key"], 1, [0, 1])
-    recorded_keys = {key for _, key in connector._step_dump_keys["req-a"]}
+    recorded_keys = {
+        key
+        for _, key in connector._expand_recorded_dump_keys(
+            connector._step_dump_keys["req-a"]
+        )
+    }
     assert b"state-key" in recorded_keys
     assert pcp1(b"state-key") in recorded_keys
     assert stage1(b"state-key") in recorded_keys
@@ -598,7 +706,12 @@ def test_hla_dcp_records_fa_shard_keys_and_keeps_state_unsharded():
     dcp1 = RequestHasher("dcp_rank=1")
     rank1 = connector._other_rank_hashers[0]
     _record_hla_dump_keys(connector, "req-a", [b"fa-key", b"state-key"], 1, [0, 1])
-    recorded_keys = {key for _, key in connector._step_dump_keys["req-a"]}
+    recorded_keys = {
+        key
+        for _, key in connector._expand_recorded_dump_keys(
+            connector._step_dump_keys["req-a"]
+        )
+    }
     assert b"fa-key" in recorded_keys
     assert dcp1(b"fa-key") in recorded_keys
     assert b"state-key" in recorded_keys
@@ -607,22 +720,40 @@ def test_hla_dcp_records_fa_shard_keys_and_keeps_state_unsharded():
     assert rank1(b"fa-key") not in recorded_keys
 
 
-def test_hla_build_connector_meta_records_dispatch_dump_keys():
-    meta_src = _class_method_source(
-        "UCMHybridLinearAttentionConnector",
-        "build_connector_meta",
-        path=HLA_CONNECTOR_PATH,
+def test_hla_record_helper_keeps_only_load_step_dump_keys():
+    connector = make_hla_scheduler(is_mla=True, tp_size=2)
+    connector._async_load_req_ids = set()
+    step_id = connector._begin_step_dump_keys()
+    load_dispatch = NS(
+        load_block_ids=([b"l0"], [1]),
+        dump_block_ids=([b"fa", b"state"], [2, 3]),
+        dump_full_attn_count=1,
+        dump_group_ids=[0, 1],
     )
-    assert "_begin_step_dump_keys" in meta_src
-    assert "dispatch.dump_block_ids[0]" in meta_src
-    assert "dump_full_attn_count" in meta_src
-    assert "dump_group_ids" in meta_src
-    assert "_record_step_dump_keys" in meta_src
-    record_at = meta_src.find("_record_step_dump_keys")
-    return_at = meta_src.rfind("return UCMConnectorMetadata")
-    assert record_at != -1
-    assert return_at != -1
-    assert record_at < return_at
+    decode_dispatch = NS(
+        load_block_ids=([], []),
+        dump_block_ids=([b"fa-decode"], [4]),
+        dump_full_attn_count=1,
+        dump_group_ids=[0],
+    )
+    for req_id, dispatch in (
+        ("load-req", load_dispatch),
+        ("decode-req", decode_dispatch),
+    ):
+        if connector._should_record_step_dump_keys(req_id, dispatch):
+            connector._record_step_dump_keys(
+                req_id,
+                dispatch.dump_block_ids[0],
+                dispatch.dump_full_attn_count,
+                dispatch.dump_group_ids,
+            )
+    assert step_id == 1
+    assert "load-req" in connector._step_dump_keys
+    assert "decode-req" not in connector._step_dump_keys
+    recorded = connector._step_dump_keys["load-req"]
+    assert recorded["dump_keys"] == [b"fa", b"state"]
+    assert recorded["dump_full_attn_count"] == 1
+    assert recorded["dump_group_ids"] == [0, 1]
 
 
 def test_hla_layerwise_inherits_hla_dump_key_recording():
@@ -720,7 +851,7 @@ def test_overlapping_schedule_masks_in_flight_failed_dump_keys():
     connector._failed_dump_keys = FailedDumpKeySet(capacity=16)
     connector._rank_consistency.bind_failed_dump_keys(connector._failed_dump_keys)
 
-    _begin_step_dump_recording(connector)
+    step_n = connector._begin_step_dump_keys()
     connector._record_step_dump_keys("bad", [b"n-bad"])
     connector._record_step_dump_keys("good", [b"n-good"])
     step_n_bad = {
@@ -730,7 +861,7 @@ def test_overlapping_schedule_masks_in_flight_failed_dump_keys():
         key for _, key in connector._expand_dump_keys_for_all_ranks([b"n-good"])
     }
 
-    _begin_step_dump_recording(connector)
+    step_n1 = connector._begin_step_dump_keys()
     connector._record_step_dump_keys("bad", [b"n1-bad"])
     connector._record_step_dump_keys("later", [b"n1-later"])
     step_n1_bad = {
@@ -745,20 +876,29 @@ def test_overlapping_schedule_masks_in_flight_failed_dump_keys():
         "good": object(),
         "later": object(),
     }
-    meta = NS(load_failed_reqs={"bad"}, missing_reqs=set(), completed_dump_batches={})
+    meta = _worker_metadata(
+        load_failed_reqs={"bad"},
+        missing_reqs=set(),
+        completed_dump_batches={},
+        dump_key_step_id=step_n,
+    )
     connector.update_connector_output(
         NS(finished_sending=None, failed_recving=set(), kv_connector_worker_meta=meta)
     )
 
-    for key in step_n_bad:
-        assert key in connector._failed_dump_keys
-    for key in step_n1_bad:
+    for key in step_n_bad | step_n1_bad:
         assert key in connector._failed_dump_keys
     for key in step_n_good | step_n1_later:
         assert key not in connector._failed_dump_keys
+    assert step_n not in connector._pending_step_dump_keys
+    assert step_n1 in connector._pending_step_dump_keys
+    assert "later" in connector._pending_step_dump_keys[step_n1]
 
-    later_meta = NS(
-        load_failed_reqs={"later"}, missing_reqs=set(), completed_dump_batches={}
+    later_meta = _worker_metadata(
+        load_failed_reqs={"later"},
+        missing_reqs=set(),
+        completed_dump_batches={},
+        dump_key_step_id=step_n1,
     )
     connector.update_connector_output(
         NS(
@@ -771,6 +911,7 @@ def test_overlapping_schedule_masks_in_flight_failed_dump_keys():
         assert key in connector._failed_dump_keys
     for key in step_n_good:
         assert key not in connector._failed_dump_keys
+    assert connector._pending_step_dump_keys == {}
 
 
 def test_missing_recorded_dump_keys_are_not_invented():
@@ -896,3 +1037,274 @@ def test_hla_lookup_all_hides_masked_state_key():
     connector.store.lookup.assert_called_once_with([b"state"])
     assert fa_hit == 0
     assert state_hits == [False]
+
+
+def test_empty_step_retires_by_step_id():
+    connector = make_direct_scheduler(is_mla=False, tp_size=2)
+    connector._failed_dump_keys = FailedDumpKeySet(capacity=16)
+    connector.requests_meta = {}
+    step_id = connector._begin_step_dump_keys()
+    later_step = connector._begin_step_dump_keys()
+    meta = _worker_metadata(
+        load_failed_reqs=set(),
+        missing_reqs=set(),
+        completed_dump_batches={},
+        dump_key_step_id=step_id,
+    )
+    connector.update_connector_output(
+        NS(finished_sending=None, failed_recving=set(), kv_connector_worker_meta=meta)
+    )
+    assert step_id not in connector._pending_step_dump_keys
+    assert later_step in connector._pending_step_dump_keys
+
+
+def test_later_step_id_retires_earlier_skipped_drafts():
+    connector = make_direct_scheduler(is_mla=False, tp_size=2)
+    connector._failed_dump_keys = FailedDumpKeySet(capacity=16)
+    connector.requests_meta = {}
+    step1 = connector._begin_step_dump_keys()
+    connector._record_step_dump_keys("req-a", [b"healthy"])
+    step2 = connector._begin_step_dump_keys()
+    meta = _worker_metadata(
+        load_failed_reqs=set(),
+        missing_reqs=set(),
+        completed_dump_batches={},
+        dump_key_step_id=step2,
+    )
+    connector.update_connector_output(
+        NS(finished_sending=None, failed_recving=set(), kv_connector_worker_meta=meta)
+    )
+    assert step1 not in connector._pending_step_dump_keys
+    assert step2 not in connector._pending_step_dump_keys
+    assert connector._pending_step_dump_keys == {}
+
+
+def test_missing_step_id_does_not_retire_drafts():
+    connector = make_direct_scheduler(is_mla=False, tp_size=2)
+    connector._failed_dump_keys = FailedDumpKeySet(capacity=16)
+    connector.requests_meta = {}
+    step_id = connector._begin_step_dump_keys()
+    connector._record_step_dump_keys("req-a", [b"keep"])
+    meta = _worker_metadata(
+        load_failed_reqs=set(),
+        missing_reqs=set(),
+        completed_dump_batches={},
+    )
+    connector.update_connector_output(
+        NS(finished_sending=None, failed_recving=set(), kv_connector_worker_meta=meta)
+    )
+    assert step_id in connector._pending_step_dump_keys
+    assert "req-a" in connector._pending_step_dump_keys[step_id]
+
+
+def test_later_failure_does_not_mask_retired_healthy_dump_keys():
+    connector = make_direct_scheduler(is_mla=False, tp_size=2)
+    connector._failed_dump_keys = FailedDumpKeySet(capacity=16)
+    connector._rank_consistency.bind_failed_dump_keys(connector._failed_dump_keys)
+
+    step1 = connector._begin_step_dump_keys()
+    connector._record_step_dump_keys("req-a", [b"healthy"])
+    healthy = {
+        key
+        for _, key in connector._expand_recorded_dump_keys(
+            connector._step_dump_keys["req-a"]
+        )
+    }
+    connector.requests_meta = {"req-a": object()}
+    connector.update_connector_output(
+        NS(
+            finished_sending=None,
+            failed_recving=set(),
+            kv_connector_worker_meta=_worker_metadata(
+                load_failed_reqs=set(),
+                missing_reqs=set(),
+                completed_dump_batches={},
+                dump_key_step_id=step1,
+            ),
+        )
+    )
+
+    connector._begin_step_dump_keys()  # skipped empty step with no update
+    step3 = connector._begin_step_dump_keys()
+    connector._record_step_dump_keys("req-a", [b"dirty"])
+    dirty = {
+        key
+        for _, key in connector._expand_recorded_dump_keys(
+            connector._step_dump_keys["req-a"]
+        )
+    }
+    connector.requests_meta = {"req-a": object()}
+    connector.update_connector_output(
+        NS(
+            finished_sending=None,
+            failed_recving=set(),
+            kv_connector_worker_meta=_worker_metadata(
+                load_failed_reqs={"req-a"},
+                missing_reqs=set(),
+                completed_dump_batches={},
+                dump_key_step_id=step3,
+            ),
+        )
+    )
+    for key in dirty:
+        assert key in connector._failed_dump_keys
+    for key in healthy:
+        assert key not in connector._failed_dump_keys
+
+
+def test_skipped_empty_step_does_not_false_mask_completed_healthy_keys():
+    connector = make_direct_scheduler(is_mla=False, tp_size=2)
+    connector._failed_dump_keys = FailedDumpKeySet(capacity=16)
+    connector._rank_consistency.bind_failed_dump_keys(connector._failed_dump_keys)
+
+    step1 = connector._begin_step_dump_keys()
+    connector._record_step_dump_keys("req-a", [b"healthy"])
+    healthy = {
+        key
+        for _, key in connector._expand_recorded_dump_keys(
+            connector._step_dump_keys["req-a"]
+        )
+    }
+    connector.requests_meta = {"req-a": object()}
+    # Empty later steps used to skip update, leaving step1 drafts in the queue.
+    connector._begin_step_dump_keys()
+    step3 = connector._begin_step_dump_keys()
+    connector._record_step_dump_keys("req-a", [b"dirty"])
+    dirty = {
+        key
+        for _, key in connector._expand_recorded_dump_keys(
+            connector._step_dump_keys["req-a"]
+        )
+    }
+    connector.update_connector_output(
+        NS(
+            finished_sending=None,
+            failed_recving=set(),
+            kv_connector_worker_meta=_worker_metadata(
+                load_failed_reqs=set(),
+                missing_reqs=set(),
+                completed_dump_batches={},
+                dump_key_step_id=step1,
+            ),
+        )
+    )
+    connector.update_connector_output(
+        NS(
+            finished_sending=None,
+            failed_recving=set(),
+            kv_connector_worker_meta=_worker_metadata(
+                load_failed_reqs={"req-a"},
+                missing_reqs=set(),
+                completed_dump_batches={},
+                dump_key_step_id=step3,
+            ),
+        )
+    )
+    for key in dirty:
+        assert key in connector._failed_dump_keys
+    for key in healthy:
+        assert key not in connector._failed_dump_keys
+
+
+def test_direct_masks_load_failure_once():
+    connector = make_direct_scheduler(is_mla=False, tp_size=2)
+    connector._failed_dump_keys = FailedDumpKeySet(capacity=16)
+    connector._rank_consistency.bind_failed_dump_keys(connector._failed_dump_keys)
+    step_id = connector._begin_step_dump_keys()
+    connector._record_step_dump_keys("bad", [b"dirty"])
+    connector.requests_meta = {"bad": object()}
+    calls = []
+    original = connector._mask_failed_dump_keys
+
+    def wrapped(req_ids):
+        calls.append(set(req_ids))
+        return original(req_ids)
+
+    connector._mask_failed_dump_keys = wrapped
+    meta = _worker_metadata(
+        load_failed_reqs={"bad"},
+        missing_reqs=set(),
+        completed_dump_batches={},
+        dump_key_step_id=step_id,
+    )
+    connector.update_connector_output(
+        NS(finished_sending=None, failed_recving=set(), kv_connector_worker_meta=meta)
+    )
+    assert calls == [{"bad"}]
+
+
+def test_finished_request_keeps_unmasked_dump_key_drafts():
+    connector = make_direct_scheduler(is_mla=False, tp_size=2)
+    connector._failed_dump_keys = FailedDumpKeySet(capacity=16)
+    connector._rank_consistency.bind_failed_dump_keys(connector._failed_dump_keys)
+    step_id = connector._begin_step_dump_keys()
+    connector._record_step_dump_keys("bad", [b"dirty"])
+    connector.requests_meta = {"bad": object()}
+    connector._pending_async_load_dispatches = {}
+    connector._async_load_req_ids = set()
+    connector._retire_finished_req_id("bad", set())
+    assert "bad" in connector._pending_step_dump_keys[step_id]
+    connector.update_connector_output(
+        NS(
+            finished_sending=None,
+            failed_recving=set(),
+            kv_connector_worker_meta=_worker_metadata(
+                load_failed_reqs={"bad"},
+                missing_reqs=set(),
+                completed_dump_batches={},
+                dump_key_step_id=step_id,
+            ),
+        )
+    )
+    dirty = {key for _, key in connector._expand_dump_keys_for_all_ranks([b"dirty"])}
+    for key in dirty:
+        assert key in connector._failed_dump_keys
+
+
+def test_resume_range_detects_masked_middle_key():
+    connector = make_direct_scheduler(is_mla=True, tp_size=1)
+    connector.cp_world_size = 1
+    connector._failed_dump_keys = FailedDumpKeySet(capacity=8)
+    connector._failed_dump_keys.add("bad", [("shared", b"k1")])
+    keys = [b"k0", b"k1", b"k2"]
+    assert connector._resume_range_has_failed_dump_key(keys, 0, 3) is True
+    connector._failed_dump_keys = FailedDumpKeySet(capacity=8)
+    assert connector._resume_range_has_failed_dump_key(keys, 0, 3) is False
+
+
+def test_resume_lookup_misses_when_skipped_range_has_masked_key():
+    connector = make_direct_scheduler(is_mla=True, tp_size=1)
+    connector.cp_world_size = 1
+    manager = RankConsistencyManager(is_scheduler=True, use_consistency_manager=False)
+    failed = FailedDumpKeySet(capacity=8)
+    failed.add("bad", [("shared", b"k1")])
+    manager.bind_failed_dump_keys(failed)
+    connector._failed_dump_keys = failed
+    connector._rank_consistency = manager
+    keys = [b"k0", b"k1", b"k2"]
+    store = Mock()
+    store.lookup_on_prefix.side_effect = lambda queried: len(queried) - 1
+
+    assert connector._resume_range_has_failed_dump_key(keys, 0, 3) is True
+    hit = manager.lookup_on_prefix(store, keys)
+    assert hit == 0
+    store.lookup_on_prefix.assert_called_once_with([b"k0"])
+
+
+def test_hla_split_uses_group_manager_state_groups_after_pp_handshake():
+    connector = make_hla_scheduler(is_mla=True, tp_size=2, pp_size=2)
+    connector._state_group_ids = set()
+    connector.group_manager = NS(state_groups=[NS(group_id=1)])
+    connector._refresh_hla_state_group_ids()
+    fa_keys, state_keys = connector._split_hla_dump_keys([b"fa", b"state"], 0, [0, 1])
+    assert fa_keys == [b"fa"]
+    assert state_keys == [b"state"]
+
+
+def test_hla_dcp_fa_keys_reuse_cached_hashers():
+    connector = make_hla_scheduler(is_mla=True, tp_size=1, dcp_world_size=2)
+    connector._ensure_hla_dcp_shard_hashers()
+    first = connector._hla_dcp_fa_keys([b"fa"])
+    second = connector._hla_dcp_fa_keys([b"fa"])
+    assert first == second
+    assert 1 in connector._dcp_shard_hashers
