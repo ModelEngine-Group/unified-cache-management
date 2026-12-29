@@ -11,6 +11,7 @@ from pathlib import Path
 
 DEFAULT_TOKENS = 32 * 1024 + 15
 DEFAULT_BATCH_TOKENS = 8 * 1024
+CONFIG_SCHEMA_VERSION = 1
 TOOLKIT_ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -128,6 +129,7 @@ class ModelCheckConfig:
     cuda_capability: str | None = _spec("str")
 
     # Resolved by build_args and the CLI, then handed to the workers.
+    schema_version: int = CONFIG_SCHEMA_VERSION
     platform: str | None = None
     model_path: Path | None = None
     kv_device: str | None = None

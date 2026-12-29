@@ -1,83 +1,29 @@
 # SPDX-License-Identifier: MIT
-"""MultiprocExecutor worker for metadata-only models and real KV tensors."""
+"""Worker lifecycle shared by every supported vLLM version.
+
+The worker protocol, the hot-load verification and the phase reports are the
+same on both supported versions, so they live here. Each version module keeps
+what differs: its native KV module and platform adapter name, how the model
+and its KV specs are built, and which KVCacheConfig shape the oracle reads.
+"""
 
 from __future__ import annotations
 
 import os
 import re
 from contextlib import ExitStack
-from dataclasses import dataclass
-from typing import Any
+from types import ModuleType
 
 import torch
-from vllm.config import set_current_vllm_config
 from vllm.v1.outputs import make_empty_encoder_model_runner_output
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
-from . import native_cache, protocol, verifier
-from .case import worker_options
+from .... import protocol
+from ....case import worker_options
+from ....connectors import create_connector_adapter
+from ....core import oracle as verifier
+from ....platforms import create_platform_adapter
 from .groups import init_groups, inspect_local_coords, worker_handshake
-
-
-@dataclass
-class _WorkerKVRuntime:
-    """Engine-native worker KV connector wrapper and Mamba pre-copy state."""
-
-    worker: Any
-    runner_kv: Any
-    copy_mamba_after_load: bool
-    pending_mamba_copy: list[Any]
-
-
-def _build_worker_kv_runtime(
-    vllm_config,
-    worker_config,
-    views: dict,
-    *,
-    connector_version: str,
-) -> _WorkerKVRuntime:
-    """Create the worker connector and wrap it with MRV2's real KVConnector."""
-    from vllm.distributed.kv_transfer import get_kv_transfer_group
-    from vllm.v1.worker.gpu.kv_connector import get_kv_connector
-
-    from .verifier import apply_mamba_align_precopy
-
-    worker = get_kv_transfer_group()
-    if connector_version == "v2":
-        worker.connector_worker._device = None
-
-    runner_kv = get_kv_connector(vllm_config, views)
-
-    pending_mamba_copy: list[Any] = []
-    copy_mamba_after_load = False
-    if vllm_config.device_config.device_type == "npu":
-        from vllm_ascend.worker.v2.kv_connector import (
-            MambaCopyKVConnector,
-            needs_mamba_state_copy_after_load,
-        )
-
-        if needs_mamba_state_copy_after_load(worker):
-            copy_mamba_after_load = True
-
-            def _copy_mamba_state() -> None:
-                if not pending_mamba_copy:
-                    return
-                requests = pending_mamba_copy.pop()
-                apply_mamba_align_precopy(
-                    worker_config,
-                    views,
-                    requests,
-                    device_type=vllm_config.device_config.device_type,
-                )
-
-            runner_kv = MambaCopyKVConnector(runner_kv, _copy_mamba_state)
-
-    return _WorkerKVRuntime(
-        worker=worker,
-        runner_kv=runner_kv,
-        copy_mamba_after_load=copy_mamba_after_load,
-        pending_mamba_copy=pending_mamba_copy,
-    )
 
 
 def _forward_layers(names, native_v1):
@@ -94,17 +40,23 @@ def _forward_layers(names, native_v1):
     return [layers[key] for key in sorted(layers)]
 
 
-class ModelCheckWorker(WorkerBase):
+class ModelCheckWorkerBase(WorkerBase):
     """Keep EngineCore's worker protocol, replacing only model compute."""
+
+    # Set by the version module.
+    adapter_name: str
+    native_cache: ModuleType
 
     def __init__(self, vllm_config, local_rank, rank, **kwargs):
         self.args = worker_options()
         self.cleanup = ExitStack()
         os.environ.update(RANK=str(rank), LOCAL_RANK=str(local_rank))
         if vllm_config.device_config.device_type == "npu":
-            native_cache.install_ascend_worker(vllm_config)
+            self.native_cache.install_ascend_worker(vllm_config)
         super().__init__(vllm_config, local_rank, rank, **kwargs)
         self.native_v1 = self.args.ucm.connector == "v1"
+        self.connector = create_connector_adapter(self.args.ucm.connector)
+        self.platform = create_platform_adapter(self.adapter_name)
         self.pending_step = None
 
     def init_device(self):
@@ -122,35 +74,12 @@ class ModelCheckWorker(WorkerBase):
         )
         self.coords = inspect_local_coords(self.args)
 
-    def load_model(self, **kwargs):
-        from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-
-        self.cleanup.enter_context(set_current_vllm_config(self.vllm_config))
-        register_all_kvcache_specs(self.vllm_config)
-        self.model = native_cache.make_model(
-            self.vllm_config, allow_kpool_host_stub=self.device.type == "cpu"
-        )
-
     def get_model(self):
         return self.model
 
-    def get_kv_cache_spec(self):
-        # WorkerProc has already run the platform's block-size alignment hook.
-        if self.rank == 0:
-            print(
-                f"[rank 0] KV alignment: {self.current_platform.update_block_size_for_backend.__module__}, "
-                f"block_size={self.cache_config.block_size}, mamba_block_size={self.cache_config.mamba_block_size}",
-                flush=True,
-            )
-        specs, self.head_partitions, self.draft_names = native_cache.collect_specs(
-            self.vllm_config, self.model, self.args.ucm.connector
-        )
-        # vLLM can merge full and windowed layers into one FullAttentionSpec.
-        # A stored None explicitly marks a full-attention layer.
-        self.layer_windows = {
-            name: getattr(spec, "sliding_window", None) for name, spec in specs.items()
-        }
-        return specs
+    def worker_config_view(self, config):
+        """The KVCacheConfig shape the oracle and the connector runtime read."""
+        return config
 
     def initialize_from_config(self, config):
         from vllm.distributed.kv_transfer.kv_transfer_state import (
@@ -164,40 +93,32 @@ class ModelCheckWorker(WorkerBase):
         self.cache_config.hash_block_size = config.hash_block_size
         self.cache_config.cache_hit_alignment_tokens = config.cache_hit_alignment_tokens
         if self.device.type == "cpu" and self.native_v1:
-            from .host_runtime import install_connector_device
-
-            install_connector_device(self.cleanup)
+            self.platform.install_connector_device(self.cleanup)
         ensure_kv_transfer_initialized(self.vllm_config, config)
         self.cleanup.callback(ensure_kv_transfer_shutdown)
-        self.views = native_cache.allocate_views(self.vllm_config, config, self.device)
+        self.views = self.native_cache.allocate_views(
+            self.vllm_config, config, self.device
+        )
         for name, target in attn_utils.get_shared_kv_cache_layers(
             self.vllm_config
         ).items():
             if target in self.head_partitions:
                 self.head_partitions[name] = self.head_partitions[target]
 
-        self.runtime = _build_worker_kv_runtime(
+        # One KVCacheConfig shape for the oracle and the connector runtime.
+        self.layout = self.worker_config_view(config)
+        self.runtime = self.connector.build_worker_kv_runtime(
             self.vllm_config,
-            config,
+            self.layout,
             self.views,
             connector_version=self.args.ucm.connector,
         )
-        from ucm.store.pipeline.connector import UcmPipelineStore
-
-        inner = self.runtime.worker.connector
-        if not isinstance(inner.store, UcmPipelineStore):
-            raise RuntimeError("Native mode requires a real UcmPipelineStore")
-        pipeline = inner.connector_configs[0]["ucm_connector_config"]["store_pipeline"]
-        if pipeline not in ("Cache", "Cache|Posix"):
-            raise RuntimeError("Native Store requires Cache or Cache|Posix")
-        if self.device.type != "cpu" and not inner.enable_event_sync:
-            raise RuntimeError("Accelerator KV requires device event synchronization")
-        if self.args.vllm.pp > 1 and pipeline != "Cache|Posix":
-            raise RuntimeError("PP requires Cache|Posix")
-        if inner.device_id != self.local_rank:
-            raise RuntimeError(
-                f"Unexpected Store device {inner.device_id} for {self.device}"
-            )
+        pipeline = self.connector.validate_native_store(
+            self.runtime,
+            local_rank=self.local_rank,
+            device_type=self.device.type,
+            pp_size=self.args.vllm.pp,
+        )
         print(
             f"[rank {self.rank}] KV={self.device}, groups=gloo, Store=UcmPipelineStore({pipeline})",
             flush=True,
@@ -205,7 +126,11 @@ class ModelCheckWorker(WorkerBase):
         self.prefill = None
         if self.native_v1:
             self.prefill = verifier.NativePrefill(
-                self.views, config, self.coords, self.vllm_config, self.head_partitions
+                self.views,
+                self.layout,
+                self.coords,
+                self.vllm_config,
+                self.head_partitions,
             )
         self.cold_snapshots = None
         self.state_blocks = {}
@@ -219,18 +144,20 @@ class ModelCheckWorker(WorkerBase):
         return worker_handshake(self.runtime.worker, self.coords, self.args)
 
     def connector_chunk_size(self):
-        return int(self.runtime.worker.connector_worker.layout.spec.chunk_size)
+        return self.connector.connector_chunk_size(
+            self.runtime, self.args.ucm.connector
+        )
 
     def begin_phase(self, phase, expected_hit):
         self.phase = phase
         self.expected_hit = expected_hit
         if phase == protocol.Phase.COLD and not self.native_v1:
-            verifier.fill_native_kv(self.views, self.config, self.coords)
+            verifier.fill_native_kv(self.views, self.layout, self.coords)
         elif phase in (protocol.Phase.COLD, protocol.Phase.HOT):
             verifier.poison_native_kv(self.views)
             # A Store copy stream must never race the initial poison fill.
             if self.device.type != "cpu":
-                torch.get_device_module(self.device).synchronize(self.device)
+                self.platform.synchronize(self.device)
 
     def _snapshot(self, requests):
         if self.cold_snapshots is not None:
@@ -242,7 +169,7 @@ class ModelCheckWorker(WorkerBase):
             if end >= self.expected_hit:
                 self.cold_tables = tables
                 self.cold_snapshots = verifier.snapshot_cold_blocks(
-                    self.config,
+                    self.layout,
                     self.views,
                     tables,
                     device_type=self.device_config.device_type,
@@ -252,7 +179,7 @@ class ModelCheckWorker(WorkerBase):
 
     def _plan_hot_load(self, tables, end, draft):
         return verifier.plan_hot_load(
-            self.config,
+            self.layout,
             self.cold_snapshots,
             self.cold_tables,
             self.views,
@@ -326,7 +253,7 @@ class ModelCheckWorker(WorkerBase):
             self.runtime.pending_mamba_copy[:] = [requests]
         else:
             verifier.apply_mamba_align_precopy(
-                self.config,
+                self.layout,
                 self.views,
                 requests,
                 device_type=self.device_config.device_type,
@@ -384,8 +311,3 @@ class ModelCheckWorker(WorkerBase):
 
     def shutdown(self):
         self.cleanup.close()
-
-
-for _rpc in protocol.WORKER_RPCS:
-    if not callable(getattr(ModelCheckWorker, _rpc, None)):
-        raise AssertionError(f"ModelCheckWorker must implement the {_rpc} RPC")

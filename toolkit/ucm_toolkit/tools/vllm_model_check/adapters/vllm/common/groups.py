@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from unittest.mock import patch
 
-from .spec import ModelCheckConfig
+from ....spec import ModelCheckConfig
 
 
 @dataclass(frozen=True)

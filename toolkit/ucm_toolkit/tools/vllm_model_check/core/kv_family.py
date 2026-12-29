@@ -24,17 +24,12 @@ class KVFamily:
 
 
 def classify(spec) -> KVFamily:
-    """Which family a concrete KV cache spec belongs to."""
-    from vllm.v1.kv_cache_interface import (
-        MambaSpec,
-        MLAAttentionSpec,
-        SlidingWindowMLASpec,
-    )
-
+    """Classify the structural KV contract without importing an engine."""
+    type_names = {cls.__name__ for cls in type(spec).__mro__}
     return KVFamily(
-        is_state=isinstance(spec, MambaSpec),
+        is_state="MambaSpec" in type_names,
         tp_replicated=(
-            isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+            bool(type_names & {"MLAAttentionSpec", "SlidingWindowMLASpec"})
             or type(spec).__name__.endswith("MLASpec")
             or bool(getattr(spec, "tp_replicated", False))
         ),
@@ -93,21 +88,9 @@ def tokens_per_state(spec) -> int:
 def group_dcp_size(spec, global_dcp_size: int) -> int:
     if global_dcp_size <= 1:
         return 1
-    try:
-        from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
-
-        if hasattr(spec, "dcp_sharded"):
-            return max(
-                1, resolve_dcp_kv_block_size(spec, global_dcp_size) // spec.block_size
-            )
-    except ImportError:
-        pass
-    try:
-        from vllm.v1.core.kv_cache_utils import dcp_world_size_for_kv_cache_spec
-
-        return max(1, int(dcp_world_size_for_kv_cache_spec(spec, global_dcp_size)))
-    except ImportError:
-        return global_dcp_size
+    if hasattr(spec, "dcp_sharded"):
+        return global_dcp_size if spec.dcp_sharded else 1
+    return max(1, int(getattr(spec, "dcp_world_size", global_dcp_size)))
 
 
 def content_key(

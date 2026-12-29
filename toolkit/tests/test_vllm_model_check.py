@@ -24,7 +24,7 @@ if (
     and importlib.util.find_spec("numpy") is not None
 ):
     import torch
-    from ucm_toolkit.tools.vllm_model_check import verifier
+    from ucm_toolkit.tools.vllm_model_check.core import oracle as verifier
 else:
     torch = verifier = None
 
@@ -781,8 +781,10 @@ def test_worker_checks_before_next_wait_even_after_spec_merge(restore, monkeypat
     }
     for name, module in imports.items():
         monkeypatch.setitem(sys.modules, name, module)
+    worker_path = Path(verifier.__file__).parents[1] / "adapters/vllm/v034/worker.py"
     spec = importlib.util.spec_from_file_location(
-        f"{verifier.__package__}.worker", Path(verifier.__file__).with_name("worker.py")
+        "ucm_toolkit.tools.vllm_model_check.adapters.vllm.v034.worker",
+        worker_path,
     )
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
@@ -794,6 +796,8 @@ def test_worker_checks_before_next_wait_even_after_spec_merge(restore, monkeypat
     worker.model_config = NS(hf_text_config=NS())
     worker.device_config = NS(device_type="cuda")
     worker.config = restore["worker_config"]
+    # The shared lifecycle reads the oracle-facing config from layout.
+    worker.layout = worker.config
     group = worker.config.kv_cache_groups[0]
     specs = group.kv_cache_spec.kv_cache_specs
     monkeypatch.setattr(
@@ -861,3 +865,304 @@ def test_default_32k_tail_schedule_and_max_model_len_cap():
             has_mamba_layers=True,
             has_state_checkpoint=False,
         )
+
+
+def test_phase_runner_uses_neutral_session_contract():
+    from ucm_toolkit.tools.vllm_model_check.core.models import (
+        PhaseReport,
+        WorkerPhaseReport,
+        WorkloadPlan,
+    )
+    from ucm_toolkit.tools.vllm_model_check.core.phase_runner import run_roundtrip
+
+    class FakeSession:
+        def __init__(self):
+            self.phases = []
+            self.prompts = []
+            self.resets = []
+
+        def plan_workload(self):
+            return WorkloadPlan(
+                total_tokens=16,
+                batch_tokens=8,
+                shared_tokens=12,
+                expected_hit=8,
+                hit_alignment=4,
+                vocab_size=100,
+                world_size=1,
+                has_mamba_layers=False,
+            )
+
+        def reset_local_cache(self):
+            self.resets.append(self.phases[-1])
+
+        def run_prefill(self, phase, prompt, expected_hit):
+            self.phases.append(phase)
+            self.prompts.append(prompt)
+            hot = phase == "hot"
+            return PhaseReport(
+                local_hit=0,
+                external_hit=expected_hit if hot else 0,
+                step_ends=(4, 8, 12) if not hot else (8, 16),
+                worker_reports=(
+                    WorkerPhaseReport(
+                        rank=0,
+                        dcp_rank=0,
+                        state_checkpoint=False,
+                        verified_slices=2 if hot else 0,
+                        verified_bytes=64 if hot else 0,
+                    ),
+                ),
+                steps=2,
+            )
+
+    session = FakeSession()
+    summary = run_roundtrip(session, None)
+    assert session.phases == ["cold", "negative", "hot"]
+    assert session.resets == ["cold", "negative"]
+    assert session.prompts[0] != session.prompts[1]
+    assert session.prompts[2][:12] == session.prompts[0]
+    assert summary["verified_bytes"] == 64
+    assert summary["verified_slices"] == 2
+
+
+def test_core_registry_and_import_boundaries():
+    import ast
+
+    from ucm_toolkit.tools.vllm_model_check import registry
+
+    assert registry.supported_adapters() == ("v034", "v035")
+    assert type(registry.create_adapter("v034")).__name__ == "V034Adapter"
+    assert type(registry.create_adapter("v035")).__name__ == "V035Adapter"
+    with pytest.raises(ValueError, match="Unsupported engine adapter"):
+        registry.create_adapter("v999")
+
+    root = Path(registry.__file__).parent / "core"
+    for path in root.glob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                roots = {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                roots = {node.module.split(".")[0]}
+            else:
+                continue
+            assert not roots & {"vllm", "vllm_ascend", "ucm"}, path
+
+
+def test_kv_family_contract_does_not_need_engine_classes():
+    from ucm_toolkit.tools.vllm_model_check.core import kv_family
+
+    class MambaSpec:
+        pass
+
+    class MLAAttentionSpec:
+        pass
+
+    class CustomMLASpec:
+        pass
+
+    assert kv_family.classify(MambaSpec()).is_state
+    assert not kv_family.classify(MambaSpec()).tp_replicated
+    assert kv_family.classify(MLAAttentionSpec()).tp_replicated
+    assert kv_family.classify(CustomMLASpec()).tp_replicated
+    assert not kv_family.classify(object()).is_state
+    assert kv_family.group_dcp_size(NS(dcp_sharded=True), 4) == 4
+    assert kv_family.group_dcp_size(NS(dcp_sharded=False), 4) == 1
+    assert kv_family.group_dcp_size(NS(dcp_world_size=2), 4) == 2
+    assert kv_family.group_dcp_size(object(), 4) == 4
+
+
+def test_case_run_delegates_to_the_selected_adapter(monkeypatch):
+    from contextlib import ExitStack
+
+    from ucm_toolkit.tools.vllm_model_check import case
+
+    calls = []
+    session = object()
+    adapter = NS(
+        prepare=lambda args: calls.append(("prepare", args)),
+        open_session=lambda args, cleanup: calls.append(("open", args)) or session,
+    )
+    args = object()
+    monkeypatch.setattr(case, "create_adapter", lambda: adapter)
+    monkeypatch.setattr(
+        case,
+        "run_roundtrip",
+        lambda actual_session, actual_args: (
+            {"tokens": 1} if actual_session is session and actual_args is args else None
+        ),
+    )
+    with ExitStack() as cleanup:
+        assert case.run(args, cleanup) == {"tokens": 1}
+    assert calls == [("prepare", args), ("open", args)]
+
+
+def test_v034_adapter_checks_installed_engine_versions(monkeypatch):
+    from ucm_toolkit.tools.vllm_model_check.adapters.vllm.v034 import driver
+
+    args = NS(platform="ascend")
+    versions = {"vllm": "0.34.0rc1", "vllm-ascend": "0.34.0"}
+    monkeypatch.setattr(driver, "version", versions.__getitem__)
+    driver._check_engine_versions(args)
+    versions["vllm"] = "0.35.0"
+    with pytest.raises(RuntimeError, match="supports vllm 0.34.x"):
+        driver._check_engine_versions(args)
+
+
+def test_connector_and_platform_ports(monkeypatch):
+    from ucm_toolkit.tools.vllm_model_check.connectors import (
+        create_connector_adapter,
+    )
+    from ucm_toolkit.tools.vllm_model_check.platforms import (
+        create_platform_adapter,
+    )
+    from ucm_toolkit.tools.vllm_model_check.ports.connector import WorkerKVRuntime
+
+    connector = create_connector_adapter()
+    runtime = WorkerKVRuntime(
+        worker=NS(connector=NS(get_block_size=lambda: 128)),
+        runner_kv=None,
+        copy_mamba_after_load=False,
+        pending_mamba_copy=[],
+    )
+    assert connector.connector_chunk_size(runtime, "v1") == 128
+    with pytest.raises(ValueError, match="Unsupported connector adapter"):
+        create_connector_adapter("v2")
+
+    platform = create_platform_adapter()
+    calls = []
+    device = object()
+    device_module = NS(synchronize=lambda actual: calls.append(actual))
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        NS(
+            get_device_module=lambda actual: device_module if actual is device else None
+        ),
+    )
+    platform.synchronize(device)
+    assert calls == [device]
+    with pytest.raises(ValueError, match="Unsupported platform adapter"):
+        create_platform_adapter("v999")
+
+
+def test_worker_options_rejects_incompatible_schema(model_root, monkeypatch):
+    from dataclasses import asdict
+
+    from ucm_toolkit.tools.vllm_model_check import case as case_module
+
+    args = spec.build_args("ascend", _case(ascend_soc="A2"), model_root, None)
+    payload = asdict(args)
+    payload["schema_version"] += 1
+    monkeypatch.setenv("UCM_MODEL_CHECK_LAUNCH", json.dumps(payload, default=str))
+    with pytest.raises(spec.SpecError, match="schema_version"):
+        case_module.worker_options()
+
+
+def test_registry_selects_the_adapter_for_the_installed_vllm(monkeypatch):
+    from ucm_toolkit.tools.vllm_model_check import registry
+
+    monkeypatch.delenv(registry.ADAPTER_ENV, raising=False)
+    monkeypatch.setattr(registry, "version", lambda package: "0.35.0+empty")
+    assert registry.detect_adapter_name() == "v035"
+    assert type(registry.create_adapter()).__name__ == "V035Adapter"
+    monkeypatch.setattr(registry, "version", lambda package: "0.34.0rc1")
+    assert type(registry.create_adapter()).__name__ == "V034Adapter"
+    monkeypatch.setattr(registry, "version", lambda package: "0.36.0")
+    with pytest.raises(RuntimeError, match="No model-check engine adapter"):
+        registry.create_adapter()
+    monkeypatch.setenv(registry.ADAPTER_ENV, "v034")
+    assert type(registry.create_adapter()).__name__ == "V034Adapter"
+
+
+def test_registry_reports_a_missing_vllm(monkeypatch):
+    from importlib.metadata import PackageNotFoundError
+
+    from ucm_toolkit.tools.vllm_model_check import registry
+
+    def missing(package):
+        raise PackageNotFoundError(package)
+
+    monkeypatch.delenv(registry.ADAPTER_ENV, raising=False)
+    monkeypatch.setattr(registry, "version", missing)
+    with pytest.raises(RuntimeError, match="vllm is not installed"):
+        registry.create_adapter()
+
+
+def test_v035_adapter_checks_installed_engine_versions(monkeypatch):
+    from ucm_toolkit.tools.vllm_model_check.adapters.vllm.v035 import driver
+
+    args = NS(platform="ascend")
+    versions = {"vllm": "0.35.0", "vllm-ascend": "0.35.0rc1"}
+    monkeypatch.setattr(driver, "version", versions.__getitem__)
+    driver._check_engine_versions(args)
+    versions["vllm"] = "0.34.0"
+    with pytest.raises(RuntimeError, match="supports vllm 0.35.x"):
+        driver._check_engine_versions(args)
+
+
+def test_v035_layout_view_answers_the_oracle_questions():
+    from ucm_toolkit.tools.vllm_model_check.adapters.vllm.v035 import layout
+    from ucm_toolkit.tools.vllm_model_check.core import kv_family
+
+    class FullAttentionSpec:
+        block_size = 16
+        has_layer_views = True
+        dcp_sharded = False
+
+    first = FullAttentionSpec()
+    second = FullAttentionSpec()
+    group = NS(
+        kv_cache_specs={"a": first, "b": second},
+        layer_names=["a", "b"],
+        block_size=16,
+        dcp_sharded=False,
+        prefix_cacheable=True,
+    )
+    view = layout.worker_config_view(NS(num_blocks=8, kv_cache_groups=[group]))
+    seen = view.kv_cache_groups[0]
+    assert seen.layer_names == ["a", "b"]
+    assert seen.kv_cache_spec.prefix_cacheable
+    assert seen.kv_cache_spec.has_layer_views
+    assert kv_family.unwrap_layer_spec(seen.kv_cache_spec, "b") is second
+    assert view.num_blocks == 8
+
+
+def test_v035_layout_view_follows_the_mamba_manager_policy(monkeypatch):
+    from ucm_toolkit.tools.vllm_model_check.adapters.vllm.v035 import layout
+
+    class MambaManager:
+        @classmethod
+        def prefix_cacheable(cls, config):
+            return True
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.v1.core.single_type_kv_cache_manager",
+        NS(MambaManager=MambaManager),
+    )
+    group = NS(
+        prefix_cacheable=True,
+        manager_config=NS(
+            manager_cls=MambaManager, params=NS(enable_prefix_caching=False)
+        ),
+    )
+    assert not layout.group_prefix_cacheable(group)
+    group.manager_config.params.enable_prefix_caching = True
+    assert layout.group_prefix_cacheable(group)
+
+
+def test_v035_restores_the_retired_mamba_cache_mode(monkeypatch):
+    from ucm_toolkit.tools.vllm_model_check.adapters.vllm.v035 import layout
+
+    class MambaSpec:
+        pass
+
+    monkeypatch.setitem(
+        sys.modules, "vllm.v1.kv_cache_interface", NS(MambaSpec=MambaSpec)
+    )
+    layout.install_mamba_cache_mode(NS(enable_prefix_caching=True))
+    assert MambaSpec().mamba_cache_mode == "align"
+    layout.install_mamba_cache_mode(NS(enable_prefix_caching=False))
+    assert MambaSpec().mamba_cache_mode == "none"

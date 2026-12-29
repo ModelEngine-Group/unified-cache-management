@@ -8,6 +8,8 @@ names from here, so a rename cannot leave the two sides disagreeing.
 
 from __future__ import annotations
 
+from .core.models import Phase
+
 # Extra collective RPCs the workers implement beyond vLLM's own.
 BEGIN_PHASE = "begin_phase"
 PHASE_RESULT = "phase_result"
@@ -16,11 +18,3 @@ CONNECTOR_CHUNK_SIZE = "connector_chunk_size"
 KV_CONNECTOR_HANDSHAKE = "get_kv_connector_handshake_metadata"
 
 WORKER_RPCS = (BEGIN_PHASE, PHASE_RESULT, CONNECTOR_CHUNK_SIZE)
-
-
-class Phase:
-    """The three passes one case runs through the engine."""
-
-    COLD = "cold"
-    NEGATIVE = "negative"
-    HOT = "hot"

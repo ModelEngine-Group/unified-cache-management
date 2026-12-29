@@ -18,22 +18,52 @@ For the source commands below, run from the repository root and set:
 export PYTHONPATH="$PWD/toolkit:$PWD${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
+## Architecture
+
+The runner separates stable validation behavior from version-specific engine
+integration:
+
+- `core/` owns the neutral request/report contracts, three-phase orchestration,
+  workload planning and byte verifier. It does not import vLLM, vLLM-Ascend or
+  UCM implementations.
+- `ports/engine.py`, `ports/connector.py` and `ports/platform.py` define the
+  session, Connector runtime and platform lifecycle contracts used by the
+  versioned implementation.
+- `adapters/vllm/v034/` owns the vLLM 0.34 EngineCore driver, MRV2 Worker,
+  executor and native KV allocation. Its `models/` directory owns metadata-only
+  model construction, model-specific build hooks and KV specification geometry.
+- `connectors/` and `platforms/` select concrete implementations behind those
+  contracts without importing them eagerly.
+- `registry.py` lazily selects an explicitly supported engine adapter and
+  rejects unknown adapter names. The v0.34 adapter also checks the installed
+  vLLM and vLLM-Ascend versions before creating EngineCore.
+
+The serialized `ModelCheckConfig` carries `schema_version`; Workers reject an
+incompatible launch payload before building the engine.
+
+The top-level `case.py` is the engine-neutral CLI entry. Engine
+implementations live only in the versioned paths above; the package root does
+not keep duplicate compatibility modules.
+
 ## How it works
 
-1. `run.py` submits requests to EngineCore. Its Scheduler owns block allocation,
-   prefix lookup, transfer plans and completion. The scheduler-side observer
-   saves the native block tables and State boundaries before vLLM clears them.
-   These values travel with the step for independent byte checks.
-2. `executor.py` supplies a KV budget for the synthetic workload. vLLM's
-   MultiprocExecutor starts one Worker per rank, sends steps over its message
-   queues, and aggregates Worker replies. EngineCore handles the PP batch queue.
-   `groups.py` uses Gloo for TP, PP, PCP and DCP groups on all platforms.
-   The harness sends no model activations and uses neither HCCL nor NCCL.
-3. `worker.py` builds each PP stage on meta and allocates MRV2 KV views via
-   `native_cache.py`. It simulates the layer writes and calls the real KV
-   connector hooks. Every native run checks the Store class, pipeline and
-   device index on each rank. NPU and CUDA runs also check event synchronization.
-4. `verifier.py` snapshots the cold prefix, including the State checkpoint
+1. `adapters/vllm/v034/driver.py` submits requests to EngineCore. Its Scheduler
+   owns block allocation, prefix lookup, transfer plans and completion. The
+   scheduler-side observer saves native block tables and State boundaries as
+   neutral request spans before vLLM clears them. These values travel with the
+   step for independent byte checks.
+2. `adapters/vllm/v034/executor.py` supplies a KV budget for the synthetic
+   workload. vLLM's MultiprocExecutor starts one Worker per rank, sends steps
+   over its message queues, and aggregates Worker replies. EngineCore handles
+   the PP batch queue. `adapters/vllm/common/groups.py` uses Gloo for TP, PP, PCP
+   and DCP groups on all platforms. The harness sends no model activations and
+   uses neither HCCL nor NCCL.
+3. `adapters/vllm/v034/worker.py` builds each PP stage on meta and allocates
+   MRV2 KV views via `native_cache.py`. It simulates the layer writes and calls
+   the real KV connector hooks. `connectors/ucm_v1.py` checks the Store class,
+   pipeline and device index on each rank. NPU and CUDA runs also check event
+   synchronization.
+4. `core/oracle.py` snapshots the cold prefix, including the State checkpoint
    handed off by the Scheduler. Changing token 0 must produce zero external
    hits. For the hot request the harness clears local prefix reuse, fills KV
    with `0xA5` and checks the exact external hit length.

@@ -278,6 +278,69 @@ def install(platform: str, identity: str) -> None:
     ]
 
 
+class VllmPlatformAdapter:
+    def bootstrap(self, args) -> None:
+        if args.platform in ("cuda-sim", "ascend-sim"):
+            if args.platform == "ascend-sim":
+                install("npu", args.ascend_soc.upper())
+            else:
+                install("cuda", args.cuda_capability)
+        else:
+            if args.platform == "ascend":
+                import torch_npu  # noqa: F401
+            from vllm.platforms import current_platform
+
+            if current_platform.device_type != args.kv_device:
+                raise RuntimeError(
+                    f"Expected {args.kv_device}, got {current_platform.device_type}"
+                )
+        if args.platform.startswith("ascend"):
+            from vllm_ascend.utils import adapt_patch
+
+            adapt_patch(is_global_patch=True)
+
+    def validate_devices(self, config, args) -> None:
+        if args.platform.startswith("ascend"):
+            from vllm_ascend.ascend_config import init_ascend_config
+
+            init_ascend_config(config)
+        if args.kv_device == "cpu":
+            return
+        import torch
+
+        workers = config.parallel_config.world_size
+        count = torch.get_device_module(args.kv_device).device_count()
+        if count < workers:
+            raise ValueError(
+                f"Need {workers} visible {args.kv_device} devices, got {count}"
+            )
+        if args.ascend_soc:
+            from vllm_ascend.device.device_config import get_ascend_device_type
+
+            soc = get_ascend_device_type().name
+            if args.ascend_soc.upper() != soc:
+                raise ValueError(
+                    f"Requested {args.ascend_soc}, installed Ascend build is {soc}"
+                )
+        if args.cuda_capability:
+            for rank in range(workers):
+                major, minor = torch.cuda.get_device_capability(rank)
+                actual = f"{major}.{minor}"
+                if actual != args.cuda_capability:
+                    raise ValueError(
+                        f"CUDA device {rank} has capability {actual}, "
+                        f"expected {args.cuda_capability}"
+                    )
+
+    def install_connector_device(self, cleanup) -> None:
+        install_connector_device(cleanup)
+
+    def synchronize(self, device) -> None:
+        import torch
+
+        torch.get_device_module(device).synchronize(device)
+
+
 if __name__ == "__main__":
     declare(*sys.argv[1:])
     from vllm.model_executor.models import registry
