@@ -132,6 +132,7 @@ class HLAWorkerMetadata(UCMWorkerMetadata):
         assert self.is_mla == other.is_mla
         assert self.dcp_world_size == other.dcp_world_size
 
+        self._merge_dump_key_step_id(other)
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
@@ -2842,6 +2843,101 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             out.append(value)
         return out
 
+    def _split_hla_dump_keys(
+        self,
+        dump_keys: list[bytes],
+        dump_full_attn_count: int = 0,
+        dump_group_ids: Optional[list[int]] = None,
+    ) -> tuple[list[bytes], list[bytes]]:
+        """Split Scheduler dump keys into full-attention and state lists.
+
+        Dispatch metadata keeps FA keys first, then state. ``dump_group_ids``
+        is authoritative when present; MLA can also split on
+        ``dump_full_attn_count``. A bare key list cannot distinguish the two
+        groups, so MLA treats those keys as lookup keys and non-MLA treats
+        them as per-rank keys.
+        """
+        if not dump_keys:
+            return [], []
+        if getattr(self, "group_manager", None) is not None:
+            self._refresh_hla_state_group_ids()
+        group_ids = list(dump_group_ids or [])
+        state_ids = getattr(self, "_state_group_ids", None) or set()
+        if group_ids and len(group_ids) == len(dump_keys) and state_ids:
+            fa_keys = [
+                key for key, gid in zip(dump_keys, group_ids) if gid not in state_ids
+            ]
+            state_keys = [
+                key for key, gid in zip(dump_keys, group_ids) if gid in state_ids
+            ]
+            return fa_keys, state_keys
+        if getattr(self, "is_mla", False):
+            full_attn_count = int(dump_full_attn_count or 0)
+            if full_attn_count:
+                return dump_keys[:full_attn_count], dump_keys[full_attn_count:]
+            return list(dump_keys), []
+        return list(dump_keys), []
+
+    def _hla_fa_keys_are_shared(self) -> bool:
+        # MLA latent is TP-replicated. TP=1 full attention, including PCP
+        # gathered GQA, keeps the Scheduler key. TP>1 non-MLA FA is per-rank.
+        return (
+            bool(getattr(self, "is_mla", False))
+            or int(getattr(self, "tp_size", 1) or 1) == 1
+        )
+
+    def _hla_stage_dump_keys(self, stage: int, keys: list[bytes]) -> list[bytes]:
+        hasher = (getattr(self, "_stage_hashers", None) or {}).get(stage)
+        if hasher is None:
+            return list(keys)
+        return [hasher(key) for key in keys]
+
+    def _refresh_hla_state_group_ids(self) -> None:
+        manager = getattr(self, "group_manager", None)
+        if manager is None:
+            return
+        self._state_group_ids = {
+            group.group_id for group in getattr(manager, "state_groups", ())
+        }
+
+    def _expand_dump_keys_for_all_ranks(
+        self,
+        dump_keys: list[bytes],
+        dump_full_attn_count: int = 0,
+        dump_group_ids: Optional[list[int]] = None,
+    ) -> list[tuple[str, bytes]]:
+        if not dump_keys:
+            return []
+        fa_keys, state_keys = self._split_hla_dump_keys(
+            dump_keys, dump_full_attn_count, dump_group_ids
+        )
+        fa_shared = self._hla_fa_keys_are_shared()
+        pp_size = int(getattr(self, "pp_size", 1) or 1)
+        expanded: list[tuple[str, bytes]] = []
+        seen: set[tuple[str, bytes]] = set()
+
+        def add(rank: str, key: bytes) -> None:
+            item = (rank, key)
+            if item in seen:
+                return
+            seen.add(item)
+            expanded.append(item)
+
+        for stage in range(pp_size):
+            # HLA Scheduler lookup uses stage-scoped rank-0 / shared keys.
+            # Other TP/PCP ranks and Worker DCP shards are not lookup keys.
+            stage_fa = self._hla_stage_dump_keys(stage, fa_keys)
+            stage_state = self._hla_stage_dump_keys(stage, state_keys)
+            if fa_shared:
+                for key in stage_fa:
+                    add("shared", key)
+            else:
+                for key in stage_fa:
+                    add("0", key)
+            for key in stage_state:
+                add("0", key)
+        return expanded
+
     def _lookup_all_stages(
         self,
         num_computed_tokens: int,
@@ -2986,6 +3082,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             ),
             block_hash_cache_size=getattr(self, "block_hash_cache_size", 0),
         )
+        self._refresh_hla_state_group_ids()
         lcm_block_size = self.group_manager.lcm_block_size
         self.block_size = lcm_block_size
         self.hash_block_size = lcm_block_size
@@ -4032,10 +4129,22 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             self._pin_dump_blocks(state_block_ids) if state_block_ids else None
         )
 
+        self._prepare_step_dump_keys()
+        for request_id, dispatch in requests_dispatch_meta.items():
+            if self._should_record_step_dump_keys(request_id, dispatch):
+                self._record_step_dump_keys(
+                    request_id,
+                    dispatch.dump_block_ids[0],
+                    getattr(dispatch, "dump_full_attn_count", 0),
+                    getattr(dispatch, "dump_group_ids", []),
+                )
+        step_id = self._commit_step_dump_keys()
+
         return UCMConnectorMetadata(
             requests_dispatch_meta,
             preempted_req_ids,
             dump_batch_id=dump_batch_id,
+            step_id=step_id,
         )
 
     def _scope_blocks(self, ucm_ids, vllm_ids, group_ids, full_attn_count, is_dump):

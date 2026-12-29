@@ -183,6 +183,9 @@ class ConnectorMethodsTests(unittest.TestCase):
     def test_lookup_intersects_head_partitions(self):
         worker = self.connector_cls()
         worker._other_rank_hashers = [lambda key: key + 100]
+        worker._rank_consistency = SimpleNamespace(
+            lookup_on_prefix=lambda store, keys: store.lookup_on_prefix(keys)
+        )
 
         class Store:
             def lookup_on_prefix(self, keys):
