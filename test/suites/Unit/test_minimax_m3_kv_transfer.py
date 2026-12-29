@@ -293,6 +293,11 @@ def connector_symbols(runtime, monkeypatch):
             "RequestDispatchMeta",
         }:
             selected.append(node)
+        elif (
+            isinstance(node, ast.FunctionDef)
+            and node.name == "_reject_unsupported_prefix_cache_config"
+        ):
+            selected.append(node)
         elif isinstance(node, ast.ClassDef) and node.name in methods:
             node.bases = [ast.Name(id="Base", ctx=ast.Load())]
             node.body = [
