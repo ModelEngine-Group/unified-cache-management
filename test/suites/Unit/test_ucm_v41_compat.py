@@ -1935,10 +1935,11 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             }
         )
         methods["UCMFAWAConnectorMetadata"] = (
-            lambda requests, preempted, dump_batch_id=None: types.SimpleNamespace(
+            lambda requests, preempted, dump_batch_id=None, step_id=0: types.SimpleNamespace(
                 request_meta=requests,
                 preempted_req_ids=preempted,
                 dump_batch_id=dump_batch_id,
+                step_id=step_id,
             )
         )
         request = types.SimpleNamespace(
@@ -1962,7 +1963,8 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             _retire_finished_req_id=lambda *_args: None,
             _should_defer_decode_dump=lambda *_: False,
             _update_decode_dump_cooldown=lambda *_: None,
-            _begin_step_dump_keys=lambda: None,
+            _begin_step_dump_keys=lambda: 1,
+            _should_record_step_dump_keys=lambda *_args, **_kwargs: True,
             _record_step_dump_keys=lambda *_args, **_kwargs: None,
             hash_block_size=64,
             transient_group_ids={1},
@@ -2019,10 +2021,11 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             }
         )
         methods["UCMFAWAConnectorMetadata"] = (
-            lambda requests, preempted, dump_batch_id=None: types.SimpleNamespace(
+            lambda requests, preempted, dump_batch_id=None, step_id=0: types.SimpleNamespace(
                 request_meta=requests,
                 preempted_req_ids=preempted,
                 dump_batch_id=dump_batch_id,
+                step_id=step_id,
             )
         )
         for block_wise in (False, True):
@@ -2051,7 +2054,8 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     _retire_finished_req_id=lambda *_args: None,
                     _should_defer_decode_dump=lambda *_: False,
                     _update_decode_dump_cooldown=lambda *_: None,
-                    _begin_step_dump_keys=lambda: None,
+                    _begin_step_dump_keys=lambda: 1,
+                    _should_record_step_dump_keys=lambda *_args, **_kwargs: True,
                     _record_step_dump_keys=lambda *_args, **_kwargs: None,
                     window_group_ids=[1],
                     group_metas={
