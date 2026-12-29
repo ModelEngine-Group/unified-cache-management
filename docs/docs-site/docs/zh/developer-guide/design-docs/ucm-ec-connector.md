@@ -2,7 +2,7 @@
 
 **定位**：UCM EC Connector（`UCMECConnector`）将 vLLM 多模态 Encoder Cache（EC）中变长的二维 `[N, D]` 编码器输出张量，按**固定字节块（Fixed-Byte Chunk）**切分并存入 UCM 分层存储（热层共享内存 + 冷层本地/共享文件系统）。同一实例内或 EPD 分离式集群间，相同媒体内容可直接命中外部 EC 缓存并跳过视觉/音频编码器重算。
 
-使用与部署步骤见[多模态 Encoder Cache 复用](../features/ec-connector.md)。
+使用与部署步骤见[多模态 Encoder Cache 复用](../../user-guide/features/ec-connector.md)。
 
 ---
 

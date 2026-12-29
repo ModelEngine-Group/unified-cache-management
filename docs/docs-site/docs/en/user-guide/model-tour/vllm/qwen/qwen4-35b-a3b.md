@@ -374,4 +374,4 @@ curl --fail-with-body http://127.0.0.1:8000/v1/chat/completions \
     }'
 ```
 
-Expect HTTP 200 and generated text in `choices[0].message.content`. For PD disaggregation, use Coordinator port `18510` and model name `Qwen4-35B-A3B` in the chat request. For image requests, see [Encoder Cache Reuse](../../../../developer-guide/features/ec-connector.md).
+Expect HTTP 200 and generated text in `choices[0].message.content`. For PD disaggregation, use Coordinator port `18510` and model name `Qwen4-35B-A3B` in the chat request. For image requests, see [Encoder Cache Reuse](../../../features/ec-connector.md).

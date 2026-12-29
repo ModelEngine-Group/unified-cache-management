@@ -374,4 +374,4 @@ curl --fail-with-body http://127.0.0.1:8000/v1/chat/completions \
     }'
 ```
 
-预期返回 HTTP 200，生成文本位于 `choices[0].message.content`。PD 分离的聊天请求发往 Coordinator 的 `18510` 端口，模型名为 `Qwen4-35B-A3B`。图像请求见 [Encoder Cache 复用](../../../../developer-guide/features/ec-connector.md)。
+预期返回 HTTP 200，生成文本位于 `choices[0].message.content`。PD 分离的聊天请求发往 Coordinator 的 `18510` 端口，模型名为 `Qwen4-35B-A3B`。图像请求见 [Encoder Cache 复用](../../../features/ec-connector.md)。

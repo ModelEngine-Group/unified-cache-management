@@ -4,7 +4,7 @@ In multimodal request processing, the vision encoder (ViT) recomputes every imag
 
 Typical benefit scenarios: the same set of images/videos referenced repeatedly across requests, such as multi-turn image Q&A, repeated asset review, or batch image tagging. The larger the images and the more repeats, the bigger the gain.
 
-This page covers how to start the service, configure the YAML, and verify the effect. For internals (chunking, key encoding, failure semantics), see the [UCM EC Connector design](../design-docs/ucm-ec-connector.md).
+This page covers how to start the service, configure the YAML, and verify the effect. For internals (chunking, key encoding, failure semantics), see the [UCM EC Connector design](../../developer-guide/design-docs/ucm-ec-connector.md).
 
 ## Prerequisites
 
@@ -101,7 +101,7 @@ Neither field is required in standard deployments; configure them only when need
   - **When manual configuration is needed**: Only for a **standalone `ec_consumer`** (no EPD width propagation from E and no startup producer measurement) running with multimodal video pruning (e.g. EVS / VidCom2) or a custom encoder output width.
   - **Where to find the exact value**: **Do not rely solely on `config.json`** — pruning models append extra position channels at runtime (e.g. `+4` for Qwen2.5-VL, `+5` for Qwen3-VL) that do not appear in `config.json`. The reliable method is to run a producer once with `UCM_LOG_LEVEL=debug` and copy `D` from `EC dump item ...: shape=[N, D]` (or from vLLM's measured `mm_encoder_output_widths`).
 
-For internal design details, see the [design document](../design-docs/ucm-ec-connector.md).
+For internal design details, see the [design document](../../developer-guide/design-docs/ucm-ec-connector.md).
 
 ## Verify the effect
 
@@ -314,7 +314,7 @@ python -m unittest discover -s test -p test_ucm_ec_config.py -v
 | PD: `EC load item` | First request loaded the identifier from UCM |
 | PD: `EC local cache reuse` | Repeated request reused local EC |
 
-Assertions inspect only logs appended during each request, excluding historical matches. The second and third requests require zero new PD loads for the transferred identifier. See the [design document](../design-docs/ucm-ec-connector.md) for the implementation.
+Assertions inspect only logs appended during each request, excluding historical matches. The second and third requests require zero new PD loads for the transferred identifier. See the [design document](../../developer-guide/design-docs/ucm-ec-connector.md) for the implementation.
 
 Cache2 skips backend writes for DRAM READY hits. After a shared file is deleted, a cold PD can time out waiting for visibility, while a warm PD can continue using local EC.
 
@@ -345,7 +345,7 @@ ucm_ec_connector:
 ```
 
 - **Coexisting with UCM KV Connector**: When both connectors run in the same process, the KV Connector owns Store-level metrics registration while EC registers only `ec_*` metrics to prevent duplicate registration. When EC runs standalone, it also exposes Store-level metrics.
-- **Grafana visualization**: Import `examples/metrics/grafana_connector.json` and expand the bottom **Encoder Cache Connector (EC)** row (collapsed by default) to inspect all 29 EC metrics (tiered hit ratios, item evaluation breakdown, bandwidth, item/chunk size & dedup, in-flight saves, latencies, EPD waits/fallbacks, and errors). When running EC standalone, also import `examples/metrics/grafana_store.json` for Store-level metrics. See the [Observability Guide](../../user-guide/observability/metrics.md) for Prometheus setup.
+- **Grafana visualization**: Import `examples/metrics/grafana_connector.json` and expand the bottom **Encoder Cache Connector (EC)** row (collapsed by default) to inspect all 29 EC metrics (tiered hit ratios, item evaluation breakdown, bandwidth, item/chunk size & dedup, in-flight saves, latencies, EPD waits/fallbacks, and errors). When running EC standalone, also import `examples/metrics/grafana_store.json` for Store-level metrics. See the [Observability Guide](../observability/metrics.md) for Prometheus setup.
 - **Layered logging**: `INFO` logs one four-way `EC request summary` line per finished request; set `UCM_LOG_LEVEL=debug` for per-item `EC load item` / `EC dump item` / `EC cached saves` / `EC local cache reuse` details.
 
 ## Advanced: running alongside the KV Connector
@@ -376,4 +376,4 @@ Notes:
 
 - Budget host memory for every Cache2 memfd allocation on the node.
 - Stop foreground services with Ctrl+C; use the normal stop procedure for container services to release device resources;
-- In this version a load failure is fail-closed (an engine-level error) with no automatic recomputation; in production, watch the availability of the Store backend. The design trade-offs are in [Section 7 of the design document](../design-docs/ucm-ec-connector.md).
+- In this version a load failure is fail-closed (an engine-level error) with no automatic recomputation; in production, watch the availability of the Store backend. The design trade-offs are in [Section 7 of the design document](../../developer-guide/design-docs/ucm-ec-connector.md).
