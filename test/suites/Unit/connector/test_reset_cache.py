@@ -49,7 +49,8 @@ def test_monitor_only_reset_succeeds_and_store_reset_still_fails():
     from ucm.integration.vllm.ucm_connector import UCMConnector, UCMLiteConnector
 
     connector = object.__new__(UCMConnector)
-    scheduler = NS(connector=connector, collect_stats=False)
+    # vLLM 0.34 reads log_stats on a successful reset; 0.35 reads collect_stats.
+    scheduler = NS(connector=connector, collect_stats=False, log_stats=False)
 
     connector.connector = object.__new__(UCMInferenceDurationMonitorConnector)
     assert connector.reset_cache() is True
