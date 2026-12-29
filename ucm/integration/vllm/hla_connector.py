@@ -2900,38 +2900,6 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             group.group_id for group in getattr(manager, "state_groups", ())
         }
 
-    def _ensure_hla_dcp_shard_hashers(self) -> dict[int, RequestHasher]:
-        hashers = getattr(self, "_dcp_shard_hashers", None)
-        if hashers is None:
-            hashers = self._dcp_shard_hashers = {}
-        dcp_world_size = int(getattr(self, "dcp_world_size", 1) or 1)
-        for dcp_rank in range(1, dcp_world_size):
-            hashers.setdefault(dcp_rank, RequestHasher(f"dcp_rank={dcp_rank}"))
-        return hashers
-
-    def _hla_dcp_fa_keys(self, stage_fa_keys: list[bytes]) -> list[bytes]:
-        keys = list(stage_fa_keys)
-        hashers = self._ensure_hla_dcp_shard_hashers()
-        for dcp_rank in range(1, int(getattr(self, "dcp_world_size", 1) or 1)):
-            shard_hasher = hashers[dcp_rank]
-            keys.extend(shard_hasher(key) for key in stage_fa_keys)
-        return keys
-
-    def _hla_rank_hashers_for_stage(self) -> list:
-        hashers = list(getattr(self, "_other_rank_hashers", []) or [])
-        if not getattr(self, "_is_pp", False):
-            return hashers
-        # PP setup appends stage hashers after the TP/PCP rank shards.
-        # Stage expansion already re-keys the Scheduler hashes, so only
-        # those original rank shards are applied to stage-scoped keys.
-        # TP=1+PCP stores PCP hashers in this prefix; tp_size-1 would be 0.
-        tp_size = int(getattr(self, "tp_size", 1) or 1)
-        if tp_size > 1:
-            rank_shards = tp_size - 1
-        else:
-            rank_shards = max(int(getattr(self, "pcp_world_size", 1) or 1) - 1, 0)
-        return hashers[:rank_shards]
-
     def _expand_dump_keys_for_all_ranks(
         self,
         dump_keys: list[bytes],
@@ -2969,22 +2937,6 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             for key in stage_state:
                 add("0", key)
         return expanded
-
-    def _record_step_dump_keys(
-        self,
-        request_id: str,
-        dump_keys: list[bytes],
-        dump_full_attn_count: int = 0,
-        dump_group_ids: Optional[list[int]] = None,
-    ) -> None:
-        if not dump_keys:
-            return
-        recorded = getattr(self, "_step_dump_keys", None)
-        if recorded is None:
-            recorded = self._step_dump_keys = {}
-        super()._record_step_dump_keys(
-            request_id, dump_keys, dump_full_attn_count, dump_group_ids
-        )
 
     def _lookup_all_stages(
         self,
@@ -4184,7 +4136,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             self._pin_dump_blocks(state_block_ids) if state_block_ids else None
         )
 
-        step_id = self._begin_step_dump_keys()
+        self._prepare_step_dump_keys()
         for request_id, dispatch in requests_dispatch_meta.items():
             if self._should_record_step_dump_keys(request_id, dispatch):
                 self._record_step_dump_keys(
@@ -4193,6 +4145,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     getattr(dispatch, "dump_full_attn_count", 0),
                     getattr(dispatch, "dump_group_ids", []),
                 )
+        step_id = self._commit_step_dump_keys()
 
         return UCMConnectorMetadata(
             requests_dispatch_meta,
