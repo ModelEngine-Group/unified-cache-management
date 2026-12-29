@@ -4757,7 +4757,6 @@ def _run_hla_decode_lifecycle(
     zero_final_mamba: bool = False,
     num_hash_lookahead_tokens: int = 0,
     recompute_tokens: int = 1,
-    offer_early_mamba_boundary: int = 0,
 ):
     store = _InMemoryHLAStore()
     conn = _make_decode_state_connector(
@@ -4855,16 +4854,9 @@ def _run_hla_decode_lifecycle(
             if zero_live_mamba_on_decode
             else list(mamba_blocks)
         )
-        step_offloads = {}
-        if offer_early_mamba_boundary > 0 and emitted_gen == 1:
-            idx = offer_early_mamba_boundary // block_size - 1
-            if 0 <= idx < len(mamba_blocks) and mamba_blocks[idx] > 0:
-                step_offloads["req1"] = [
-                    (1, mamba_blocks[idx], offer_early_mamba_boundary)
-                ]
         block_state_s = (
             SimpleNamespace(
-                boundary_state_offloads=step_offloads,
+                boundary_state_offloads={},
                 resolve_block_ids=lambda rid, lm=live_mamba: (
                     list(fa_blocks),
                     list(lm),
@@ -5022,7 +5014,6 @@ def test_v035_decode_offload_boundary_plus_one_hits_previous_block(hla):
 
 
 def test_v035_decode_offload_mtp_lookahead_dumps_after_lookahead_lag(hla):
-    hla.logger.error.reset_mock()
     res = _run_hla_decode_lifecycle(
         hla,
         block_size=640,
@@ -5033,12 +5024,10 @@ def test_v035_decode_offload_mtp_lookahead_dumps_after_lookahead_lag(hla):
         step_tokens=2,
         num_hash_lookahead_tokens=5,
         recompute_tokens=7,
-        offer_early_mamba_boundary=640,
     )
     assert res.decode_state_dumps == 3
     assert res.final_state_dumps == 0
     assert res.hit_blocks == 3
-    assert not hla.logger.error.called
 
 
 def _prepare_decode_offload_state_connector(hla, state_connector):

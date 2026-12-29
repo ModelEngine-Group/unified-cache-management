@@ -3617,16 +3617,13 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                             req_meta.next_dump_block, state_boundary // lcm_block_size
                         )
                         req_meta.pending_state_boundary = 0
-                    else:
+                    elif prev_processed > state_boundary:
                         lookahead = getattr(
                             getattr(self.group_manager, "request_hasher", None),
                             "num_hash_lookahead_tokens",
                             0,
                         )
-                        if req_meta.request is None or (
-                            prev_processed > state_boundary
-                            and total_req_tokens >= state_boundary + lookahead
-                        ):
+                        if total_req_tokens >= state_boundary + lookahead:
                             req_meta.pending_state_boundary = 0
             req_meta.token_processed = new_processed
         elif req_meta.token_processed < req_meta.num_token_ids:
@@ -3932,19 +3929,6 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                         req_meta.group_partial_block_ids,
                     )
                 else:
-                    lookahead = getattr(
-                        getattr(self.group_manager, "request_hasher", None),
-                        "num_hash_lookahead_tokens",
-                        0,
-                    )
-                    if use_decode_offload and full_attn_groups and lookahead > 0:
-                        primary = full_attn_groups[0]
-                        if (
-                            boundary
-                            > len(req_meta.group_ucm_block_ids[primary.group_id])
-                            * primary.block_size
-                        ):
-                            continue
                     key = self.group_manager.compute_mamba_align_state_hash(
                         group, boundary, req_meta.group_ucm_block_ids
                     )
