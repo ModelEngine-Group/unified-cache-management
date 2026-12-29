@@ -229,3 +229,43 @@ def test_balance_sync_patch_is_scoped_to_0300_and_0320(
     target = "ucm.integration.vllm.patch.v0300.vllm_ascend.balance_sync_kv_load_patch"
     assert (target in imported) is expected
     assert "0.30.0" in module.get_supported_versions()
+
+
+@pytest.mark.parametrize(
+    "version,ascend_version,enabled,expected",
+    [
+        ("0.33.0", "0.33.0", True, False),
+        ("0.34.0", "0.34.0", True, False),
+        ("0.35.0rc1", "0.35.0rc1", True, True),
+        ("0.35.0", None, True, True),
+        ("0.35.0", "0.35.0", False, False),
+        ("0.35.1", "0.35.1", True, False),
+        ("0.36.0", "0.36.0", True, False),
+    ],
+)
+def test_warmup_connector_restore_patch_routing(
+    version, ascend_version, enabled, expected
+):
+    module, _ = _load_apply_patch_module()
+    imported = []
+    original_import = __import__
+
+    def capture_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name.startswith("ucm.integration.vllm.patch."):
+            imported.append(name)
+            return MagicMock()
+        return original_import(name, globals, locals, fromlist, level)
+
+    with (
+        patch.object(module, "ENABLE_UCM_PATCH", enabled),
+        patch.object(module, "_read_vllm_version_raw", return_value=version),
+        patch.object(
+            module, "_read_vllm_ascend_version_raw", return_value=ascend_version
+        ),
+        patch("builtins.__import__", side_effect=capture_import),
+    ):
+        module.apply_all_patches()
+
+    target = "ucm.integration.vllm.patch.v0350.vllm.warmup_connector_restore_patch"
+    assert (target in imported) is expected
+    assert "0.35.0" in module.get_supported_versions()

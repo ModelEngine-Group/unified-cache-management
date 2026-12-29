@@ -202,6 +202,7 @@ def get_supported_versions() -> list[str]:
         "0.27.1",
         "0.28.0",
         "0.30.0",
+        "0.35.0",
     ]
 
 
@@ -289,6 +290,13 @@ def apply_all_patches() -> None:
                     logger.info(
                         "UCM GSA vllm patches skipped (ENABLE_GSA_PATCH is not set)."
                     )
+            case "0.35.0":
+                # vLLM 0.34's release line carries the vllm-ascend #27117
+                # fallback, and the upstream fix (vllm-project/vllm#75760) is
+                # expected in newer releases. Keep this patch scoped to the
+                # currently affected 0.35.0 release.
+                logger.info("UCM patching vllm for warmup connector restore...")
+                import ucm.integration.vllm.patch.v0350.vllm.warmup_connector_restore_patch  # noqa: F401
             case _:
                 pass
 
