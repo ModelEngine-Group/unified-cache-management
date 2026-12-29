@@ -30,6 +30,7 @@ from ucm.integration.vllm.kv_cache_metadata import export_kv_cache_metadata
 from ucm.integration.vllm.request_hasher import (
     RequestHasher,
     build_prompt_hash_transfer_params,
+    resolve_peer_prompt_dump_blocks,
     restore_prompt_hashes_from_transfer_params,
 )
 from ucm.integration.vllm.ucm_connector import (
@@ -2143,8 +2144,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 prompt_tokens // self.hash_block_size,
                 len(canonical_hashes),
             )
-            next_dump_block = prompt_full_blocks
-            last_wa_dump_block = prompt_full_blocks
+            peer_prompt_blocks = resolve_peer_prompt_dump_blocks(
+                request, self.hash_block_size, prompt_full_blocks
+            )
+            next_dump_block = peer_prompt_blocks
+            last_wa_dump_block = peer_prompt_blocks
             if isinstance(prev_meta, FAWARequestMeta):
                 next_dump_block = max(next_dump_block, prev_meta.next_dump_block)
                 last_wa_dump_block = max(
@@ -2157,7 +2161,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 total_hit_block_num=0,
                 num_token_ids=prompt_tokens,
                 token_processed=max(
-                    num_computed_tokens, prompt_full_blocks * self.hash_block_size
+                    num_computed_tokens, peer_prompt_blocks * self.hash_block_size
                 ),
                 request=request,
                 next_dump_block=next_dump_block,
@@ -2807,15 +2811,15 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 "do_remote_decode"
             ):
                 req_meta_for_handoff = self.requests_meta.get(request.request_id)
-                handoff = (
-                    build_prompt_hash_transfer_params(
-                        request,
-                        req_meta_for_handoff.ucm_block_ids,
-                        self.hash_block_size,
-                        getattr(self, "request_hasher", None),
-                    )
-                    if req_meta_for_handoff is not None
-                    else None
+                handoff = build_prompt_hash_transfer_params(
+                    request,
+                    (
+                        req_meta_for_handoff.ucm_block_ids
+                        if req_meta_for_handoff is not None
+                        else ()
+                    ),
+                    self.hash_block_size,
+                    getattr(self, "request_hasher", None),
                 )
                 kv_transfer_params = dict(handoff) if handoff is not None else {}
                 kv_transfer_params["ucm_dump_wa"] = bool(self.window_group_ids)
