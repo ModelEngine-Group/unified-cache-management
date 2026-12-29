@@ -483,6 +483,9 @@ counter:
 
 # Gauge metrics configuration
 gauge:
+  - name: "cache_store_capacity_bytes"
+    documentation: "Configured Cache Store partition capacity in bytes for this worker"
+    multiprocess_mode: "livemostrecent"
   - name: "yuanrong_dram_used_bytes"
     documentation: "YuanRong physical shared-memory usage in bytes"
     multiprocess_mode: "livemostrecent"

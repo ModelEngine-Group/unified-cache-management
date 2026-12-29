@@ -306,6 +306,14 @@
       "unit": "percentunit"
     },
     {
+      "name": "Store Capacity Watermark: Posix Store",
+      "type": "promql",
+      "expr": "max(ucm:posix_store_usage_ratio{model_name=\"$model_name\", job=~\"$job\", instance=\"$instance\", engine=~\"$engine\"})",
+      "value": "value",
+      "aggregate": "sum",
+      "unit": "percentunit"
+    },
+    {
       "name": "Store Used and Capacity: YuanRong DRAM used",
       "type": "promql",
       "expr": "max(ucm:yuanrong_dram_used_bytes{model_name=\"$model_name\", job=~\"$job\", instance=\"$instance\", engine=~\"$engine\"})",
@@ -333,6 +341,22 @@
       "name": "Store Used and Capacity: YuanRong SSD capacity",
       "type": "promql",
       "expr": "max(ucm:yuanrong_ssd_capacity_bytes{model_name=\"$model_name\", job=~\"$job\", instance=\"$instance\", engine=~\"$engine\"})",
+      "value": "value",
+      "aggregate": "sum",
+      "unit": "bytes"
+    },
+    {
+      "name": "Store Used and Capacity: Posix Store used",
+      "type": "promql",
+      "expr": "max(ucm:posix_store_used_bytes{model_name=\"$model_name\", job=~\"$job\", instance=\"$instance\", engine=~\"$engine\"})",
+      "value": "value",
+      "aggregate": "sum",
+      "unit": "bytes"
+    },
+    {
+      "name": "Store Used and Capacity: Posix Store capacity",
+      "type": "promql",
+      "expr": "max(ucm:posix_store_capacity_bytes{model_name=\"$model_name\", job=~\"$job\", instance=\"$instance\", engine=~\"$engine\"})",
       "value": "value",
       "aggregate": "sum",
       "unit": "bytes"

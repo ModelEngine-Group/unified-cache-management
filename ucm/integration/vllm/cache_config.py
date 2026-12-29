@@ -109,6 +109,18 @@ def cache_stage_rank_count(parallel: Any, pp_rank: int) -> int:
     return min(stage_width, local_ranks)
 
 
+def worker_cache_capacity_bytes(config: dict[str, Any]) -> int:
+    """Return this worker's configured Cache partition capacity in bytes."""
+    pipeline = str(config.get("store_pipeline") or "Cache")
+    if "Cache" not in pipeline.split("|"):
+        return 0
+    capacity_gb = int(config.get("cache_buffer_capacity_gb") or 0)
+    local_ranks = int(config.get("local_rank_size") or 0)
+    if capacity_gb <= 0 or local_ranks <= 0:
+        return 0
+    return (capacity_gb * (1 << 30)) // local_ranks
+
+
 def _fallback_numa_rank(device_id: int) -> int:
     """Resolve the device index used for round-robin NUMA fallback.
 

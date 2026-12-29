@@ -87,7 +87,9 @@ For a Cache | Posix pipeline, the Cache load share is `(total shards - wait shar
 
 #### Gauges
 
-No Cache Store-specific Gauges are exported by default.
+| Metric                           | Description                                                                                                                          |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `ucm:cache_store_capacity_bytes` | Configured Cache Store partition capacity in bytes for this worker (`cache_buffer_capacity_gb * 1 GiB / local_rank_size`); sum across workers for total capacity |
 
 #### Histograms
 

@@ -1754,7 +1754,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "YuanRong physical usage ratios.",
+      "description": "YuanRong physical and Posix Store estimated logical usage ratios.",
       "fieldConfig": {
         "defaults": {
           "min": 0,
@@ -1808,6 +1808,18 @@
           "legendFormat": "YuanRong SSD",
           "range": true,
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "max(ucm:posix_store_usage_ratio{model_name=\"$model_name\", job=~\"$job\", instance=\"$instance\", engine=~\"$engine\"})",
+          "instant": false,
+          "legendFormat": "Posix Store",
+          "range": true,
+          "refId": "C"
         }
       ],
       "title": "Store Capacity Watermark",
@@ -1818,7 +1830,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "YuanRong physical used/capacity bytes.",
+      "description": "YuanRong physical and Posix Store estimated logical used/capacity bytes.",
       "fieldConfig": {
         "defaults": {
           "min": 0,
@@ -1891,6 +1903,28 @@
           "legendFormat": "YuanRong SSD capacity",
           "range": true,
           "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "max(ucm:posix_store_used_bytes{model_name=\"$model_name\", job=~\"$job\", instance=\"$instance\", engine=~\"$engine\"})",
+          "legendFormat": "Posix Store used",
+          "range": true,
+          "refId": "E"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "max(ucm:posix_store_capacity_bytes{model_name=\"$model_name\", job=~\"$job\", instance=\"$instance\", engine=~\"$engine\"})",
+          "legendFormat": "Posix Store capacity",
+          "range": true,
+          "refId": "F"
         }
       ],
       "title": "Store Used and Capacity",
