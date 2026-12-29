@@ -1,3 +1,4 @@
+# Pair with early_scheduler.EarlyScheduler and --no-async-scheduling (see README).
 # All engine processes must resolve this path to the same empty V2 namespace.
 enable_early_prefetch: true
 use_prefetch: true

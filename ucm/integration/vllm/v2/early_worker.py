@@ -25,21 +25,18 @@ class _LayerWindow:
         return self.layers[self.index]
 
 
-class EarlyPrefetchWorker(UCMConnectorWorker):
-    """Keep each backfilled V2 grant on its own native completion path."""
+class EarlyConnectorWorker(UCMConnectorWorker):
+    """Overlap the next layer's loads with computation of the current layer."""
+
+    _window: _LayerWindow | None = None
 
     def _execute_prefetch(self, prefetch_job: PreparedJob) -> None:
+        # Grouping is only for transport. Each grant needs its own receipt.
         if isinstance(prefetch_job, PrefetchGroup):
             for part in prefetch_job.parts:
                 super()._execute_prefetch(part)
         else:
             super()._execute_prefetch(prefetch_job)
-
-
-class EarlyConnectorWorker(EarlyPrefetchWorker):
-    """Overlap the next layer's loads with computation of the current layer."""
-
-    _window: _LayerWindow | None = None
 
     def begin_step(self, connector_metadata: UCMConnectorMetadata) -> None:
         if self._window is not None:

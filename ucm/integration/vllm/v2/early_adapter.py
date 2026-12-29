@@ -6,8 +6,7 @@ from typing import TYPE_CHECKING
 
 from .connector_scheduler import UCMConnectorScheduler
 from .connector_worker import UCMConnectorWorker
-from .early_prefetch import EarlyConnectorScheduler
-from .early_worker import EarlyConnectorWorker, EarlyPrefetchWorker
+from .early_worker import EarlyConnectorWorker
 from .kv_cache_spec import RestorePolicy
 from .runtime import UCMRuntimeContext
 from .ucm_connector import UCMConnector as BaseConnector
@@ -33,24 +32,24 @@ def _select_components(
 
     if isinstance(scheduler_cls, type):
         scheduler_cls = f"{scheduler_cls.__module__}.{scheduler_cls.__qualname__}"
-    queued = scheduler_cls == f"{__package__}.early_scheduler.EarlyScheduler"
-    if not enabled or not context.use_prefetch:
-        if queued:
-            raise ValueError("READY scheduling requires early prefetch")
+    if scheduler_cls != f"{__package__}.early_scheduler.EarlyScheduler":
         return UCMConnectorScheduler, UCMConnectorWorker
 
-    layer_window = context.use_layerwise and all(
-        group.restore_policy is RestorePolicy.FA for group in context.spec.groups
-    )
-    if queued:
-        if not layer_window or failure_policy != "fail":
-            raise ValueError("READY scheduling requires layerwise FA and fail policy")
-        from .early_scheduler import ReadyConnectorScheduler
+    if not enabled or not context.use_prefetch:
+        raise ValueError("READY scheduling requires early prefetch")
+    if (
+        not context.use_layerwise
+        or failure_policy != "fail"
+        or any(
+            group.restore_policy is not RestorePolicy.FA
+            for group in context.spec.groups
+        )
+    ):
+        raise ValueError("READY scheduling requires layerwise FA and fail policy")
 
-        return ReadyConnectorScheduler, EarlyConnectorWorker
-    return EarlyConnectorScheduler, (
-        EarlyConnectorWorker if layer_window else EarlyPrefetchWorker
-    )
+    from .early_scheduler import EarlyConnectorScheduler
+
+    return EarlyConnectorScheduler, EarlyConnectorWorker
 
 
 class UCMConnector(BaseConnector):

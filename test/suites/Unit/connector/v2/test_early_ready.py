@@ -13,7 +13,7 @@ class Harness:
     """Use the native key planner and rank receipts with controllable SSD latency."""
 
     def __init__(self, *, ranks=1, budget=64, config=None):
-        from ucm.integration.vllm.v2.early_scheduler import ReadyConnectorScheduler
+        from ucm.integration.vllm.v2.early_scheduler import EarlyConnectorScheduler
         from ucm.integration.vllm.v2.kv_cache_spec import (
             RestorePolicy,
             UCMKVCacheGroupSpec,
@@ -33,7 +33,7 @@ class Harness:
             use_layerwise=True,
             drop_eagle_block=False,
         )
-        engine = self.engine = ReadyConnectorScheduler(context)
+        engine = self.engine = EarlyConnectorScheduler(context)
         engine.shards_by_group = {0: ((0, 0),)}
         engine.shards_by_policy = {RestorePolicy.FA: ((0, 0, 0),)}
         engine._chunk_hasher = lambda req: req.hashes
