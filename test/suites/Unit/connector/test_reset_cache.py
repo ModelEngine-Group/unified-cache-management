@@ -36,3 +36,25 @@ def test_v1_dispatcher_owns_reset_hook():
     from ucm.integration.vllm.ucm_connector import UCMConnector
 
     assert "reset_cache" in UCMConnector.__dict__
+
+
+def test_monitor_only_reset_succeeds_and_store_reset_still_fails():
+    # The inference duration monitor has no Store and does no KV I/O, so a
+    # reset (for example from release_kv_cache_memory) has nothing to keep.
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    from ucm.integration.vllm.inference_duration_monitor_connector import (
+        UCMInferenceDurationMonitorConnector,
+    )
+    from ucm.integration.vllm.ucm_connector import UCMConnector, UCMLiteConnector
+
+    connector = object.__new__(UCMConnector)
+    scheduler = NS(connector=connector, collect_stats=False)
+
+    connector.connector = object.__new__(UCMInferenceDurationMonitorConnector)
+    assert connector.reset_cache() is True
+    assert Scheduler.reset_connector_cache(scheduler) is True
+
+    connector.connector = object.__new__(UCMLiteConnector)
+    assert connector.reset_cache() is False
+    assert Scheduler.reset_connector_cache(scheduler) is False

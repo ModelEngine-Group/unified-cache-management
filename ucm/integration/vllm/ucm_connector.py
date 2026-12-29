@@ -6050,8 +6050,17 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         ``release_kv_cache_memory()`` run, for example around a weight update.
         UCM Stores cannot delete entries, so KV written before the reset would
         still be found and loaded. vLLM counts the base class's ``None`` as a
-        successful reset, so return ``False``.
+        successful reset, so return ``False``. The inference duration monitor
+        has no Store and does no KV I/O, so its reset succeeds.
         """
+        from ucm.integration.vllm.inference_duration_monitor_connector import (
+            UCMInferenceDurationMonitorConnector,
+        )
+
+        if isinstance(
+            getattr(self, "connector", None), UCMInferenceDurationMonitorConnector
+        ):
+            return True
         logger.warning(
             "UCM cannot clear its KV store, so the KV connector reset is reported "
             "as failed. If the model weights did not change, skip the connector "
