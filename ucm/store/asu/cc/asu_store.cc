@@ -1074,6 +1074,9 @@ private:
             }
             const auto tensorOffsets = BuildTensorOffsets(shard.index);
             for (std::size_t tensorIndex = 0; tensorIndex < shard.addrs.size(); ++tensorIndex) {
+                // HLA uses null columns for cache types not owned by this group.
+                // Keep the original column offsets when omitting those entries.
+                if (shard.addrs[tensorIndex] == nullptr) { continue; }
                 kv::KVBuffer entry;
                 entry.key = MakeAsuKey(shard.owner);
                 entry.buffer.region.memoryType = kv::MemoryType::DEVICE;
@@ -1088,6 +1091,9 @@ private:
                 entry.offset = static_cast<std::uint32_t>(tensorOffsets[tensorIndex]);
                 entries.emplace_back(std::move(entry));
             }
+        }
+        if (!task.empty() && entries.empty()) {
+            return Status::InvalidParam("ASU KV task has no non-null buffers");
         }
         return entries;
     }
