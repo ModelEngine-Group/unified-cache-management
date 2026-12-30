@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 set(KVCLIENT_MODULE "all" CACHE STRING "Module to check or all")
-set(modules common router)
+set(modules common view router)
 if(NOT KVCLIENT_MODULE STREQUAL "all" AND NOT KVCLIENT_MODULE IN_LIST modules)
     message(FATAL_ERROR "Unknown KVCLIENT_MODULE: ${KVCLIENT_MODULE}")
 endif()
@@ -50,6 +50,7 @@ function(kvclient_module name public_header)
     endif()
 endfunction()
 
+kvclient_module(view view_manager.h view/view_manager_impl.h)
 kvclient_module(router router.h router/router_impl.h)
 
 set(kv_layout_sources src/common/layout/kv_offset_map.cc src/common/layout/model_layout.cc
@@ -73,7 +74,9 @@ add_library(kvclient_core OBJECT
     src/common/key_resolver.cc
     src/common/utils/parser_common.cc
     ${kv_layout_sources}
-    src/router/router.cc)
+    src/router/router.cc
+    src/view/view_manager.cc
+    src/view/view_io.cc)
 target_include_directories(kvclient_core PRIVATE ${kv_common_dirs})
 target_link_libraries(kvclient_core PRIVATE kvclient_common Threads::Threads kv_metrics kv_logging)
 set_target_properties(kvclient_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
