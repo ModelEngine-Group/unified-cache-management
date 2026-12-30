@@ -55,3 +55,5 @@ include(cmake/kvclient.cmake)
 if(NOT KVCLIENT_MODULE STREQUAL "all")
     return()
 endif()
+
+add_subdirectory(src)

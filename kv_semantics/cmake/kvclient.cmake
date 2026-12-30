@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 set(KVCLIENT_MODULE "all" CACHE STRING "Module to check or all")
-set(modules common view router scheduler connection buffer cpu_roce aiv_roce fake pipeline transport worker completion)
+set(modules common view router scheduler transport worker connection buffer cpu_roce aiv_roce fake completion pipeline instance)
 if(NOT KVCLIENT_MODULE STREQUAL "all" AND NOT KVCLIENT_MODULE IN_LIST modules)
     message(FATAL_ERROR "Unknown KVCLIENT_MODULE: ${KVCLIENT_MODULE}")
 endif()
@@ -70,6 +70,16 @@ if(TARGET kvclient_transport)
     add_dependencies(kvclient_transport kvclient_worker kvclient_pipeline kvclient_completion)
 endif()
 
+kvclient_module(instance "" kv_client_instance.h)
+
+# Keep compile-time ownership and northbound API checks independent of the library.
+if(KVCLIENT_MODULE STREQUAL "all")
+    add_library(kvclient_contracts OBJECT tests/contracts.cc tests/northbound.cc)
+    target_include_directories(kvclient_contracts PRIVATE src src/common)
+    target_link_libraries(kvclient_contracts PRIVATE kvclient_common)
+    set_target_properties(kvclient_contracts PROPERTIES UNITY_BUILD OFF DISABLE_PRECOMPILE_HEADERS ON)
+endif()
+
 set(buffer_codec_sources src/buffer/kv_codec.cc src/buffer/kv_protocol.cc)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 10)
     set_property(SOURCE src/buffer/kv_protocol.cc APPEND PROPERTY
@@ -111,6 +121,8 @@ add_library(kvclient_core OBJECT
     src/common/key_resolver.cc
     src/common/utils/parser_common.cc
     ${kv_layout_sources}
+    src/config.cc
+    src/kv_client_instance.cc
     src/router/router.cc
     src/view/view_manager.cc
     src/view/view_io.cc
@@ -129,3 +141,21 @@ add_library(kvclient_core OBJECT
 target_include_directories(kvclient_core PRIVATE ${kv_common_dirs})
 target_link_libraries(kvclient_core PRIVATE kvclient_common Threads::Threads kv_metrics kv_logging)
 set_target_properties(kvclient_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+add_library(kv_client SHARED $<TARGET_OBJECTS:kvclient_core> ${cpu_roce_device})
+add_library(kvclient::kvclient ALIAS kv_client)
+target_include_directories(kv_client PRIVATE src src/common)
+if(KVCLIENT_ENABLE_CPU_ROCE)
+    target_include_directories(kv_client SYSTEM PRIVATE "${IBVERBS_INCLUDE_DIR}")
+    target_link_libraries(kv_client PRIVATE "${IBVERBS_LIBRARY}")
+endif()
+target_link_libraries(kv_client PUBLIC kvclient_common Threads::Threads PRIVATE kv_metrics kv_logging)
+set_target_properties(kv_client PROPERTIES INSTALL_RPATH "$ORIGIN")
+install(TARGETS kv_client LIBRARY DESTINATION "${KV_CLIENT_INSTALL_LIBDIR}" COMPONENT ucm)
+install(FILES include/kv_client.h include/kv_types.h DESTINATION include COMPONENT ucm)
+
+if(BUILD_UNIT_TESTS OR CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    # Exercise the same public headers and library that an external consumer uses.
+    add_executable(kvclient_roundtrip examples/roundtrip.cc)
+    target_link_libraries(kvclient_roundtrip PRIVATE kvclient::kvclient)
+endif()
