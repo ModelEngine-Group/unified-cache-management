@@ -705,35 +705,49 @@ class UCMConnectorWorker:
             if store_layout is None:
                 continue
             shard = store_layout.shard
-            plan = shards.get((group_id, shard.head_shard, shard.dcp_shard))
-            if plan is None or not plan.ucm_keys:
+            shard_plan = shards.get((group_id, shard.head_shard, shard.dcp_shard))
+            if shard_plan is None or not shard_plan.ucm_keys:
                 continue
             segment_mask = store_layout.group_layout.segment_mask(layer_id)
             if segment_mask is not None and not segment_mask.any():
                 continue
-            batch_keys = plan.ucm_keys
-            indices = plan.chunk_indices
-            batch_token_starts = dispatch_plan.token_starts
-            if indices is not None:
-                batch_token_starts = batch_token_starts[indices]
+
+            # PrepareDump may shrink shard_plan.ucm_keys while keeping the
+            # parent's full token_starts and block_ids; accepted_rows maps each
+            # kept key back to its original row in dispatch_plan.
+            batch_keys = shard_plan.ucm_keys
+            accepted_rows = shard_plan.chunk_indices
+            batch_token_starts = (
+                dispatch_plan.token_starts
+                if accepted_rows is None
+                else dispatch_plan.token_starts[accepted_rows]
+            )
+            selected_rows = accepted_rows
             if is_dump:
-                mask = store_layout.dump_chunk_mask(batch_token_starts)
-                if mask is not None:
-                    if not mask.any():
+                replica_mask = store_layout.dump_chunk_mask(batch_token_starts)
+                if replica_mask is not None:
+                    if not replica_mask.any():
                         continue
                     batch_keys = tuple(
-                        key for key, keep in zip(batch_keys, mask, strict=True) if keep
+                        key
+                        for key, keep in zip(batch_keys, replica_mask, strict=True)
+                        if keep
                     )
-                    indices = mask if indices is None else indices[mask]
-                    batch_token_starts = batch_token_starts[mask]
-            batch_block_ids = group_block_ids
-            if indices is not None:
+                    batch_token_starts = batch_token_starts[replica_mask]
+                    selected_rows = (
+                        np.flatnonzero(replica_mask)
+                        if accepted_rows is None
+                        else accepted_rows[replica_mask]
+                    )
+            if selected_rows is None:
+                batch_block_ids = group_block_ids
+            else:
                 batch_block_ids = (
                     np.asarray(group_block_ids, dtype=np.uint64)
                     .reshape(
                         len(dispatch_plan.token_starts),
                         self.spec.blocks_per_chunk[group_id],
-                    )[indices]
+                    )[selected_rows]
                     .reshape(-1)
                 )
             store_offsets, device_ptrs, byte_sizes = (
