@@ -408,12 +408,18 @@ def worker_io(collector, monkeypatch):
     metrics, updates = collector
     monkeypatch.setattr(connector_worker, "create_device", lambda: None)
     context = SimpleNamespace(
-        spec=None, parallel_topology=None, rank=ParallelRank(), use_layerwise=False
+        spec=None,
+        parallel_topology=None,
+        rank=ParallelRank(),
+        use_layerwise=False,
+        shared_kv_cache_layers=frozenset(),
     )
     worker = connector_worker.UCMConnectorWorker(
         context, None, num_hidden_layers=1, metrics=metrics
     )
-    worker.layout = SimpleNamespace(layer_ids=(0,), layer_id_by_name={"layer": 0})
+    worker.layout = SimpleNamespace(
+        layer_ids=(0,), layer_id_by_name={"layer": 0}, block_first_layout=False
+    )
     worker._store_worker = Mock()
     # Two segments and a second target share key a. Key b needs a separate IO.
     worker.layout.store_layouts = {}

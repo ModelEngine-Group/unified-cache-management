@@ -4,11 +4,40 @@ import hashlib
 from dataclasses import replace
 from itertools import count
 from types import SimpleNamespace as NS
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import pytest
 
 pytestmark = [pytest.mark.stage(0), pytest.mark.feature("connector_v2")]
+
+
+def _make_worker(
+    *,
+    rank=None,
+    use_layerwise: bool = False,
+    device=None,
+    spec=None,
+    parallel_topology=None,
+    kv_cache_config=None,
+    num_hidden_layers: int = 1,
+    shared_kv_cache_layers=frozenset(),
+    **context_attrs,
+):
+    from ucm.integration.vllm.v2 import connector_worker
+    from ucm.integration.vllm.v2.runtime import ParallelRank
+
+    context = NS(
+        spec=spec,
+        parallel_topology=parallel_topology,
+        rank=ParallelRank() if rank is None else rank,
+        use_layerwise=use_layerwise,
+        shared_kv_cache_layers=shared_kv_cache_layers,
+        **context_attrs,
+    )
+    with patch.object(connector_worker, "create_device", return_value=device):
+        return connector_worker.UCMConnectorWorker(
+            context, kv_cache_config, num_hidden_layers=num_hidden_layers
+        )
 
 
 @pytest.mark.parametrize(
@@ -186,15 +215,15 @@ def test_cache_worker_reports_largest_shard_without_reducing(
     from ucm.integration.vllm.v2 import connector_worker
     from ucm.integration.vllm.v2.runtime import ParallelRank, ParallelTopology
 
-    worker = object.__new__(connector_worker.UCMConnectorWorker)
-    worker.context = NS(launch_config={}, store_runtime=Mock(), state_shard_ranks={})
-    worker.spec = NS()
-    worker.parallel_topology = ParallelTopology(tp_size=2, pcp_size=2)
-    worker._parallel_rank = ParallelRank()
-    worker._kv_cache_config = NS()
-    worker._num_hidden_layers = 1
-    worker._store_worker = None
-    worker._device = None
+    worker = _make_worker(
+        spec=NS(),
+        parallel_topology=ParallelTopology(tp_size=2, pcp_size=2),
+        rank=ParallelRank(),
+        kv_cache_config=NS(),
+        launch_config={},
+        store_runtime=Mock(),
+        state_shard_ranks={},
+    )
     layout = Mock(
         cache_block_size=wa_size,
         shards_by_group={0: ((0, 0), (1, 0)), 1: ((0, 0),)},
@@ -848,18 +877,9 @@ def test_bulk_transfer_submits_each_plan_with_its_own_job():
         RequestMetadata,
         UCMConnectorMetadata,
     )
-    from ucm.integration.vllm.v2.connector_worker import UCMConnectorWorker
-    from ucm.integration.vllm.v2.runtime import ParallelRank
     from ucm.integration.vllm.v2.store_client import PreparedJob
 
-    worker = object.__new__(UCMConnectorWorker)
-    worker._parallel_rank = ParallelRank()
-    worker.use_layerwise = False
-    worker._dump_submitted_layer_ids = set()
-    worker._failed_dump_jobs = set()
-    worker._completion_metadata = NS(failed_load_request_ids=set())
-    worker._layer_load_tasks = {}
-    worker._device = None
+    worker = _make_worker()
     worker._store_worker = Mock()
     worker._store_worker.load.side_effect = [
         NS(prerequisite_handle=0) for _ in range(2)
@@ -893,20 +913,10 @@ def test_start_load_kv_leaves_attention_gets_for_layer_hooks():
         RequestMetadata,
         UCMConnectorMetadata,
     )
-    from ucm.integration.vllm.v2.connector_worker import (
-        UCMConnectorWorker,
-        UCMWorkerMetadata,
-    )
-    from ucm.integration.vllm.v2.runtime import ParallelRank
     from ucm.integration.vllm.v2.store_client import TransferTask
 
-    worker = object.__new__(UCMConnectorWorker)
-    worker._parallel_rank = ParallelRank()
-    worker.use_layerwise = True
-    worker._device = None
+    worker = _make_worker(use_layerwise=True)
     worker.layout = NS(layer_ids=(0, 1))
-    worker._completion_metadata = UCMWorkerMetadata()
-    worker._layer_load_tasks = {}
     tasks = [TransferTask(1, 2), TransferTask(1, 4)]
 
     def submit(request, plan, layer_id):
@@ -931,27 +941,14 @@ def test_dump_reports_failure_after_async_completion(failure):
         RequestMetadata,
         UCMConnectorMetadata,
     )
-    from ucm.integration.vllm.v2.connector_worker import (
-        JobResult,
-        UCMConnectorWorker,
-        UCMWorkerMetadata,
-    )
+    from ucm.integration.vllm.v2.connector_worker import JobResult
     from ucm.integration.vllm.v2.runtime import ParallelRank
     from ucm.integration.vllm.v2.store_client import StoreIOError, TransferTask
 
-    worker = object.__new__(UCMConnectorWorker)
-    worker._parallel_rank = ParallelRank()
-    worker.use_layerwise = False
-    worker._dump_submitted_layer_ids = set()
-    worker._failed_dump_jobs = set()
-    worker._completion_metadata = UCMWorkerMetadata()
-    worker._layer_load_tasks = {}
-    worker._prefetch_offload_tasks = {}
-    worker._step_dumps = {}
-    worker._async_dumps = {}
-    worker._device = Mock()
-    worker._device.shared_event_scope = nullcontext
-    worker._device.acquire_event_handle = Mock(return_value=42)
+    device = Mock()
+    device.shared_event_scope = nullcontext
+    device.acquire_event_handle = Mock(return_value=42)
+    worker = _make_worker(device=device)
     worker._store_worker = Mock()
     worker._build_transfer_batches = Mock(return_value=(object(),))
     task = TransferTask(1, None, prerequisite_handle=42)
@@ -1047,11 +1044,7 @@ def test_offload_runs_without_a_live_request_and_releases_its_pin(success):
         RequestState,
         UCMConnectorScheduler,
     )
-    from ucm.integration.vllm.v2.connector_worker import (
-        JobResult,
-        UCMConnectorWorker,
-        UCMWorkerMetadata,
-    )
+    from ucm.integration.vllm.v2.connector_worker import JobResult, UCMWorkerMetadata
     from ucm.integration.vllm.v2.runtime import ParallelRank
 
     scheduler = object.__new__(UCMConnectorScheduler)
@@ -1100,14 +1093,7 @@ def test_offload_runs_without_a_live_request_and_releases_its_pin(success):
 
     workers = []
     for rank in (rank0, rank1):
-        worker = object.__new__(UCMConnectorWorker)
-        worker._parallel_rank = rank
-        worker.use_layerwise = False
-        worker._device = None
-        worker._layer_load_tasks = {}
-        worker._prefetch_offload_tasks = {}
-        worker._async_dumps = {}
-        worker._completion_metadata = UCMWorkerMetadata()
+        worker = _make_worker(rank=rank)
         worker._store_worker = Mock()
         worker._store_worker.offload.return_value = NS(success=None)
         worker.start_load_kv(metadata, None)
@@ -1247,17 +1233,11 @@ def test_wait_consumes_a_single_native_job(code_name, message, terminal):
 
 @pytest.mark.parametrize("layerwise", [False, True])
 def test_load_submission_failure_stops_only_the_failed_request(layerwise):
-    from ucm.integration.vllm.v2.connector_worker import UCMConnectorWorker
     from ucm.integration.vllm.v2.protocol import RequestMetadata, UCMConnectorMetadata
     from ucm.integration.vllm.v2.store_client import PreparedJob, StoreIOError
 
-    worker = object.__new__(UCMConnectorWorker)
-    worker.use_layerwise = layerwise
-    worker._device = None
+    worker = _make_worker(use_layerwise=layerwise)
     worker.layout = NS(layer_ids=(0, 1, 2))
-    worker._layer_load_tasks = {}
-    worker._completion_metadata = NS(failed_load_request_ids=set())
-    worker._invalid_vllm_block_ids = set()
     worker._build_transfer_batches = Mock(return_value=(object(),))
     worker._store_worker = Mock()
     first_task = NS(prerequisite_handle=0)
@@ -1286,30 +1266,20 @@ def test_load_submission_failure_stops_only_the_failed_request(layerwise):
     if layerwise:
         # Failure at layer 1 skips both the last layer and subsequent plans.
         assert submitted == [1, 1, 7, 7, 7]
-        assert worker._step_failed_loads() == {"r1"}
+        assert worker._step_failed_load_request_ids == {"r1"}
         assert worker._layer_load_tasks[0][0] == (first, first_task)
     else:
         assert submitted == [1, 3, 7]
-        assert worker._step_failed_loads() == {"r1"}
+        assert worker._step_failed_load_request_ids == {"r1"}
         assert worker._store_worker.wait.call_count == 2
         assert not worker._layer_load_tasks
 
 
 @pytest.mark.parametrize("layerwise", [True, False])
 def test_sync_prepare_failure_reports_all_loaded_groups_without_group_zero(layerwise):
-    from ucm.integration.vllm.v2.connector_worker import UCMConnectorWorker
-    from ucm.integration.vllm.v2.protocol import (
-        RequestMetadata,
-        UCMConnectorMetadata,
-        UCMWorkerMetadata,
-    )
+    from ucm.integration.vllm.v2.protocol import RequestMetadata, UCMConnectorMetadata
 
-    worker = object.__new__(UCMConnectorWorker)
-    worker.use_layerwise = layerwise
-    worker._dump_submitted_layer_ids = set()
-    worker._failed_dump_jobs = set()
-    worker._completion_metadata = UCMWorkerMetadata()
-    worker._invalid_vllm_block_ids = set()
+    worker = _make_worker(use_layerwise=layerwise)
 
     attention = NS(
         group_ids=(1,),
@@ -1335,11 +1305,7 @@ def test_defer_finalize_keeps_load_failure_guard_and_pending_put_work():
         PendingJob,
         UCMConnectorScheduler,
     )
-    from ucm.integration.vllm.v2.connector_worker import (
-        JobResult,
-        UCMConnectorWorker,
-        UCMWorkerMetadata,
-    )
+    from ucm.integration.vllm.v2.connector_worker import JobResult
     from ucm.integration.vllm.v2.protocol import RequestMetadata, UCMConnectorMetadata
     from ucm.integration.vllm.v2.runtime import ParallelRank
     from ucm.integration.vllm.v2.store_client import (
@@ -1349,18 +1315,12 @@ def test_defer_finalize_keeps_load_failure_guard_and_pending_put_work():
     )
 
     rank = ParallelRank()
-    worker = object.__new__(UCMConnectorWorker)
-    worker._parallel_rank = rank
-    worker.use_layerwise = True
-    worker.layout = NS(layer_ids=(0, 1), layer_id_by_name={"layer.0": 0, "layer.1": 1})
-    worker._dump_submitted_layer_ids = set()
-    worker._failed_dump_jobs = set()
-    worker._layer_load_tasks = {}
-    worker._step_dumps = {}
-    worker._async_dumps = {}
-    worker._completion_metadata = UCMWorkerMetadata()
-    worker._invalid_vllm_block_ids = set()
-    worker._device = None
+    worker = _make_worker(rank=rank, use_layerwise=True)
+    worker.layout = NS(
+        layer_ids=(0, 1),
+        layer_id_by_name={"layer.0": 0, "layer.1": 1},
+        block_first_layout=False,
+    )
     worker._store_worker = Mock()
     worker._submit_dump = Mock()
     worker._build_transfer_batches = Mock(return_value=(object(),))
@@ -1413,17 +1373,11 @@ def test_defer_finalize_keeps_load_failure_guard_and_pending_put_work():
 
 
 def test_unregister_kv_caches_drains_inflight_device_tasks():
-    from ucm.integration.vllm.v2.connector_worker import (
-        AsyncDump,
-        UCMConnectorWorker,
-    )
+    from ucm.integration.vllm.v2.connector_worker import AsyncDump
     from ucm.integration.vllm.v2.store_client import StoreIOError, TransferTask
 
-    worker = object.__new__(UCMConnectorWorker)
-    worker._device = None
-    worker._layer_load_tasks = {}
+    worker = _make_worker()
     dump_task = TransferTask(5, None)
-    worker._step_dumps = {}
     worker._async_dumps = {5: AsyncDump(tasks=[dump_task])}
     ok_task = TransferTask(1, None)
     failed_task = TransferTask(3, None)
@@ -1575,11 +1529,7 @@ def test_async_dump_pins_blocks_until_all_ranks_complete(success):
 def test_async_layerwise_dump_survives_defer_finalize_and_drains_partial_submit():
     from contextlib import nullcontext
 
-    from ucm.integration.vllm.v2.connector_worker import (
-        JobResult,
-        UCMConnectorWorker,
-        UCMWorkerMetadata,
-    )
+    from ucm.integration.vllm.v2.connector_worker import JobResult
     from ucm.integration.vllm.v2.protocol import RequestMetadata, UCMConnectorMetadata
     from ucm.integration.vllm.v2.runtime import ParallelRank
     from ucm.integration.vllm.v2.store_client import (
@@ -1589,24 +1539,15 @@ def test_async_layerwise_dump_survives_defer_finalize_and_drains_partial_submit(
     )
 
     rank = ParallelRank()
-    worker = object.__new__(UCMConnectorWorker)
-    worker._parallel_rank = rank
-    worker.use_layerwise = False
+    device = Mock()
+    device.shared_event_scope = nullcontext
+    device.acquire_event_handle = Mock(side_effect=[11, 22, 33, 44])
+    worker = _make_worker(rank=rank, device=device)
     worker.layout = NS(
         layer_ids=(0, 1),
         layer_id_by_name={"layer.0": 0, "layer.1": 1},
         block_first_layout=False,
     )
-    worker._dump_submitted_layer_ids = set()
-    worker._failed_dump_jobs = set()
-    worker._layer_load_tasks = {}
-    worker._prefetch_offload_tasks = {}
-    worker._step_dumps = {}
-    worker._async_dumps = {}
-    worker._completion_metadata = UCMWorkerMetadata()
-    worker._device = Mock()
-    worker._device.shared_event_scope = nullcontext
-    worker._device.acquire_event_handle = Mock(side_effect=[11, 22, 33, 44])
     worker._store_worker = Mock()
     worker._build_transfer_batches = Mock(return_value=(object(),))
 
@@ -1668,11 +1609,7 @@ def test_async_layerwise_dump_survives_defer_finalize_and_drains_partial_submit(
 def test_mixed_replica_dump_groups_split_into_distinct_sub_jobs():
     import numpy as np
 
-    from ucm.integration.vllm.v2.connector_worker import (
-        JobResult,
-        UCMConnectorWorker,
-        UCMWorkerMetadata,
-    )
+    from ucm.integration.vllm.v2.connector_worker import JobResult
     from ucm.integration.vllm.v2.protocol import RequestMetadata, UCMConnectorMetadata
     from ucm.integration.vllm.v2.runtime import ParallelRank
     from ucm.integration.vllm.v2.store_client import (
@@ -1688,18 +1625,8 @@ def test_mixed_replica_dump_groups_split_into_distinct_sub_jobs():
     client._sub_job_ids = count(2, 2)
 
     rank = ParallelRank(tp_rank=1, pp_rank=1, pcp_rank=0)
-    worker = object.__new__(UCMConnectorWorker)
-    worker._parallel_rank = rank
-    worker.use_layerwise = False
-    worker._device = None
+    worker = _make_worker(rank=rank)
     worker._store_worker = client
-    worker._dump_submitted_layer_ids = set()
-    worker._failed_dump_jobs = set()
-    worker._layer_load_tasks = {}
-    worker._prefetch_offload_tasks = {}
-    worker._step_dumps = {}
-    worker._async_dumps = {}
-    worker._completion_metadata = UCMWorkerMetadata()
 
     keys = (b"a" * 16, b"b" * 16)
     job = PreparedJob(1, keys)
@@ -2540,10 +2467,17 @@ def _shard_worker(monkeypatch, topology, rank, spec, groups):
     from ucm.integration.vllm.v2.store_client import StoreWorkerClient
 
     monkeypatch.setattr(connector_worker, "create_device", lambda: None)
-    context = NS(spec=spec, parallel_topology=topology, rank=rank, use_layerwise=False)
+    context = NS(
+        spec=spec,
+        parallel_topology=topology,
+        rank=rank,
+        use_layerwise=False,
+        shared_kv_cache_layers=frozenset(),
+    )
     worker = connector_worker.UCMConnectorWorker(context, None, num_hidden_layers=1)
     layout = worker.layout = object.__new__(UCMKVCacheLayout)
     layout.spec = spec
+    layout.block_first_layout = False
     layout.group_layouts = {
         g: NS(
             export_metadata=Mock(return_value=meta),

@@ -1,7 +1,7 @@
 """A repeated layer callback must not resubmit a step's dump plan."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -9,19 +9,23 @@ pytestmark = [pytest.mark.stage(0), pytest.mark.feature("connector_v2")]
 
 
 def test_repeated_layer_visits_submit_once_per_step():
-    from ucm.integration.vllm.v2.connector_worker import UCMConnectorWorker
+    from ucm.integration.vllm.v2 import connector_worker
+    from ucm.integration.vllm.v2.runtime import ParallelRank
 
-    worker = object.__new__(UCMConnectorWorker)
-    worker.use_layerwise = True
-    worker._device = None
-    worker.layout = SimpleNamespace(
-        layer_id_by_name={"layer.0.attn": 0, "layer.0.indexer": 0, "layer.1": 1}
+    context = SimpleNamespace(
+        spec=None,
+        parallel_topology=None,
+        rank=ParallelRank(),
+        use_layerwise=True,
+        shared_kv_cache_layers=frozenset(),
     )
-    worker._dump_submitted_layer_ids = set()
-    worker._failed_dump_jobs = set()
-    worker._layer_load_tasks = {}
-    worker._step_dumps = {}
-    worker._async_dumps = {}
+    with patch.object(connector_worker, "create_device", return_value=None):
+        worker = connector_worker.UCMConnectorWorker(context, None, num_hidden_layers=2)
+    worker.layout = SimpleNamespace(
+        layer_id_by_name={"layer.0.attn": 0, "layer.0.indexer": 0, "layer.1": 1},
+        layer_ids=(0, 1),
+        block_first_layout=False,
+    )
     worker._submit_request_dumps = Mock()
     request = SimpleNamespace(prepare_load_failed=False)
     metadata = SimpleNamespace(requests={"r": request})
@@ -42,30 +46,27 @@ def test_repeated_layer_visits_submit_once_per_step():
 
 def test_callback_falls_back_to_layer_index_and_skips_shared_aliases(monkeypatch):
     from ucm.integration.vllm.v2 import connector_worker
-    from ucm.integration.vllm.v2.connector_worker import UCMConnectorWorker
+    from ucm.integration.vllm.v2.runtime import ParallelRank
 
     monkeypatch.setattr(
         connector_worker,
         "resolve_layer_index",
         lambda name, *_: int(name.split(".")[2]),
     )
-    worker = object.__new__(UCMConnectorWorker)
-    worker.use_layerwise = True
-    worker._device = None
-    worker.context = SimpleNamespace(
-        shared_kv_cache_layers=frozenset({"model.layers.1.self_attn.attn"})
+    monkeypatch.setattr(connector_worker, "create_device", lambda: None)
+    context = SimpleNamespace(
+        spec=SimpleNamespace(device_type="npu", num_attn_module=1),
+        parallel_topology=None,
+        rank=ParallelRank(),
+        use_layerwise=True,
+        shared_kv_cache_layers=frozenset({"model.layers.1.self_attn.attn"}),
     )
-    worker.spec = SimpleNamespace(device_type="npu", num_attn_module=1)
-    worker._num_hidden_layers = 4
+    worker = connector_worker.UCMConnectorWorker(context, None, num_hidden_layers=4)
     worker.layout = SimpleNamespace(
         layer_id_by_name={"model.layers.0.self_attn.swa_cache": 0},
         layer_ids=(0, 1),
+        block_first_layout=False,
     )
-    worker._dump_submitted_layer_ids = set()
-    worker._failed_dump_jobs = set()
-    worker._layer_load_tasks = {}
-    worker._step_dumps = {}
-    worker._async_dumps = {}
     worker._wait_layer_load = Mock()
     worker._submit_request_dumps = Mock()
     request = SimpleNamespace(prepare_load_failed=False)
