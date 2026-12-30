@@ -815,6 +815,14 @@ submit dump task failed. <error>
    ```
 3. 按[错误码参考](error-codes.md)定位具体错误。
 
+#### 运行时开关返回 404、409 或 503，或关闭后没有效果
+
+1. **404** — `/v1/ucm/runtime_mode` 路由未挂载。确认设置了 `ENABLE_UCM_PATCH=1`，且 vLLM API Server 版式受支持（vLLM ≤0.27 或 ≥0.30）；检查 API Server 日志中的 `Failed to install UCM runtime mode HTTP API`。
+2. **409 / `supported: false`** — 当前内部 connector 不支持该开关（`use_lite`、inference duration monitor 或 `UCMPDConnector` 占位连接器）。请使用受支持的 `UCMConnector` 路径（direct、layer-wise、CP/PCP/DCP、mock、FAWA、HLA），详见[运行时开关](../user-guide/observability/runtime-mode.md)。
+3. **503** — engine client 或 EngineCore utility RPC 不可用、失败或超过 10 秒超时。确认 EngineCore 仍在运行，并检查 API Server 日志。
+4. **`mode: "disabled"` 但仍能看到 UCM 工作** — disabled 只绕过新的 `get_num_new_matched_tokens()` lookup。在途 load/dump、切换前已进入调度的请求的 dump，以及按配置启用的 Store 健康探针和 GC 都会继续。请用新请求验证；hybrid/外部 LB 的 DP 需要对每个 API Server 调用同一接口，并查看各 `engines[].dp_rank`。各 EngineCore 不一致时顶层 `mode` 为 `null`。
+5. **重启后模式回到 `enabled`** — 符合预期：开关只在内存中，启动状态来自 `runtime_mode`。重启后请重新发送 `POST {"enabled": false}`。
+
 #### 文件描述符耗尽 {#open-file-limit}
 
 如果 Posix Store 日志出现 `Failed(24) to do open on block(...)` 或 `Too many open files`，Linux 的错误码 `24`（`EMFILE`）表示报错进程已达到打开文件描述符的软限制。

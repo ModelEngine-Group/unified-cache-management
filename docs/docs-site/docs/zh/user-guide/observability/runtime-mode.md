@@ -95,9 +95,10 @@ runtime_mode: "enabled"   # enabled | disabled；默认 enabled
 
 开关在调度侧 `UCMConnector.get_num_new_matched_tokens()` 决策点被读取：
 
-- **`disabled`**：跳过 UCM 外部查询，直接返回 `(0, False)`；vLLM 走正常本地计算路径，不规划 UCM 加载或卸载。该请求此前残留的调度侧计划（例如抢占总试留下的计划）会在返回未命中前被清理。
+- **`disabled`**：跳过 UCM 外部查询，直接返回 `(0, False)`；vLLM 走正常本地计算路径，不规划 UCM 加载或卸载。该请求此前残留的调度侧计划（例如抢占重试留下的计划）会在返回未命中前被清理。门控只在 `get_num_new_matched_tokens()` 中判断，作用于切换后进入（或重新进入）该 lookup 的请求。
 - **`enabled`**：恢复正常 UCM 行为，新的调度决策重新执行外部查询、加载与卸载规划。
-- **在途工作不受影响**：已经规划并下发到 connector metadata 的加载/卸载继续由 worker 按 metadata 正常执行；只有切换之后的新决策使用新模式。
+- **在途请求与已进入调度的请求**：已经规划并下发到 connector metadata 的加载/卸载继续由 worker 按 metadata 正常执行。切换前已进入调度流程的请求仍在 `requests_meta` 中，而 `build_connector_meta()` 没有被模式门控，因此这些请求仍可能继续规划 dump；只有切换后进入 `get_num_new_matched_tokens()` 的 lookup 会被绕过。
+- **Store 后台工作继续**：按配置启用的 Store health 探针 / health breaker 和 GC 会继续运行。被绕过的请求不再产生 lookup 侧的热度或被动健康信号；GC 仍会按原策略回收缓存条目。
 - **不会清理缓存**：关闭不会清空外部存储，也不会关闭 Store，更不会改变 vLLM 自身的 HBM 前缀缓存。
 - 同步 RPC 返回后，下一次调度决策即使用新模式。
 
@@ -153,7 +154,7 @@ EngineCore / Scheduler 进程
 
 ## 范围与限制
 
-- 开关只作用于调度侧 UCM 外部缓存决策，不会停用模型、vLLM、Store 健康检查，也不会删除数据。
+- 开关只作用于新 lookup 的调度侧 UCM 外部缓存决策，不会停用模型、vLLM、Worker 执行、Store 健康检查或 GC，也不会删除数据。
 - 支持设置 `supports_runtime_mode_control = True` 的 `UCMConnector` 门面路径：direct、layer-wise、CP、mock、FAWA、HLA。`use_lite`、`use_inference_duration_monitor` 以及 `UCMPDConnector` 占位连接器报告 `supported: false`，`POST` 返回 409。
 - 仅提供 `enabled` / `disabled` 二元开关，不提供 `lite` 或 shadow 评估模式。
 - 开关状态是进程内内存状态，不是分布式共识，也不跨重启持久化；重启后按配置的 `runtime_mode` 重新初始化。

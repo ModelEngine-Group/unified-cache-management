@@ -95,9 +95,10 @@ It belongs at the root of the UCM launch config (`kv_connector_extra_config.UCM_
 
 The switch is read in the scheduler-side `UCMConnector.get_num_new_matched_tokens()` decision point:
 
-- **`disabled`**: skip the UCM external lookup and return `(0, False)`, so vLLM takes the normal local-compute path without planning UCM loads or dumps. Scheduler-side plans left for that request (for example by a preempted attempt) are cleared before returning the miss.
+- **`disabled`**: skip the UCM external lookup and return `(0, False)`, so vLLM takes the normal local-compute path without planning UCM loads or dumps. Scheduler-side plans left for that request (for example by a preempted attempt) are cleared before returning the miss. The check exists only in `get_num_new_matched_tokens()`: it applies to requests entering (or re-entering) that lookup after the switch.
 - **`enabled`**: normal UCM behavior; new decisions perform external lookup, load, and dump planning again.
-- **In-flight work is not affected**: loads/dumps already planned and sent in connector metadata continue normally in the workers; only decisions made after the switch use the new mode.
+- **In-flight and already-admitted requests**: loads/dumps already planned and sent in connector metadata continue normally in the workers. Requests admitted before the switch remain in `requests_meta`, and `build_connector_meta()` is not mode-gated, so they may still schedule dumps; only lookups entering `get_num_new_matched_tokens()` after the switch are bypassed.
+- **Store background work continues**: configured Store health probes / health breaker and GC keep running under their existing settings. Bypassed requests no longer contribute lookup-side hotness or passive-health signals, and GC may still reclaim cached entries under its normal policy.
 - **No cache cleanup**: disabling does not clear external storage or close stores. It also does not change vLLM's own HBM prefix cache.
 - **Takes effect on the next scheduling decision** after the synchronous RPC returns.
 
@@ -153,7 +154,7 @@ The scheduler also logs each transition (`UCM runtime mode switched ENABLED -> D
 
 ## Scope and limitations
 
-- The switch only controls the scheduler-side UCM external-cache decision. It does not disable the model, vLLM, Store health checks, or delete any data.
+- The switch only controls the scheduler-side UCM external-cache decision for new lookups. It does not disable the model, vLLM, Worker execution, Store health probes, or GC, and does not delete any data.
 - Supported inner connectors are the `UCMConnector` facade paths that set `supports_runtime_mode_control = True`: direct, layer-wise, CP, mock, FAWA, and hybrid linear attention (HLA). `use_lite`, `use_inference_duration_monitor`, and the `UCMPDConnector` placeholder report `supported: false`; `POST` returns 409 for them.
 - Only `enabled` / `disabled` are provided. There is no `lite` or shadow evaluation mode.
 - The switch state is process-local and in memory. It is not a distributed consensus protocol and is not persisted across restarts; after a restart the configured `runtime_mode` applies again.

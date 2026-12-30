@@ -593,9 +593,9 @@ class TestConnectorFacadeRuntimeMode:
 
     def test_parallel_connector_subclasses_inherit_support_flag(self):
         from ucm.integration.vllm.ucm_connector import (
-            UCMMockConnector,
             UCMCPConnector,
             UCMLayerWiseConnector,
+            UCMMockConnector,
         )
 
         for connector_cls in (
