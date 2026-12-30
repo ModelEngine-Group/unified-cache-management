@@ -28,7 +28,6 @@ const I18N = window.KVCalcI18N;
 const formulaData = {
     'MHA': {
         title: 'MHA (Multi-Head Attention)',
-        icon: '🔹',
         color: '#3b82f6',
         formula: 'block_data_size = 2 × num_hidden_layers × block_size × max(1, floor(num_kv_heads / TP)) × head_dim × dtype_bytes   (kv_heads = attn_heads)',
         params: [
@@ -47,7 +46,6 @@ const formulaData = {
     },
     'MQA': {
         title: 'MQA (Multi-Query Attention)',
-        icon: '🔹',
         color: '#10b981',
         formula: 'block_data_size = 2 × num_hidden_layers × block_size × head_dim × dtype_bytes   (kv_heads = 1; replicated across TP ranks)',
         params: [
@@ -64,7 +62,6 @@ const formulaData = {
     },
     'GQA': {
         title: 'GQA (Grouped-Query Attention)',
-        icon: '🔹',
         color: '#8b5cf6',
         formula: 'block_data_size = 2 × num_hidden_layers × block_size × max(1, floor(num_kv_heads / TP)) × head_dim × dtype_bytes',
         params: [
@@ -81,7 +78,6 @@ const formulaData = {
     },
     'MLA': {
         title: 'MLA (Multi-head Latent Attention)',
-        icon: '🔸',
         color: '#f59e0b',
         formula: 'block_data_size = num_hidden_layers × block_size × (kv_lora_rank + qk_rope_head_dim) × dtype_bytes   (rank-shared, NOT divided by TP)',
         params: [
@@ -98,7 +94,6 @@ const formulaData = {
     },
     'DSA': {
         title: 'DSA (DeepSeek Sparse Attention)',
-        icon: '🔮',
         color: '#9333ea',
         formula: 'block_data_size = num_hidden_layers × block_size × (kv_lora_rank + qk_rope_head_dim) × kv_dtype_bytes + indexer_layers × block_size × indexer_bytes   (rank-shared, NOT divided by TP)',
         params: [
@@ -117,7 +112,6 @@ const formulaData = {
     },
     'MSA': {
         title: 'MSA (Sparse Attention)',
-        icon: '🕸️',
         color: '#0ea5e9',
         formula: 'block_data_size = 2 × num_hidden_layers × block_size × max(1, floor(num_kv_heads / TP)) × head_dim × dtype_bytes + sparse_attention_layers × block_size × indexer_bytes',
         params: [
@@ -135,7 +129,6 @@ const formulaData = {
     },
     'Standard': {
         title: 'Standard Transformer (MHA/MQA/GQA)',
-        icon: '🔹',
         color: '#3b82f6',
         formula: 'block_data_size = 2 × num_hidden_layers × block_size × max(1, floor(num_kv_heads / TP)) × head_dim × dtype_bytes',
         params: [
@@ -234,12 +227,7 @@ function updateFormulaReference(config) {
     if (!container) return;
 
     if (!config) {
-        container.innerHTML = `
-            <div class="text-center" style="padding: 2rem;">
-                <div style="font-size: 3rem; margin-bottom: 1rem;">📊</div>
-                <div class="subtitle" style="color: var(--text-secondary);">${getI18nText('empty.formula')}</div>
-            </div>
-        `;
+        container.innerHTML = `<div class="empty-state" style="padding: 1.5rem 0;"><div class="subtitle">${getI18nText('empty.formula')}</div></div>`;
         return;
     }
 
@@ -284,7 +272,7 @@ function getModelDisplayName(modelName) {
 function clearResults() {
     const resultsContainer = document.getElementById('results-container');
     if (resultsContainer) {
-        resultsContainer.innerHTML = '<div class="empty-state"><div class="empty-state-icon">∑</div><div class="subtitle">' + getI18nText('empty.results') + '</div></div>';
+        resultsContainer.innerHTML = '<div class="empty-state"><div class="subtitle">' + getI18nText('empty.results') + '</div></div>';
     }
     const detailsContainer = document.getElementById('calculation-details');
     if (detailsContainer) detailsContainer.classList.add('hidden');
@@ -967,7 +955,7 @@ async function calculateKVCache() {
     const calculateBtn = document.querySelector('button[onclick="calculateCurrentModel()"]');
     const originalText = calculateBtn ? calculateBtn.innerHTML : '';
     if (calculateBtn) {
-        calculateBtn.innerHTML = '<span>⏳</span> <span>Calculating...</span>';
+        calculateBtn.textContent = 'Calculating...';
         calculateBtn.disabled = true;
     }
 
@@ -1083,7 +1071,7 @@ async function calculateMaxTokens() {
     const calculateBtn = document.querySelector('button[onclick="calculateCurrentMaxTokens()"]');
     const originalText = calculateBtn ? calculateBtn.innerHTML : '';
     if (calculateBtn) {
-        calculateBtn.innerHTML = '<span>⏳</span> <span>Calculating...</span>';
+        calculateBtn.textContent = 'Calculating...';
         calculateBtn.disabled = true;
     }
 
@@ -1320,7 +1308,6 @@ function calculateLinearHybrid() {
         <!-- Sub-panel 1: Model Configuration -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
             <div class="formula-header">
-                <span>⚙️</span>
                 <span>Model Configuration</span>
             </div>
             <div class="formula-content" style="font-size: 0.7rem; font-family: inherit;">
@@ -1352,7 +1339,6 @@ function calculateLinearHybrid() {
         <!-- Sub-panel 2: KV Cache HBM Occupancy -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
             <div class="formula-header">
-                <span>💾</span>
                 <span>KV Cache HBM Occupancy (single card, after prefill)</span>
             </div>
             <div class="formula-content" style="font-size: 0.7rem;">
@@ -1378,7 +1364,6 @@ function calculateLinearHybrid() {
         <!-- Sub-panel 4: KV Cache UCM Dump -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
             <div class="formula-header">
-                <span>🧮</span>
                 <span>KV Cache UCM Dump (across all TP ranks)</span>
             </div>
             <div class="formula-content" style="font-size: 0.7rem;">
@@ -1452,7 +1437,6 @@ function calculateLinearMaxTokens() {
         <!-- Sub-panel 1: Model Configuration -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
             <div class="formula-header">
-                <span>⚙️</span>
                 <span>Model Configuration</span>
             </div>
             <div class="formula-content" style="font-size: 0.7rem; font-family: inherit;">
@@ -1476,7 +1460,6 @@ function calculateLinearMaxTokens() {
         <!-- Sub-panel 2: Block Data Size -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
             <div class="formula-header">
-                <span>📦</span>
                 <span>Block Data Size</span>
             </div>
             <div class="formula-content" style="font-size: 0.7rem;">
@@ -1497,7 +1480,6 @@ function calculateLinearMaxTokens() {
         <!-- Sub-panel 3: Max Tokens Calculation -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
             <div class="formula-header">
-                <span>🔢</span>
                 <span>Max Tokens Calculation</span>
             </div>
             <div class="formula-content" style="font-size: 0.7rem;">
@@ -1669,7 +1651,7 @@ function calculateDSv4() {
 
         <!-- Sub-panel 1: Model Configuration -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
-            <div class="formula-header"><span>⚙️</span><span>Model Configuration</span></div>
+            <div class="formula-header"><span>Model Configuration</span></div>
             <div class="formula-content" style="font-size: 0.7rem; font-family: inherit;">
                 <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.375rem;">
                     <div style="color: var(--text-secondary);">Model:</div>
@@ -1699,7 +1681,7 @@ function calculateDSv4() {
 
         <!-- Sub-panel 2: KV Cache HBM Occupancy -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
-            <div class="formula-header"><span>💾</span><span>KV Cache HBM Occupancy (single card, after prefill)</span></div>
+            <div class="formula-header"><span>KV Cache HBM Occupancy (single card, after prefill)</span></div>
             <div class="formula-content" style="font-size: 0.7rem;">
                 <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0.25rem; margin-bottom: 0.4rem; font-weight: 600; font-size: 0.65rem; color: var(--text-secondary);">
                     <div>Group</div><div>Full blocks</div><div>Hash blocks (cached)</div>
@@ -1723,7 +1705,7 @@ function calculateDSv4() {
 
         <!-- Sub-panel 5: KV Cache UCM Dump -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
-            <div class="formula-header"><span>🧮</span><span>KV Cache UCM Dump (across all TP ranks)</span></div>
+            <div class="formula-header"><span>KV Cache UCM Dump (across all TP ranks)</span></div>
             <div class="formula-content" style="font-size: 0.7rem;">
                 <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.25rem;">
                     <div style="color: var(--text-secondary);">Tokens / request:</div>
@@ -1838,7 +1820,7 @@ function calculateDSv4MaxTokens() {
 
         <!-- Sub-panel 1: Model Configuration -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
-            <div class="formula-header"><span>⚙️</span><span>Model Configuration</span></div>
+            <div class="formula-header"><span>Model Configuration</span></div>
             <div class="formula-content" style="font-size: 0.7rem; font-family: inherit;">
                 <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.375rem;">
                     <div style="color: var(--text-secondary);">Model:</div>
@@ -1857,7 +1839,7 @@ function calculateDSv4MaxTokens() {
 
         <!-- Sub-panel 2: HBM Block Data Size -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
-            <div class="formula-header"><span>💽</span><span>HBM Block Data Size (per block_id)</span></div>
+            <div class="formula-header"><span>HBM Block Data Size (per block_id)</span></div>
             <div class="formula-content" style="font-size: 0.7rem;">
                 <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.25rem;">
                     <div style="color: var(--text-secondary);">block_data_size:</div>
@@ -1871,7 +1853,7 @@ function calculateDSv4MaxTokens() {
 
         <!-- Sub-panel 3: Max Tokens Calculation -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
-            <div class="formula-header"><span>🔢</span><span>Max Tokens Calculation</span></div>
+            <div class="formula-header"><span>Max Tokens Calculation</span></div>
             <div class="formula-content" style="font-size: 0.7rem;">
                 <div class="formula-breakdown">
                     <div class="formula-step"><span class="formula-step-label">HBM blocks:</span><span class="formula-step-value">${hbmBlocks.toLocaleString()}</span></div>
@@ -1923,7 +1905,7 @@ function dsv41ConfigCardHtml(modelName, config, platform, p) {
     ].join('') : '';
     return [
         '<div class="formula-card" style="margin-bottom: 0.625rem;">',
-        '    <div class="formula-header"><span>⚙️</span><span>Model Configuration</span></div>',
+        '    <div class="formula-header"><span>Model Configuration</span></div>',
         '    <div class="formula-content" style="font-size: 0.7rem; font-family: inherit;">',
         '        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.375rem;">',
         '            <div style="color: var(--text-secondary);">Model:</div><div style="color: var(--text-primary); font-weight: 500;">' + getModelDisplayName(modelName) + '</div>',
@@ -2060,7 +2042,7 @@ function calculateDSv41MaxTokens() {
     ].join('');
     const calcCard = [
         '<div class="formula-card" style="margin-bottom: 0.625rem;">',
-        '    <div class="formula-header"><span>🔢</span><span>' + getI18nText('dsv41.maxTokensTitle') + '</span></div>',
+        '    <div class="formula-header"><span>' + getI18nText('dsv41.maxTokensTitle') + '</span></div>',
         '    <div class="formula-content" style="font-size: 0.7rem;">',
         '        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.25rem;">',
         calcRows,
@@ -2088,10 +2070,9 @@ function displayError(title, message) {
     clearDetailSections();
 
     resultsContainer.innerHTML = `
-        <div style="text-align: center; padding: 2rem;">
-            <div style="font-size: 3rem; margin-bottom: 1rem;">❌</div>
-            <h3 style="color: var(--accent-error); margin-bottom: 0.5rem; font-size: 1.2rem;">${title}</h3>
-            <p style="color: var(--text-secondary); font-size: 0.9rem; line-height: 1.6;">${message}</p>
+        <div class="empty-state">
+            <h3 style="color: var(--accent-error); margin-bottom: 0.4rem; font-size: 1rem;">${title}</h3>
+            <p class="subtitle">${message}</p>
         </div>
     `;
 }
@@ -2289,21 +2270,14 @@ function displayResults(result) {
 
         ${(result.warnings && result.warnings.length) ? `<div class="warning-box"><strong>Notice:</strong> ${result.warnings.join(' ')}</div>` : ''}
         ${result.showHybridWarning ? `
-        <div style="background: rgba(245, 158, 11, 0.1); border: 1px solid var(--accent-warning); border-radius: 8px; padding: 0.75rem; margin-bottom: 1rem;">
-            <div style="display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.25rem;">
-                <span style="font-size: 1rem;">⚠️</span>
-                <strong style="color: var(--accent-warning); font-size: 0.85rem;">Hybrid Model Warning</strong>
-            </div>
-            <div style="font-size: 0.75rem; color: var(--text-secondary); line-height: 1.4;">
-                This appears to be a Hybrid model. The calculation uses a GQA-family fallback and may not be accurate. For accurate results, please use the Hybrid Models tab.
-            </div>
+        <div class="warning-box">
+            <strong>Hybrid Model Warning:</strong> This appears to be a Hybrid model. The calculation uses a GQA-family fallback and may not be accurate.
         </div>
         ` : ''}
 
         <!-- Sub-panel 1: Model Configuration -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
             <div class="formula-header">
-                <span>⚙️</span>
                 <span>Model Configuration</span>
             </div>
             <div class="formula-content" style="font-size: 0.7rem; font-family: inherit;">
@@ -2339,7 +2313,6 @@ function displayResults(result) {
         <!-- Sub-panel 2: KV Cache HBM Occupancy -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
             <div class="formula-header">
-                <span>💾</span>
                 <span>KV Cache HBM Occupancy (single card, after prefill)</span>
             </div>
             <div class="formula-content" style="font-size: 0.7rem;">
@@ -2363,7 +2336,6 @@ function displayResults(result) {
         <!-- Sub-panel 4: KV Cache UCM Dump -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
             <div class="formula-header">
-                <span>🧮</span>
                 <span>KV Cache UCM Dump (across all TP ranks)</span>
             </div>
             <div class="formula-content" style="font-size: 0.7rem;">
@@ -2415,21 +2387,14 @@ function displayMaxTokensResults(result) {
 
         ${(result.warnings && result.warnings.length) ? `<div class="warning-box"><strong>Notice:</strong> ${result.warnings.join(' ')}</div>` : ''}
         ${result.isHybridModel ? `
-        <div style="background: rgba(245, 158, 11, 0.1); border: 1px solid var(--accent-warning); border-radius: 8px; padding: 0.75rem; margin-bottom: 1rem;">
-            <div style="display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.25rem;">
-                <span style="font-size: 1rem;">⚠️</span>
-                <strong style="color: var(--accent-warning); font-size: 0.85rem;">Hybrid Model Warning</strong>
-            </div>
-            <div style="font-size: 0.75rem; color: var(--text-secondary); line-height: 1.4;">
-                This appears to be a Hybrid model. The max tokens calculation uses a GQA-family fallback and may not be accurate. Please use the Hybrid Models tab for accurate results.
-            </div>
+        <div class="warning-box">
+            <strong>Hybrid Model Warning:</strong> This appears to be a Hybrid model. The max tokens calculation uses a GQA-family fallback and may not be accurate.
         </div>
         ` : ''}
 
         <!-- Sub-panel 1: Model Configuration -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
             <div class="formula-header">
-                <span>⚙️</span>
                 <span>Model Configuration</span>
             </div>
             <div class="formula-content" style="font-size: 0.7rem; font-family: inherit;">
@@ -2463,7 +2428,6 @@ function displayMaxTokensResults(result) {
         <!-- Sub-panel 2: Block Data Size -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
             <div class="formula-header">
-                <span>📦</span>
                 <span>Block Data Size</span>
             </div>
             <div class="formula-content" style="font-size: 0.7rem;">
@@ -2482,7 +2446,6 @@ function displayMaxTokensResults(result) {
         <!-- Sub-panel 3: Max Tokens Calculation -->
         <div class="formula-card" style="margin-bottom: 0.625rem;">
             <div class="formula-header">
-                <span>🔢</span>
                 <span>Max Tokens Calculation</span>
             </div>
             <div class="formula-content" style="font-size: 0.7rem;">
@@ -2521,13 +2484,10 @@ function displayMaxTokensResults(result) {
 function showToast(type, title, message) {
     const container = document.getElementById('toast-container');
 
-    const icons = { 'error': '❌', 'success': '✅', 'warning': '⚠️' };
-
     const toast = document.createElement('div');
     toast.className = 'toast ' + type;
     toast.innerHTML = `
         <div class="toast-content">
-            <div class="toast-icon">${icons[type] || '❌'}</div>
             <div class="toast-info">
                 <div class="toast-title">${title}</div>
                 <div class="toast-message">${message}</div>
