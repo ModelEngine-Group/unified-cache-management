@@ -180,6 +180,19 @@ if(BUILD_UNIT_TESTS)
         set_tests_properties(kvclient_${name} PROPERTIES TIMEOUT 90 LABELS cpu_roce)
     endforeach()
 
+    # Explicitly invoked only on an isolated RDMA test network. Both processes
+    # use libibverbs. The appliance never links the client or its device stub.
+    if(KVCLIENT_ENABLE_CPU_ROCE)
+        add_executable(kvclient_rxe_client tests/rxe_client.cc)
+        target_link_libraries(kvclient_rxe_client PRIVATE kvclient::kvclient)
+        add_executable(kvclient_rxe_appliance tests/rxe_appliance.cc
+                       src/provider/cpu_roce/roce_wire.cc src/provider/cpu_roce/roce_tcp_channel.cc)
+        target_include_directories(kvclient_rxe_appliance PRIVATE src src/common)
+        target_include_directories(kvclient_rxe_appliance SYSTEM PRIVATE "${IBVERBS_INCLUDE_DIR}")
+        target_link_libraries(kvclient_rxe_appliance PRIVATE kvclient_common Threads::Threads kv_metrics kv_logging
+                              "${IBVERBS_LIBRARY}")
+    endif()
+
     kvclient_test(runtime_control)
     kvclient_test(runtime_storage)
     kvclient_test(runtime_transport)
