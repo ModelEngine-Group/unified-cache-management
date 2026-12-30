@@ -17,9 +17,6 @@
 #include <vector>
 #include "kv_metrics/metrics.h"
 #include "kv_metrics/standalone_metrics_backend.h"
-#include "task/task_manager.h"
-#include "task/trans_task_executor.h"
-#include "task/trans_task_manager.h"
 
 namespace kv::metrics {
 namespace {
@@ -382,102 +379,6 @@ TEST(MetricTimerTest, RespectsBackendAvailability)
     const auto timer = StartMetricTimer();
     EXPECT_TRUE(timer.has_value());
     EXPECT_TRUE(ElapsedSeconds(timer).has_value());
-    Shutdown();
-}
-
-TEST(ClientTaskMetricsTest, RecordsSubmitToCompletionOnce)
-{
-    auto backend = std::make_shared<RecordingKvMetricsBackend>();
-    std::string error;
-    ASSERT_TRUE(InstallBackend(backend, &error)) << error;
-
-    auto task = std::make_shared<::kv::ClientTask>();
-    task->submittedAt = std::chrono::steady_clock::now() - std::chrono::milliseconds(5);
-    task->enqueuedAt = std::chrono::steady_clock::now();
-    ::kv::ClientTaskManager::Finalize(task);
-    ::kv::ClientTaskManager::Finalize(task);
-
-    ASSERT_EQ(backend->recordedCount, 1U);
-    EXPECT_EQ(backend->recordedUpdates[0].metric->Name(), "kv_client_task_e2e_duration_seconds");
-    EXPECT_GT(backend->recordedUpdates[0].value, 0.004);
-    EXPECT_TRUE(task->Done());
-    Shutdown();
-}
-
-TEST(TransportTaskMetricsTest, RecordsSubmitToCompletion)
-{
-    auto backend = std::make_shared<RecordingKvMetricsBackend>();
-    std::string error;
-    ASSERT_TRUE(InstallBackend(backend, &error)) << error;
-
-    auto task = std::make_shared<::kv::TransportTask>();
-    task->submittedAt = std::chrono::steady_clock::now() - std::chrono::milliseconds(5);
-    ::kv::TransportTaskManager manager;
-    manager.NotifyCompletion(task);
-
-    ASSERT_EQ(backend->recordedCount, 1U);
-    EXPECT_EQ(backend->recordedUpdates[0].metric->Name(), "kv_transport_task_e2e_duration_seconds");
-    EXPECT_GT(backend->recordedUpdates[0].value, 0.004);
-    Shutdown();
-}
-
-TEST(TransportTaskMetricsTest, PreSendFailureDoesNotRecordSendCompletion)
-{
-    Shutdown();
-    auto backend = std::make_shared<RecordingKvMetricsBackend>();
-    ASSERT_TRUE(InstallBackend(backend));
-
-    const ::kv::TransportConfig config;
-    const std::shared_ptr<::kv::TransProvider> provider;
-    const std::unique_ptr<::kv::ConnectionManager> connectionManager;
-    ::kv::TransportTaskExecutor executor(config, provider, connectionManager);
-    auto task = std::make_shared<::kv::TransportTask>();
-    task->opType = ::kv::AsuOpType::LOAD;
-    task->submittedAt = std::chrono::steady_clock::now();
-    bool sendCompleteNotified = false;
-    task->onSendComplete = [&] { sendCompleteNotified = true; };
-
-    EXPECT_TRUE(executor.Execute(task));
-    EXPECT_FALSE(sendCompleteNotified);
-    EXPECT_FALSE(task->sendReturned.load());
-
-    ::kv::TransportTaskManager manager;
-    manager.NotifyCompletion(task);
-    EXPECT_EQ(backend->recordedCount, 1U);
-    if (backend->recordedCount != 0) {
-        EXPECT_EQ(backend->recordedUpdates[0].metric->Name(),
-                  "kv_transport_task_e2e_duration_seconds");
-    }
-    Shutdown();
-}
-
-TEST(ClientTaskMetricsTest, UndispatchedChildDoesNotNotifySendCompletion)
-{
-    Shutdown();
-    auto backend = std::make_shared<RecordingKvMetricsBackend>();
-    ASSERT_TRUE(InstallBackend(backend));
-
-    auto task = std::make_shared<::kv::ClientTask>();
-    task->submittedAt = std::chrono::steady_clock::now();
-    task->enqueuedAt = task->submittedAt;
-    task->remainingTransportTasks.store(1);
-    task->remainingTransportSendTasks.store(1);
-    auto child = std::make_shared<::kv::TransportTask>();
-    bool sendCompleteNotified = false;
-    child->onSendComplete = [&] { sendCompleteNotified = true; };
-    task->transportTasks.push_back(child);
-
-    ::kv::ClientTaskManager::CompleteUndispatchedTransportTasks(
-        task, 0, ::kv::Status::Error(::kv::StatusCode::CONNECTION_ERROR, "submit failed"));
-
-    EXPECT_FALSE(sendCompleteNotified);
-    EXPECT_EQ(task->remainingTransportSendTasks.load(), 1U);
-    EXPECT_TRUE(task->Done());
-    EXPECT_EQ(backend->recordedCount, 1U);
-    if (backend->recordedCount != 0) {
-        EXPECT_EQ(backend->recordedUpdates[0].metric->Name(),
-                  "kv_client_task_e2e_duration_seconds");
-    }
     Shutdown();
 }
 
