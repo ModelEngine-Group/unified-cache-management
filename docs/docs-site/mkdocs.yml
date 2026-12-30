@@ -114,6 +114,7 @@ plugins:
             PD Integration: PD 集成原理
             Features: 特性
             Encoder Cache Reuse: Encoder Cache 复用
+            Decode KV Offload: Decode 阶段 KV 落盘
             Design Documents: 设计文档
             Build from Source: 源码构建
             Extending Store: 扩展 Store
@@ -219,6 +220,7 @@ nav:
       - Features:
           - user-guide/features/index.md
           - Encoder Cache Reuse: user-guide/features/ec-connector.md
+          - Decode KV Offload: user-guide/features/decode-offload.md
       - Deployment:
           - user-guide/frameworks/index.md
           - Helm Deployment: user-guide/frameworks/kubernetes/deploy.md

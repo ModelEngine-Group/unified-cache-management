@@ -5,3 +5,4 @@
 | 特性 | 能力 |
 | --- | --- |
 | [多模态 Encoder Cache 复用](ec-connector.md) | 把 vLLM 的 encoder 缓存存入 UCM 分层存储，相同媒体内容的请求跳过 encoder 重算 |
+| [Decode 阶段 KV 落盘](decode-offload.md) | 在 decode 阶段将新生成的完整 KV cache 块增量落盘到 UCM 外部存储，供多轮对话与续写场景复用 |
