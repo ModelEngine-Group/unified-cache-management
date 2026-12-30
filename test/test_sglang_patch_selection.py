@@ -32,7 +32,7 @@ boot_module = load_source(
 
 def prefetch_hooks(**extra):
     return types.SimpleNamespace(
-        linker_prefetch_patch=Mock(),
+        linker_prefetch=Mock(),
         **extra,
     )
 
@@ -131,7 +131,7 @@ class PatchSelectionTest(unittest.TestCase):
                         hooks.pd_backend_patch.apply.assert_called_once_with()
                     else:
                         hooks.pd_backend_patch.apply.assert_not_called()
-                    hooks.linker_prefetch_patch.apply.assert_not_called()
+                    hooks.linker_prefetch.apply.assert_not_called()
 
     def test_disabled_hook_does_not_probe_framework(self):
         os.environ["ENABLE_UCM_PATCH"] = "0"
@@ -289,9 +289,9 @@ class PatchSelectionTest(unittest.TestCase):
             params=Mock(req_to_token_pool=ns()),
             server_args=ns(),
         )
-        hooks = prefetch_hooks(prefill_linker_prefetch_patch=Mock())
-        common = hooks.linker_prefetch_patch.apply
-        prefill = hooks.prefill_linker_prefetch_patch.apply
+        hooks = prefetch_hooks(prefill_prefetch=Mock())
+        common = hooks.linker_prefetch.apply
+        prefill = hooks.prefill_prefetch.apply
 
         class LayerWise:
             pass

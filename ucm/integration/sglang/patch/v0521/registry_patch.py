@@ -8,10 +8,10 @@ def _install_prefetch(cache, linker, role) -> bool:
     if linker.load_mode != "prefetch" or role == "decode":
         return False
 
-    from . import linker_prefetch_patch, prefill_linker_prefetch_patch
+    from . import linker_prefetch, prefill_prefetch
 
-    prefill_linker_prefetch_patch.apply(cache, linker)
-    linker_prefetch_patch.apply()
+    prefill_prefetch.apply(cache, linker)
+    linker_prefetch.apply()
     return True
 
 

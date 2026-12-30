@@ -92,7 +92,7 @@ def setup_full_cache(cache, wrapper, future):
 
 pool = NS(KV="kv", SWA="swa")
 linker_patch = load_patch(
-    "linker_prefetch_patch",
+    "linker_prefetch",
     torch=NS(
         tensor=lambda values, **_: np.array(values, dtype=int),
         int=int,
@@ -111,7 +111,7 @@ linker_patch = load_patch(
 
 
 prefill_patch = load_patch(
-    "prefill_linker_prefetch_patch",
+    "prefill_prefetch",
     ast=ast,
     inspect=inspect,
     textwrap=textwrap,
@@ -164,8 +164,8 @@ class PrefillAdmissionTest(unittest.TestCase):
         controller = NS(parse_storage_backend_extra_config=Mock(return_value=defaults))
         modules = {
             "_test_prefill": NS(
-                prefill_linker_prefetch_patch=prefill_patch,
-                linker_prefetch_patch=common,
+                prefill_prefetch=prefill_patch,
+                linker_prefetch=common,
             ),
             "sglang.srt.managers.scheduler": NS(Scheduler=type(self.scheduler)),
             "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller": NS(
