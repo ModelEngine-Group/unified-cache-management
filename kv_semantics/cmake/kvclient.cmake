@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 set(KVCLIENT_MODULE "all" CACHE STRING "Module to check or all")
-set(modules common view router scheduler connection buffer pipeline completion)
+set(modules common view router scheduler connection buffer pipeline transport worker completion)
 if(NOT KVCLIENT_MODULE STREQUAL "all" AND NOT KVCLIENT_MODULE IN_LIST modules)
     message(FATAL_ERROR "Unknown KVCLIENT_MODULE: ${KVCLIENT_MODULE}")
 endif()
@@ -56,8 +56,14 @@ kvclient_module(scheduler scheduler.h scheduler/scheduler_impl.h)
 kvclient_module(connection connection_manager.h connection/connection_manager_impl.h)
 kvclient_module(buffer buffer_manager.h buffer/buffer_manager_impl.h)
 kvclient_module(pipeline send_pipeline.h transport/send_pipeline_impl.h)
+kvclient_module(transport transport.h transport/transport_impl.h transport/inflight_nodes.h)
+# Worker and completion are private to Transport. Keep their standalone checks.
+kvclient_module(worker "" transport/worker.h transport/worker_impl.h)
 kvclient_module(completion "" transport/completion_looper.h transport/write_rsp_looper.h
                 transport/write_rsp_looper_impl.h)
+if(TARGET kvclient_transport)
+    add_dependencies(kvclient_transport kvclient_worker kvclient_pipeline kvclient_completion)
+endif()
 
 set(buffer_codec_sources src/buffer/kv_codec.cc src/buffer/kv_protocol.cc)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 10)
@@ -93,8 +99,10 @@ add_library(kvclient_core OBJECT
     src/scheduler/scheduler.cc
     src/buffer/buffer_manager.cc
     ${buffer_codec_sources}
+    src/transport/transport.cc
     src/transport/inflight_nodes.cc
     src/transport/send_pipeline.cc
+    src/transport/worker.cc
     src/transport/completion_looper.cc
     src/transport/write_rsp_looper.cc)
 target_include_directories(kvclient_core PRIVATE ${kv_common_dirs})
