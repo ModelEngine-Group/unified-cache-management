@@ -10,7 +10,7 @@ from ucm.integration.sglang.patch.apply_patch import patch_package_for
 from ucm.integration.sglang.patch.v0520 import server_args_patch
 from ucm.logger import init_logger
 
-from . import registry_patch
+from . import linker_config, registry_patch
 
 logger = init_logger(__name__)
 
@@ -52,6 +52,7 @@ def apply() -> None:
 
         unified_cache_linker.LayerWiseLoadCounter = LayerWiseLoadCounter
     server_args_patch.apply()
+    linker_config.apply()
     registry_patch.apply()
     if os.environ.get("ENABLE_UCM_PD_PATCH") == "1":
         from . import pd_backend_patch

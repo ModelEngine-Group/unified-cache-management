@@ -3,6 +3,18 @@
 from __future__ import annotations
 
 
+def _install_prefetch(cache, linker, role) -> bool:
+    """Install Prefill hooks before constructing the wrapper."""
+    if linker.load_mode != "prefetch" or role == "decode":
+        return False
+
+    from . import linker_prefetch_patch, prefill_linker_prefetch_patch
+
+    prefill_linker_prefetch_patch.apply(cache, linker)
+    linker_prefetch_patch.apply()
+    return True
+
+
 def apply() -> None:
     from sglang.srt.mem_cache import registry
 
@@ -67,6 +79,11 @@ def apply() -> None:
             components=set(cache.components),
             forward_stream=forward_stream,
         )
+        linker.load_mode, linker.prefetch_policy = getattr(
+            server_args, "_ucm_linker_load_options", ("layer_wise", "timeout")
+        )
+        role = get_disagg().disaggregation_mode
+        prefetch = _install_prefetch(cache, linker, role)
         cache.init_cache_linker(linker)
         counter = cache.linker.layer_done_counter
         kvcache = params.token_to_kv_pool_allocator.get_kvcache()
@@ -76,6 +93,15 @@ def apply() -> None:
             from ucm.integration.sglang.patch.v0520 import layerwise_put_patch
 
             layerwise_put_patch.apply(cache, ctx.tp_worker, linker)
+            if prefetch:
+                # LayerWise PUT replaces the class-level event hook on this cache.
+                poll_put = cache.check_hicache_events
+
+                def check_hicache_events():
+                    poll_put()
+                    cache.linker.check_prefetch_events()
+
+                cache.check_hicache_events = check_hicache_events
         return cache
 
     create_unified_radix_cache._ucm_patched = True
