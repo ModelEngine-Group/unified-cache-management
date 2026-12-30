@@ -32,9 +32,9 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
-#include "ascend/ascend_buffer.h"
 #include "logger.h"
 #include "parser_common.h"
+#include "provider/ub_common/ascend/ascend_buffer.h"
 
 namespace kv {
 namespace {
