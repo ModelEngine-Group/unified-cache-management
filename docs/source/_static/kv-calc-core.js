@@ -53,8 +53,11 @@
         const dim = Number(indexHeadDim) || 0;
         if (precision === 'bf16') return dim * 2;
         if (precision === 'fp8') return dim;
+        if (precision === 'int8_scale') return dim + 2;
+        if (precision === 'fp8_scale') return dim + Math.floor(dim / 128) * 4;
+        if (precision === 'c4') return Math.floor(dim / 2) + Math.floor(dim / 32);
         if (autoBf16) return dim * 2;
-        // vLLM DeepSeek V3.2: uint8/fp8 payload plus one fp32 scale per 128 dims.
+        // vLLM CUDA DeepSeek V3.2: uint8/fp8 payload plus one fp32 scale per 128 dims.
         return dim + Math.floor(dim / 128) * 4;
     }
 
@@ -64,6 +67,7 @@
         const blockSize = Number(params.blockSize) || 64;
         const dtypeSize = Number(params.dtypeSize) || 2;
         const indexerPrecision = params.indexerPrecision || 'auto';
+        const isAscend = !!params.isAscend;
         const arch = params.modelArch || classifyStandardArchitecture(config);
         const numLayers = Number(config.num_hidden_layers) || 0;
         const kvHeads = Number(config.num_key_value_heads || config.num_attention_heads) || 1;
@@ -88,7 +92,9 @@
             const indexHeadDim = Number(config.index_head_dim) || 0;
             mainLayerBytes = (kvLora + rope) * dtypeSize;
             indexerLayers = Number(config.indexer_full_layers) || numLayers;
-            indexerBytes = indexerRowBytes(indexHeadDim, indexerPrecision, false);
+            // vLLM-Ascend defaults to unquantized BF16 indexer (scale_dim=0);
+            // vLLM CUDA DeepSeek V3.2 defaults to uint8 + fp32 scale (132 B).
+            indexerBytes = indexerRowBytes(indexHeadDim, indexerPrecision, isAscend);
             blockDataSize = numLayers * blockSize * mainLayerBytes + indexerLayers * blockSize * indexerBytes;
             blockFormula = String(numLayers) + ' × ' + String(blockSize) + ' × ((' + String(kvLora) + ' + ' + String(rope) + ') × ' + String(dtypeSize) + ') + ' + String(indexerLayers) + ' × ' + String(blockSize) + ' × ' + String(indexerBytes) + ' = ' + blockDataSize.toLocaleString() + ' B';
             archLabel = 'DSA (MLA + Lightning Indexer)';
@@ -238,9 +244,12 @@
             hbmBlockDataSize = Math.max(g0Mla, g1Swa, g3C4comp, g4C128comp);
             hbmFormula = `max(G0_MLA=${g0Mla.toLocaleString()}, G1_SWA=${g1Swa.toLocaleString()}, G3_C4comp=${g3C4comp.toLocaleString()}, G4_C128comp=${g4C128comp.toLocaleString()})`;
         } else {
+            // vllm-ascend deepseek_v4/cache_config.py: MTP layers occupy a full
+            // trailing tuple slot (unused page buckets remain padding).
             const tupleBytes = bs * (mlaRow + indexRow);
-            hbmBlockDataSize = numLayerTuples * tupleBytes + (mtp ? bs * mlaRow : 0);
-            hbmFormula = `${numLayerTuples} × ${bs} × (${mlaRow} + ${indexRow})` + (mtp ? ` + ${bs}×${mlaRow} (MTP)` : '');
+            const totalTuples = numLayerTuples + (mtp ? 1 : 0);
+            hbmBlockDataSize = totalTuples * tupleBytes;
+            hbmFormula = `${totalTuples} × ${bs} × (${mlaRow} + ${indexRow})` + (mtp ? ' (incl. +1 MTP tuple)' : '');
         }
 
         const c4StateDim = 4 * headDim;
@@ -513,13 +522,6 @@
             attnTokenPerPageToken = 2 * headDim * kvHeadsPerRank * modelDtypeSize;
             faArchLabel = 'GQA (K+V, head-sharded)';
             faPerTokenFormula = '2 × ' + headDim + ' × max(1, ⌊' + config.num_key_value_heads + '/' + safeTp + '⌋) × ' + modelDtypeSize + ' = ' + attnTokenPerPageToken + ' B/token';
-            if (config.is_qwen4_exp) {
-                // Per full-attention layer QSA indexer contribution (numTensors multiplies layers below).
-                const qsa = (config.indexer_kv_heads || 1)
-                    * (config.indexer_head_dim || 0) * 2 / (config.indexer_compress_ratio || 4);
-                attnTokenPerPageToken += qsa;
-                faPerTokenFormula += ' + QSA indexer ' + qsa + ' B/token/layer (BF16, compressed by ' + (config.indexer_compress_ratio || 4) + ')';
-            }
         }
 
         const KERNEL = resolveLinearHybridKernel(isMLA, isAscend);
@@ -543,6 +545,17 @@
             blockDataSize = mainSlots * pageSize + smallCount * smallPage;
             blockDataSizeFormula = mainSlots + ' main × ' + pageSize.toLocaleString() + ' + ' + smallCount + ' small × ' + smallPage.toLocaleString() + ' = ' + blockDataSize.toLocaleString() + ' B';
             archLabel = 'Linear-Attention Hybrid — GLM-5.3-Flash (MLA + KDA + indexer)';
+        } else if (config.is_qwen4_exp) {
+            // vllm-ascend qwen4_exp/cache_config.py: QSA_MAIN aligns with GDN;
+            // QSA_COMPRESSED lives in independent per-FA-layer slots.
+            numTensors = groupSize;
+            numMambaGroups = cdiv(numLinear, groupSize);
+            const compressRatio = config.indexer_compress_ratio || 4;
+            const qsaPage = (blockSize / compressRatio) * (config.indexer_kv_heads || 1) * (config.indexer_head_dim || 0) * 2;
+            blockDataSize = numTensors * pageSize + numFull * qsaPage;
+            blockDataSizeFormula = numTensors + ' main × ' + pageSize.toLocaleString() + ' + ' + numFull + ' QSA × ' + qsaPage.toLocaleString() + ' = ' + blockDataSize.toLocaleString() + ' B';
+            archLabel = 'Linear-Attention Hybrid — GQA + QSA (Qwen3.8-Flash-Next / Qwen4)';
+            if (mtp) archLabel += ' + MTP';
         } else {
             numTensors = groupSize;
             numMambaGroups = cdiv(numLinear, groupSize);

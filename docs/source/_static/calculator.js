@@ -187,7 +187,7 @@ function generateFormulaCard(formulaInfo, config, modelArch) {
     const indexerPrecision = idxEl ? idxEl.value : 'auto';
     const spec = config ? Core.computeStandardSpec(config, {
         tp: tp, blockSize: blockSize, dtypeSize: dtypeSize,
-        indexerPrecision: indexerPrecision, modelArch: modelArch
+        indexerPrecision: indexerPrecision, isAscend: platform.isAscend, modelArch: modelArch
     }) : null;
     const numLayers = config ? (Number(config.num_hidden_layers) || 0) : 0;
     const mainBlockBytes = spec ? (numLayers * blockSize * spec.mainLayerBytes) : 0;
@@ -1023,7 +1023,7 @@ function performCalculation(config, tokens, dtype, modelName) {
     const modelArch = detectArchitectureType(config);
     const spec = Core.computeStandardSpec(config, {
         tp: tp, blockSize: blockSize, dtypeSize: dtypeSize,
-        indexerPrecision: indexerPrecision, modelArch: modelArch
+        indexerPrecision: indexerPrecision, isAscend: platform.isAscend, modelArch: modelArch
     });
 
     // Only full blocks (with hash) are dumped to UCM and persist in HBM.
@@ -1115,7 +1115,7 @@ function calculateMaxTokensForMemory(config, gpuMemoryGiB, dtype, modelName) {
     const modelArch = detectArchitectureType(config);
     const spec = Core.computeStandardSpec(config, {
         tp: tp, blockSize: blockSize, dtypeSize: dtypeSize,
-        indexerPrecision: indexerPrecision, modelArch: modelArch
+        indexerPrecision: indexerPrecision, isAscend: platform.isAscend, modelArch: modelArch
     });
     const totalMemoryBytes = gpuMemoryGiB * Math.pow(1024, 3);
     let maxBlocks = Math.floor(totalMemoryBytes / spec.blockDataSize);

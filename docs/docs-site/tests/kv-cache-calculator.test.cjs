@@ -63,12 +63,19 @@ test('MLA / DSA are rank-shared and not divided by TP', () => {
 
     const dsv32 = models['deepseek-ai/DeepSeek-V3.2'];
     const auto = CORE.computeStandardSpec(dsv32, { tp: 8, blockSize: 64, dtypeSize: 2, indexerPrecision: 'auto' });
+    const ascendAuto = CORE.computeStandardSpec(dsv32, { tp: 8, blockSize: 64, dtypeSize: 2, indexerPrecision: 'auto', isAscend: true });
     const bf16 = CORE.computeStandardSpec(dsv32, { tp: 8, blockSize: 64, dtypeSize: 2, indexerPrecision: 'bf16' });
+    const int8Scale = CORE.computeStandardSpec(dsv32, { tp: 8, blockSize: 64, dtypeSize: 2, indexerPrecision: 'int8_scale' });
+    const c4 = CORE.computeStandardSpec(dsv32, { tp: 8, blockSize: 64, dtypeSize: 2, indexerPrecision: 'c4' });
     const fp8 = CORE.computeStandardSpec(dsv32, { tp: 8, blockSize: 64, dtypeSize: 2, indexerPrecision: 'fp8' });
     assert.equal(auto.indexerBytes, 132);
+    assert.equal(ascendAuto.indexerBytes, 256);
     assert.equal(bf16.indexerBytes, 256);
+    assert.equal(int8Scale.indexerBytes, 130);
+    assert.equal(c4.indexerBytes, 68);
     assert.equal(fp8.indexerBytes, 128);
     assert.equal(auto.blockDataSize, 5012736);
+    assert.equal(ascendAuto.blockDataSize, 5496832);
     assert.equal(bf16.blockDataSize, 5496832);
     assert.equal(fp8.blockDataSize, 4997120);
 });
@@ -114,7 +121,8 @@ test('DeepSeek V4 A2/A3 vs A5 page tables and row widths', () => {
     assert.equal(a5fp8.waFile, 4206592);
 
     const a5mtp = CORE.deriveDSv4Params(cfg, 128, 'vllm-ascend-a5', 'fp8', true);
-    assert.equal(a5mtp.hbmBlockDataSize - a5fp8.hbmBlockDataSize, 128 * 608);
+    // vllm-ascend deepseek_v4/cache_config.py: MTP takes a full trailing tuple slot.
+    assert.equal(a5mtp.hbmBlockDataSize - a5fp8.hbmBlockDataSize, 128 * (608 + 132));
 });
 
 test('DeepSeek V4 rejects unsupported platform/dtype/block combinations', () => {
@@ -345,12 +353,14 @@ test('GLM-5.4 loop SWA metadata and MiniMax M3 MSA block sizes', () => {
     assert.equal(m31tp4.blockDataSize, 60 * 64 * 2 * 1 * 128 * 2 + 60 * 64 * 256);
 });
 
-test('Qwen4 QSA indexer is per-layer (not multiplied by num_full_attn_layers twice) and MTP adds conv state row', () => {
+test('Qwen4 QSA compressed key lives in independent slots (does not shrink block_size) and MTP adds conv state row', () => {
     const qwen4 = models['Qwen/Qwen3.8-Flash-Next'];
     const pNoMtp = CORE.deriveLinearHybridParams(qwen4, 1, false, false);
     const pMtp = CORE.deriveLinearHybridParams(qwen4, 1, false, true);
-    // Base GQA per-layer = 2 * 256 * 2 * 2 = 2048 B; per-layer QSA = 1 * 128 * 2 / 4 = 64 B.
-    assert.equal(pNoMtp.attnTokenPerPageToken, 2048 + 64);
+    // Main GQA per-layer = 2 * 256 * 2 * 2 = 2048 B (QSA compressed key is a separate slot).
+    assert.equal(pNoMtp.attnTokenPerPageToken, 2048);
+    const expectedQsaPage = (pNoMtp.blockSize / 4) * 1 * 128 * 2;
+    assert.equal(pNoMtp.blockDataSize, pNoMtp.numTensors * pNoMtp.pageSize + qwen4.num_full_attn_layers * expectedQsaPage);
     assert.equal(pMtp.convSize > pNoMtp.convSize, true);
     assert.equal(pMtp.numTensors, 13);
     assert.equal(pNoMtp.numTensors, 12);

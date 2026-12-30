@@ -45,8 +45,11 @@
                     <div class="form-group hidden" id="indexer-precision-group">
                         <label class="form-label" for="indexer-precision" data-i18n="label.indexer">Indexer Cache Precision</label>
                         <select id="indexer-precision" class="form-select">
-                            <option value="auto" data-i18n="indexer.auto">auto (DSA: uint8+fp32 / MSA: bf16)</option>
+                            <option value="auto" data-i18n="indexer.auto">auto (Ascend/MSA: bf16 · CUDA DSA: fp8+scale)</option>
                             <option value="bf16" data-i18n="indexer.bf16">bf16 / fp16 (2 bytes)</option>
+                            <option value="int8_scale" data-i18n="indexer.int8Scale">int8 + fp16 scale (Ascend LI C8, 130 B)</option>
+                            <option value="fp8_scale" data-i18n="indexer.fp8Scale">fp8 + fp32 scale (CUDA / LI C8, 132 B)</option>
+                            <option value="c4" data-i18n="indexer.c4">fp4 + e8m0 scale (Ascend LI C4, 68 B)</option>
                             <option value="fp8" data-i18n="indexer.fp8">fp8 / int8 (1 byte, no scale)</option>
                         </select>
                     </div>
