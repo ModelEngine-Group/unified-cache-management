@@ -3028,16 +3028,24 @@ class UCMDirectConnector(KVConnectorBase_V1):
         )
 
         if not external_block_ids:
-            if self.use_decode_offload:
+            use_decode_offload = getattr(self, "use_decode_offload", False)
+            kv_params = getattr(request, "kv_transfer_params", None)
+            is_remote_decode = (
+                getattr(self, "cp_world_size", 1) == 1
+                and isinstance(kv_params, dict)
+                and bool(kv_params.get("do_remote_decode"))
+            )
+            if use_decode_offload or is_remote_decode:
                 # The prompt has no block to look up, but decode can still
-                # fill blocks that need to be dumped.
+                # fill blocks that need to be dumped, or a PD prefill peer
+                # still needs prompt hashes for request_finished handoff.
                 self.requests_meta[request.request_id] = RequestMeta(
                     ucm_block_ids=ucm_block_ids,
                     hbm_hit_block_num=hbm_hit_block_num,
                     total_hit_block_num=hbm_hit_block_num,
                     num_token_ids=len(request.all_token_ids),
                     token_processed=hbm_hit_block_num * self.block_size,
-                    request=request,
+                    request=request if use_decode_offload else None,
                     next_dump_block=hbm_hit_block_num,
                 )
             return 0, False
