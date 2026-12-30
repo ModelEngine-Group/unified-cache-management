@@ -28,10 +28,14 @@ ucm_connectors:
       # asu_nids_agent_config_path: "/etc/nids/agent.conf"
 
       asu_client_id: "ucm-vllm-asu-nids"
-      # Optional for NIDS: routing comes from the librdma config files, and this value
-      # is only passed through as kvnsid (the second entry is used for _fawa_wa
-      # deployments).
-      kv_ns_ids: [100]
+      # Match the namespace names in the external NIDS kv_main.conf.
+      # Quote numeric names. The client hashes "100" to kvnsid 3487791290.
+      kv_ns_ids: "100"
+      # For FAWA, replace the scalar above with distinct names for each Store.
+      # kv_ns_ids:
+      #   fa: "100"
+      #   wa: "101"
+      # Omitting kv_ns_ids uses the KvClient default nids.kv_ns_id or 0.
 
       # Timeouts. The client wait is blocking; librdma enforces the timeout and
       # reports NIDS_KV_ERR_WAIT_TIMEOUT, which surfaces as a KV TIMEOUT status.

@@ -25,6 +25,7 @@
 #define UNIFIEDCACHE_PIPELINE_STORE_CPY_CONFIG_PARSER_H
 
 #include <pybind11/pybind11.h>
+#include <unordered_map>
 #include "status/status.h"
 #include "type/dictionary.h"
 
@@ -43,6 +44,10 @@ public:
             if (TryParseScalar(dictionary, key, valObj)) { continue; }
             if (pybind11::isinstance<pybind11::list>(valObj) &&
                 TryParseList(dictionary, key, pybind11::cast<pybind11::list>(valObj))) {
+                continue;
+            }
+            if (pybind11::isinstance<pybind11::dict>(valObj) &&
+                TryParseDict(dictionary, key, pybind11::cast<pybind11::dict>(valObj))) {
                 continue;
             }
             return Status::InvalidParam("Unsupported config value type for key({})", key);
@@ -105,6 +110,21 @@ private:
             return true;
         }
         return false;
+    }
+    static bool TryParseDict(Detail::Dictionary& dictionary, const std::string& key,
+                             const pybind11::dict& dict)
+    {
+        std::unordered_map<std::string, std::string> values;
+        for (auto item : dict) {
+            if (!pybind11::isinstance<pybind11::str>(item.first) ||
+                !pybind11::isinstance<pybind11::str>(item.second)) {
+                return false;
+            }
+            values.emplace(pybind11::cast<std::string>(item.first),
+                           pybind11::cast<std::string>(item.second));
+        }
+        dictionary.Set(key, values);
+        return true;
     }
 };
 

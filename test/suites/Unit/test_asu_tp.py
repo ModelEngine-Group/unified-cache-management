@@ -135,7 +135,7 @@ def gqa(name=DIRECT):
             hf_text_config=NS(num_attention_heads=16),
         ),
     )
-    config = dict(store_pipeline="ASU", kv_ns_ids=[3], asu_ids=[1])
+    config = dict(store_pipeline="ASU", kv_ns_ids="3", asu_ids=[1])
     obj.connector_configs = [
         dict(ucm_connector_name="UcmPipelineStore", ucm_connector_config=config)
     ]
@@ -186,6 +186,7 @@ def test_private_store_config(shared, role):
     layout = MagicMock(tensor_size_list=[1024], shard_size=1024, block_size=2048)
     store = obj._create_store(layout if role == "worker" else None)
     assert config == original
+    assert store["kv_ns_ids"] == "3"
     if shared and role == "worker":
         assert store["tp_size"] == 2
         assert store["tp_rank"] == 1
