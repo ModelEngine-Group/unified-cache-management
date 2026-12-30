@@ -2212,7 +2212,16 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             wa_computed_tokens + self.load_tokens_threshold
         )
         use_decode_offload = getattr(self, "use_decode_offload", False)
-        if skip_external_load and not use_decode_offload and wa_hbm_hit_block_num <= 0:
+        kv_params = getattr(request, "kv_transfer_params", None)
+        is_remote_decode = isinstance(kv_params, dict) and bool(
+            kv_params.get("do_remote_decode")
+        )
+        if (
+            skip_external_load
+            and not use_decode_offload
+            and not is_remote_decode
+            and wa_hbm_hit_block_num <= 0
+        ):
             return 0, False
 
         assert self.request_block_hasher is not None
@@ -2245,16 +2254,27 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         # cache hit and should remain hot in both FAWA backing stores.
         if not external_keys:
             self._prefetch_hit_key_hotness(fa_hbm_hit_keys, fa_hbm_hit_keys)
-            if self.use_decode_offload:
+            if use_decode_offload or is_remote_decode:
+                # Keep prompt metadata when decode offload runs locally or on a
+                # remote D peer so uncached prompt blocks still dump and
+                # request_finished can hand off the prompt tail hash.
                 self.requests_meta[request.request_id] = FAWARequestMeta(
                     ucm_block_ids=canonical_hashes,
                     hbm_hit_block_num=wa_hbm_hit_block_num,
                     total_hit_block_num=wa_hbm_hit_block_num,
                     num_token_ids=request.num_tokens,
                     token_processed=num_computed_tokens,
-                    request=request,
+                    request=request if use_decode_offload else None,
                     next_dump_block=wa_hbm_hit_block_num,
                     last_wa_dump_block=wa_hbm_hit_block_num,
+                )
+                logger.info_once(
+                    f"FAWA request_id: {request.request_id}, "
+                    f"total tokens: {request.num_tokens}, "
+                    f"hit hbm tokens: {num_computed_tokens}, "
+                    f"hit external tokens: 0, "
+                    f"load blocks: 0, "
+                    f"dump blocks: {max(0, len(canonical_hashes) - wa_hbm_hit_block_num)}, "
                 )
             return 0, False
 

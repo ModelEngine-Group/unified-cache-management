@@ -215,6 +215,9 @@ def _build_fawa_stub(
     group_metas=None,
     decode_dump_step_interval=1,
     hash_block_size=4,
+    use_decode_offload=True,
+    load_tokens_threshold=2048,
+    is_v41_layout=True,
 ):
     import ast
     import types
@@ -329,12 +332,15 @@ def _build_fawa_stub(
 
     stub = SimpleNamespace(
         _is_kv_consumer=is_kv_consumer,
-        use_decode_offload=True,
+        use_decode_offload=use_decode_offload,
         decode_dump_state_on_finish_only=True,
         decode_dump_step_interval=decode_dump_step_interval,
         _decode_dump_cooldown=0,
         wa_dump_block_wise=True,
         persist_token_threshold=0,
+        load_tokens_threshold=load_tokens_threshold,
+        is_v41_layout=is_v41_layout,
+        use_prefetch=False,
         hash_block_size=hash_block_size,
         prefix_replay_tokens=0,
         fa_group_ids=[0],
@@ -351,6 +357,10 @@ def _build_fawa_stub(
         _gpu_block_pool=gpu_pool,
         request_hasher=req_hasher,
         request_block_hasher=req_hasher.make_request_block_hasher(hash_block_size),
+        _skip_failed_load=lambda _rid: False,
+        _prefetch_hit_key_hotness=lambda *a, **k: None,
+        _lookup_external_hit_blocks=lambda _keys: 0,
+        _record_counter=lambda *a, **k: None,
         _begin_step_dump_keys=lambda: 1,
         _prepare_step_dump_keys=lambda: None,
         _commit_step_dump_keys=lambda: 1,
@@ -920,3 +930,429 @@ def test_pd_truncation_single_block_and_invalid_mismatch():
     assert restore_hashes(bad_req, 4, hasher) is None
     assert "ucm_prompt_num_blocks mismatch" in warnings[-1]
     assert resolve_peer_blocks(bad_req, 4, 3) == 3
+
+
+def _build_direct_stub(
+    *,
+    is_kv_consumer=False,
+    use_decode_offload=False,
+    block_size=4,
+    cp_world_size=1,
+):
+    import ast
+    import types
+    from dataclasses import dataclass, field
+
+    from test_ucm_v41_compat import UCM_PATH
+
+    ucm_tree = ast.parse(UCM_PATH.read_text(encoding="utf-8-sig"))
+    hasher_mod = _load_hasher_module()
+    ucm_helpers = [
+        n
+        for n in ucm_tree.body
+        if getattr(n, "name", None)
+        in ("_iter_cached_reqs", "_finished_decode_offload_tokens")
+    ]
+    ucm_classes = [
+        n
+        for n in ucm_tree.body
+        if getattr(n, "name", None)
+        in ("RequestMeta", "RequestDispatchMeta", "UCMConnectorMetadata")
+    ]
+    ucm_cls = next(
+        n for n in ucm_tree.body if getattr(n, "name", None) == "UCMDirectConnector"
+    )
+    method_names = {
+        "get_num_new_matched_tokens",
+        "_generate_dispatch_meta",
+        "build_connector_meta",
+        "request_finished",
+        "_clear_load_failure",
+        "_record_meta_preemptions",
+        "_retire_finished_req_id",
+        "_queue_final_dump_dispatch",
+        "_should_defer_decode_dump",
+        "_update_decode_dump_cooldown",
+        "_track_async_dump_requests",
+    }
+    ucm_nodes = [n for n in ucm_cls.body if getattr(n, "name", None) in method_names]
+    ns = {
+        "Optional": object,
+        "Any": object,
+        "Iterable": object,
+        "KVConnectorMetadata": object,
+        "RequestStatus": SimpleNamespace(
+            PREEMPTED="PREEMPTED", RUNNING="RUNNING", WAITING="WAITING"
+        ),
+        "logger": SimpleNamespace(
+            info=lambda *a, **k: None,
+            info_once=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+        ),
+        "build_prompt_hash_transfer_params": hasher_mod[
+            "build_prompt_hash_transfer_params"
+        ],
+        "restore_prompt_hashes_from_transfer_params": hasher_mod[
+            "restore_prompt_hashes_from_transfer_params"
+        ],
+        "dataclass": dataclass,
+        "field": field,
+    }
+    mod = ast.Module(
+        body=[
+            ast.ImportFrom(
+                module="__future__", names=[ast.alias(name="annotations")], level=0
+            ),
+            *ucm_helpers,
+            *ucm_classes,
+            *ucm_nodes,
+        ],
+        type_ignores=[],
+    )
+    ast.fix_missing_locations(mod)
+    exec(compile(mod, str(UCM_PATH), "exec"), ns)
+
+    hasher_cls = hasher_mod["RequestHasher"]
+    hasher_cls.configure(0)
+    req_hasher = hasher_cls("meta:direct-stub")
+    stub = SimpleNamespace(
+        _is_kv_consumer=is_kv_consumer,
+        use_decode_offload=use_decode_offload,
+        decode_dump_step_interval=1,
+        _decode_dump_cooldown=0,
+        block_size=block_size,
+        cp_world_size=cp_world_size,
+        persist_token_threshold=0,
+        use_prefetch=False,
+        use_layerwise=False,
+        enable_record_traces=False,
+        requests_meta={},
+        _pending_async_load_dispatches={},
+        _async_load_req_ids=set(),
+        _async_dump_req_ids=set(),
+        _load_failed_req_ids=set(),
+        request_hasher=req_hasher,
+        request_block_hasher=req_hasher.make_request_block_hasher(block_size),
+        _skip_failed_load=lambda _rid: False,
+        _prefetch_direct_hit_key_hotness=lambda *a, **k: None,
+        _record_counter=lambda *a, **k: None,
+        _prepare_step_dump_keys=lambda: None,
+        _commit_step_dump_keys=lambda: 1,
+        _should_record_step_dump_keys=lambda *_args, **_kwargs: True,
+        _record_step_dump_keys=lambda *_args, **_kwargs: None,
+    )
+    for name in method_names:
+        setattr(stub, name, types.MethodType(ns[name], stub))
+    return stub
+
+
+def test_fawa_p_short_prompt_remote_decode_dumps_and_hands_off_hash():
+    p_stub, _ = _build_fawa_stub(
+        gpu_pool=None,
+        window_group_ids=(),
+        is_kv_consumer=False,
+        use_decode_offload=False,
+        load_tokens_threshold=2048,
+        hash_block_size=4,
+    )
+    lookup_calls = []
+    p_stub._lookup_external_hit_blocks = lambda keys: lookup_calls.append(keys) or 0
+
+    tokens = list(range(12))  # 3 full blocks <= load_tokens_threshold
+    p_req = _make_request(
+        tokens,
+        request_id="req-short-pd",
+        num_prompt_tokens=12,
+        num_tokens=12,
+        num_computed_tokens=0,
+        kv_transfer_params={"do_remote_decode": True},
+        status="WAITING",
+    )
+    expected_hashes = p_stub.request_block_hasher(p_req)
+    assert p_stub.get_num_new_matched_tokens(p_req, 0) == (0, False)
+    assert lookup_calls == []
+    meta = p_stub.requests_meta["req-short-pd"]
+    assert meta.request is None
+    assert meta.next_dump_block == 0
+
+    step = SimpleNamespace(
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[
+            SimpleNamespace(
+                req_id="req-short-pd",
+                block_ids=([1, 2, 3], [11, 12, 13]),
+                num_computed_tokens=0,
+            )
+        ],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[],
+            new_block_ids=[],
+            resumed_req_ids=set(),
+            num_computed_tokens=[],
+        ),
+        num_scheduled_tokens={"req-short-pd": 12},
+        finished_req_ids=set(),
+    )
+    conn_meta = p_stub.build_connector_meta(step)
+    dispatch = conn_meta.request_meta["req-short-pd"]
+    assert dispatch.dump_hash_start == 0
+    assert dispatch.dump_hash_end == 3
+    assert dispatch.dump_keys == expected_hashes
+
+    delay_free, txfer = p_stub.request_finished_all_groups(p_req, ([1, 2, 3],))
+    assert delay_free is True
+    assert txfer == {
+        "ucm_prompt_last_hash": expected_hashes[-1].hex(),
+        "ucm_prompt_num_blocks": 3,
+        "ucm_hash_block_size": 4,
+        "ucm_hash_seed": p_stub.request_hasher.seed.hex(),
+        "ucm_dump_wa": False,
+    }
+
+    d_stub, _ = _build_fawa_stub(
+        gpu_pool=None, window_group_ids=(1,), is_kv_consumer=True, hash_block_size=4
+    )
+    hasher_calls = []
+    d_stub.request_block_hasher = lambda *a, **k: hasher_calls.append(a) or []
+    d_req = _make_request(
+        tokens,
+        request_id="req-short-pd",
+        kv_transfer_params=dict(txfer),
+        status="RUNNING",
+    )
+    d_stub.get_num_new_matched_tokens(d_req, 0)
+    assert hasher_calls == []
+    assert d_stub.requests_meta["req-short-pd"].ucm_block_ids == [
+        b"",
+        b"",
+        expected_hashes[-1],
+    ]
+
+    # Local non-PD short prompts still skip metadata creation on P.
+    for req_id, kv_params in (
+        ("req-local-none", None),
+        ("req-local-false", {"do_remote_decode": False}),
+    ):
+        local_req = _make_request(
+            tokens,
+            request_id=req_id,
+            num_prompt_tokens=12,
+            num_tokens=12,
+            num_computed_tokens=0,
+            kv_transfer_params=kv_params,
+            status="WAITING",
+        )
+        assert p_stub.get_num_new_matched_tokens(local_req, 0) == (0, False)
+        assert req_id not in p_stub.requests_meta
+
+
+def test_fawa_p_high_and_full_hbm_hit_remote_decode_hands_off_hash():
+    p_stub, _ = _build_fawa_stub(
+        gpu_pool=None,
+        window_group_ids=(),
+        is_kv_consumer=False,
+        use_decode_offload=False,
+        load_tokens_threshold=16,
+        is_v41_layout=True,
+        hash_block_size=4,
+    )
+    lookup_calls = []
+    p_stub._lookup_external_hit_blocks = lambda keys: lookup_calls.append(keys) or 0
+
+    def _empty_cached():
+        return SimpleNamespace(
+            req_ids=[],
+            new_block_ids=[],
+            resumed_req_ids=set(),
+            num_computed_tokens=[],
+        )
+
+    # Case 1: high HBM hit with uncached tail <= load_tokens_threshold.
+    high_tokens = list(range(28))  # 7 blocks; 20 computed -> 8 remaining <= 16
+    high_req = _make_request(
+        high_tokens,
+        request_id="req-high-hbm",
+        num_prompt_tokens=28,
+        num_tokens=28,
+        num_computed_tokens=20,
+        kv_transfer_params={"do_remote_decode": True},
+        status="WAITING",
+    )
+    high_hashes = p_stub.request_block_hasher(high_req)
+    assert p_stub.get_num_new_matched_tokens(high_req, 20) == (0, False)
+    assert lookup_calls == []
+    assert p_stub.requests_meta["req-high-hbm"].request is None
+
+    high_step = SimpleNamespace(
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[
+            SimpleNamespace(
+                req_id="req-high-hbm",
+                block_ids=([1, 2, 3, 4, 5, 6, 7], [11, 12, 13, 14, 15, 16, 17]),
+                num_computed_tokens=20,
+            )
+        ],
+        scheduled_cached_reqs=_empty_cached(),
+        num_scheduled_tokens={"req-high-hbm": 8},
+        finished_req_ids=set(),
+    )
+    high_dispatch = p_stub.build_connector_meta(high_step).request_meta["req-high-hbm"]
+    assert high_dispatch.dump_hash_start == 5
+    assert high_dispatch.dump_hash_end == 7
+    assert high_dispatch.dump_keys == high_hashes[5:7]
+    delay_free, high_txfer = p_stub.request_finished_all_groups(
+        high_req, ([1, 2, 3, 4, 5, 6, 7],)
+    )
+    assert delay_free is True
+    assert high_txfer == {
+        "ucm_prompt_last_hash": high_hashes[6].hex(),
+        "ucm_prompt_num_blocks": 7,
+        "ucm_hash_block_size": 4,
+        "ucm_hash_seed": p_stub.request_hasher.seed.hex(),
+        "ucm_dump_wa": False,
+    }
+
+    # Case 2: full HBM hit (V4.1 truncated 27-token prompt -> 6 eligible blocks).
+    full_tokens = list(range(27))
+    full_req = _make_request(
+        full_tokens,
+        request_id="req-full-hbm",
+        num_prompt_tokens=27,
+        num_tokens=27,
+        num_computed_tokens=24,
+        kv_transfer_params={"do_remote_decode": True},
+        status="WAITING",
+    )
+    full_hashes = p_stub.request_block_hasher(full_req)
+    assert len(full_hashes) == 6
+    assert p_stub.get_num_new_matched_tokens(full_req, 24) == (0, False)
+    assert lookup_calls == []
+    assert p_stub.requests_meta["req-full-hbm"].request is None
+
+    full_step = SimpleNamespace(
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[
+            SimpleNamespace(
+                req_id="req-full-hbm",
+                block_ids=([1, 2, 3, 4, 5, 6, 7], [11, 12, 13, 14, 15, 16, 17]),
+                num_computed_tokens=24,
+            )
+        ],
+        scheduled_cached_reqs=_empty_cached(),
+        num_scheduled_tokens={"req-full-hbm": 3},
+        finished_req_ids=set(),
+    )
+    assert "req-full-hbm" not in p_stub.build_connector_meta(full_step).request_meta
+    delay_free, full_txfer = p_stub.request_finished_all_groups(
+        full_req, ([1, 2, 3, 4, 5, 6, 7],)
+    )
+    assert delay_free is False
+    assert full_txfer == {
+        "ucm_prompt_last_hash": full_hashes[5].hex(),
+        "ucm_prompt_num_blocks": 6,
+        "ucm_hash_block_size": 4,
+        "ucm_hash_seed": p_stub.request_hasher.seed.hex(),
+        "ucm_dump_wa": False,
+    }
+
+    # Case 3: sub-block prompt (< block_size) exports ucm_prompt_num_blocks=0.
+    sub_req = _make_request(
+        [1, 2, 3],
+        request_id="req-sub-block",
+        num_prompt_tokens=3,
+        num_tokens=3,
+        num_computed_tokens=0,
+        kv_transfer_params={"do_remote_decode": True},
+        status="WAITING",
+    )
+    assert p_stub.get_num_new_matched_tokens(sub_req, 0) == (0, False)
+    assert lookup_calls == []
+    assert p_stub.requests_meta["req-sub-block"].ucm_block_ids == []
+
+    sub_step = SimpleNamespace(
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[
+            SimpleNamespace(
+                req_id="req-sub-block",
+                block_ids=([1], [11]),
+                num_computed_tokens=0,
+            )
+        ],
+        scheduled_cached_reqs=_empty_cached(),
+        num_scheduled_tokens={"req-sub-block": 3},
+        finished_req_ids=set(),
+    )
+    assert "req-sub-block" not in p_stub.build_connector_meta(sub_step).request_meta
+    delay_free, sub_txfer = p_stub.request_finished_all_groups(sub_req, ([1],))
+    assert delay_free is False
+    assert sub_txfer == {
+        "ucm_prompt_num_blocks": 0,
+        "ucm_hash_block_size": 4,
+        "ucm_hash_seed": p_stub.request_hasher.seed.hex(),
+        "ucm_dump_wa": False,
+    }
+
+
+def test_direct_p_full_hbm_hit_remote_decode_hands_off_hash():
+    p_stub = _build_direct_stub(
+        is_kv_consumer=False,
+        use_decode_offload=False,
+        block_size=4,
+        cp_world_size=1,
+    )
+    tokens = list(range(14))  # 3 full blocks; 12 computed -> external_block_ids == []
+    pd_req = _make_request(
+        tokens,
+        request_id="req-direct-pd",
+        num_prompt_tokens=14,
+        num_tokens=14,
+        num_computed_tokens=12,
+        kv_transfer_params={"do_remote_decode": True},
+        status="WAITING",
+    )
+    expected_hashes = p_stub.request_block_hasher(pd_req)
+    assert len(expected_hashes) == 3
+
+    assert p_stub.get_num_new_matched_tokens(pd_req, 12) == (0, False)
+    assert p_stub.requests_meta["req-direct-pd"].request is None
+
+    step = SimpleNamespace(
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[
+            SimpleNamespace(
+                req_id="req-direct-pd",
+                block_ids=([1, 2, 3, 4],),
+                num_computed_tokens=12,
+            )
+        ],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[],
+            new_block_ids=[],
+            resumed_req_ids=set(),
+            num_computed_tokens=[],
+        ),
+        num_scheduled_tokens={"req-direct-pd": 2},
+        finished_req_ids=set(),
+    )
+    assert "req-direct-pd" not in p_stub.build_connector_meta(step).request_meta
+    delay_free, txfer = p_stub.request_finished(pd_req, [1, 2, 3, 4])
+    assert delay_free is False
+    assert txfer == {
+        "ucm_prompt_last_hash": expected_hashes[2].hex(),
+        "ucm_prompt_num_blocks": 3,
+        "ucm_hash_block_size": 4,
+        "ucm_hash_seed": p_stub.request_hasher.seed.hex(),
+    }
+
+    local_req = _make_request(
+        tokens,
+        request_id="req-direct-local",
+        num_prompt_tokens=14,
+        num_tokens=14,
+        num_computed_tokens=12,
+        kv_transfer_params=None,
+        status="WAITING",
+    )
+    assert p_stub.get_num_new_matched_tokens(local_req, 12) == (0, False)
+    assert "req-direct-local" not in p_stub.requests_meta
