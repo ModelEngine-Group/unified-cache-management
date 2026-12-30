@@ -38,8 +38,8 @@ namespace kv {
 
 namespace {
 
-// NIDS requires registered region addresses and sizes to be 512 byte aligned.
-constexpr std::uint64_t kRegionAlignmentBytes = 512;
+// Only the HBM base address is aligned. The registered extent is the allocation's exact size.
+constexpr std::uint64_t kRegionAddressAlignment = 512;
 constexpr const char* kRequestCanceled = "nids request canceled after a failure";
 // Default cap on IOs per request; the client never splits a request itself.
 constexpr std::size_t kDefaultMaxIoCount = 4096;
@@ -1265,11 +1265,14 @@ Status KvClientNidsImpl::RegisterRegions(const std::vector<MemoryRegion>& region
                 "nids accepts device (HBM) regions only, region " + std::to_string(index) +
                     " memoryType=" + std::to_string(static_cast<int>(region.memoryType)));
         }
-        if (region.addr == 0 || region.size == 0 || region.addr % kRegionAlignmentBytes != 0 ||
-            region.size % kRegionAlignmentBytes != 0) {
+        if (region.addr == 0 || region.size == 0) {
             return Status::Error(StatusCode::INVALID_ARGUMENT,
-                                 "region " + std::to_string(index) + " must be nonzero and " +
-                                     std::to_string(kRegionAlignmentBytes) + " byte aligned");
+                                 "region " + std::to_string(index) + " has a zero address or size");
+        }
+        if (region.addr % kRegionAddressAlignment != 0) {
+            return Status::Error(StatusCode::INVALID_ARGUMENT,
+                                 "region " + std::to_string(index) + " address must be " +
+                                     std::to_string(kRegionAddressAlignment) + "-byte aligned");
         }
         nidsRegions[index].addr = region.addr;
         nidsRegions[index].size = region.size;
