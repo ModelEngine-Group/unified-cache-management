@@ -111,6 +111,9 @@ target_link_libraries(kv_logging PUBLIC ${kv_logging_deps})
 if(BUILD_UNIT_TESTS OR KVCLIENT_MODULE STREQUAL "all")
     find_package(Threads REQUIRED)
 endif()
+if(BUILD_UNIT_TESTS)
+    include(tests/modules.cmake)
+endif()
 
 if(NOT KVCLIENT_MODULE STREQUAL "all")
     return()
@@ -158,4 +161,46 @@ if(BUILD_UNIT_TESTS OR CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     # Exercise the same public headers and library that an external consumer uses.
     add_executable(kvclient_roundtrip examples/roundtrip.cc)
     target_link_libraries(kvclient_roundtrip PRIVATE kvclient::kvclient)
+endif()
+
+if(BUILD_UNIT_TESTS)
+    function(kvclient_test name)
+        add_executable(kvclient_${name} tests/${name}.cc)
+        target_include_directories(kvclient_${name} PRIVATE ${kv_common_dirs})
+        target_link_libraries(kvclient_${name} PRIVATE kv_client)
+        add_test(NAME kvclient_${name} COMMAND kvclient_${name})
+        set_tests_properties(kvclient_${name} PROPERTIES TIMEOUT 90)
+    endfunction()
+    # The disk fixture replaces only the device boundary. The SDK and provider are production objects.
+    foreach(name runtime_cpu_roce qualification_faults)
+        add_executable(kvclient_${name} tests/${name}.cc tests/stubs/cpu_roce_appliance.cc
+                       $<TARGET_OBJECTS:kvclient_core>)
+        target_link_libraries(kvclient_${name} PRIVATE kvclient_test_headers)
+        add_test(NAME kvclient_${name} COMMAND kvclient_${name})
+        set_tests_properties(kvclient_${name} PROPERTIES TIMEOUT 90 LABELS cpu_roce)
+    endforeach()
+
+    kvclient_test(runtime_control)
+    kvclient_test(runtime_storage)
+    kvclient_test(runtime_transport)
+    kvclient_test(runtime_sdk)
+    kvclient_test(runtime_stress)
+    kvclient_test(qualification_control)
+    kvclient_test(qualification_sdk)
+    kvclient_test(qualification_scale)
+    set_tests_properties(kvclient_qualification_scale PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+    set_property(TEST kvclient_qualification_control kvclient_qualification_sdk
+                 kvclient_qualification_scale
+                 kvclient_qualification_faults APPEND PROPERTY LABELS qualification)
+
+    add_test(NAME kvclient_roundtrip COMMAND kvclient_roundtrip "${CMAKE_CURRENT_SOURCE_DIR}/examples/host.cfg")
+    set_tests_properties(kvclient_roundtrip PROPERTIES TIMEOUT 30)
+
+    kvclient_test(runtime_observability)
+    target_link_libraries(kvclient_runtime_observability PRIVATE kv_metrics)
+    kvclient_test(runtime_layout)
+    kvclient_test(runtime_config)
+    set_tests_properties(kvclient_runtime_config PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+                         ENVIRONMENT "KV_LOG_TO_FILE=0")
+    kvclient_test(legacy_key)
 endif()

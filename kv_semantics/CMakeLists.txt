@@ -57,3 +57,12 @@ if(NOT KVCLIENT_MODULE STREQUAL "all")
 endif()
 
 add_subdirectory(src)
+
+if(BUILD_UNIT_TESTS)
+    if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+        find_package(GTest CONFIG QUIET)
+    endif()
+    if(TARGET GTest::gtest_main)
+        add_subdirectory(tests)
+    endif()
+endif()
