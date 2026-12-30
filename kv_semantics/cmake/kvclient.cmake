@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 set(KVCLIENT_MODULE "all" CACHE STRING "Module to check or all")
-set(modules common view router scheduler connection)
+set(modules common view router scheduler connection buffer)
 if(NOT KVCLIENT_MODULE STREQUAL "all" AND NOT KVCLIENT_MODULE IN_LIST modules)
     message(FATAL_ERROR "Unknown KVCLIENT_MODULE: ${KVCLIENT_MODULE}")
 endif()
@@ -54,6 +54,7 @@ kvclient_module(view view_manager.h view/view_manager_impl.h)
 kvclient_module(router router.h router/router_impl.h)
 kvclient_module(scheduler scheduler.h scheduler/scheduler_impl.h)
 kvclient_module(connection connection_manager.h connection/connection_manager_impl.h)
+kvclient_module(buffer buffer_manager.h buffer/buffer_manager_impl.h)
 
 set(kv_layout_sources src/common/layout/kv_offset_map.cc src/common/layout/model_layout.cc
     src/common/layout/model_config_parser.cc src/common/layout/model_spec.cc)
