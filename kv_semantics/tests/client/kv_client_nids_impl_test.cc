@@ -330,12 +330,38 @@ TEST_F(KvClientNidsTest, RegisterRejectsHostRegion)
     EXPECT_TRUE(registered.empty());
 }
 
-TEST_F(KvClientNidsTest, RegisterRejectsUnalignedRegion)
+TEST_F(KvClientNidsTest, RegisterPreservesUnalignedRegionSize)
 {
-    std::vector<MemoryRegion> regions{MakeRegion(kBaseAddr, kBlockBytes - 64)};
+    constexpr auto base = kBaseAddr + kRegionBytes;
+    constexpr auto size = kBlockBytes + 1;
+    const auto index = nids_stub_region_count();
     std::vector<RegisteredMemory> registered;
-    const auto status = client_->RegisterRegions(regions, registered);
-    EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
+    const auto status = client_->RegisterRegions({MakeRegion(base, size)}, registered);
+    ASSERT_TRUE(status.ok()) << status.message;
+    ASSERT_EQ(registered.size(), 1U);
+    EXPECT_EQ(registered.front().region.size, size);
+    ASSERT_EQ(nids_stub_region_count(), index + 1);
+    EXPECT_EQ(nids_stub_region_size(index), size);
+
+    // The final byte belongs to the region. Padding to the next boundary does not.
+    const auto handle = registered.front().handle;
+    ASSERT_TRUE(StoreAndWait({MakeBuffer(handle, base + 1, kBlockBytes, 0, 1)}).ok());
+    TaskId taskId = kInvalidTaskId;
+    const auto overrun = MakeBuffer(handle, base + 2, kBlockBytes, 0, 1);
+    EXPECT_EQ(client_->StoreAsync("", {overrun}, taskId).code, StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(nids_stub_call_count(), 1U);
+}
+
+TEST_F(KvClientNidsTest, RegisterRejectsZeroAddressOrSize)
+{
+    const auto calls = nids_stub_register_calls();
+    for (const auto& region : {MakeRegion(0, kBlockBytes), MakeRegion(kBaseAddr, 0)}) {
+        std::vector<RegisteredMemory> registered;
+        const auto status = client_->RegisterRegions({region}, registered);
+        EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
+        EXPECT_TRUE(registered.empty());
+    }
+    EXPECT_EQ(nids_stub_register_calls(), calls);
 }
 
 TEST_F(KvClientNidsTest, RegisterRejectsAddressBackfill)
