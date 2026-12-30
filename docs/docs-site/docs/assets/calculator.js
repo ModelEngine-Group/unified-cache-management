@@ -801,15 +801,31 @@ function updateHybridFormulaReference(modelName) {
         catch (e) { container.innerHTML = '<div class="warning-box"><strong>Unsupported combination:</strong> ' + e.message + '</div>'; return; }
         if (p.isPagePacked) {
             const slotRowsHtml = p.sources.map(function(src) {
+                const foldedTag = src.foldedIndexPageBytes ? ' (+' + src.foldedIndexPageBytes.toLocaleString() + ' folded)' : '';
                 return '<tr>' +
-                    '<td>' + src.id + '</td>' +
-                    '<td>' + src.ratio + '</td>' +
-                    '<td>' + (src.longPageBytes + src.indexPageBytes).toLocaleString() + ' B</td>' +
+                    '<td>' + (src.label || src.id) + '</td>' +
+                    '<td>' + (src.ratioLabel || src.ratio) + '</td>' +
+                    '<td>' + src.logicalPageBytes.toLocaleString() + ' B' + foldedTag + '</td>' +
                     '<td>' + p.swaPageBytes.toLocaleString() + ' B</td>' +
                     '<td>' + (src.statePageBytes ? src.statePageBytes.toLocaleString() + ' B' : '—') + '</td>' +
-                    '<td><strong>' + src.capacityBytes.toLocaleString() + ' B</strong></td>' +
+                    '<td class="num-cell">' + src.capacityBytes.toLocaleString() + ' B</td>' +
+                    '<td>' + src.paddingBytes.toLocaleString() + ' B</td>' +
                     '</tr>';
             }).join('');
+            const logicalPerTok = (p.logicalBytesPerBlock / p.blockSize).toFixed(0);
+            const physPerTok = (p.poolBytesPerBlock / p.blockSize).toFixed(0);
+            const totalRowHtml = '<tr>' +
+                '<th>' + getI18nText('dsv41.slotTable.total') + '</th>' +
+                '<td>—</td>' +
+                '<td class="num-cell">' + p.logicalBytesPerBlock.toLocaleString() + ' B (' + logicalPerTok + ' B/tok)</td>' +
+                '<td>—</td>' +
+                '<td>—</td>' +
+                '<td class="num-cell">' + p.poolBytesPerBlock.toLocaleString() + ' B (' + physPerTok + ' B/tok)</td>' +
+                '<td class="num-cell">' + p.paddingBytesPerBlock.toLocaleString() + ' B (' + p.paddingRatio.toFixed(2) + '×)</td>' +
+                '</tr>';
+            const extraNotes = [];
+            if (p.kvDtype === 'int8_swa_bf16') extraNotes.push('<li>' + getI18nText('dsv41.int8PackNote') + '</li>');
+            if (p.isA5) extraNotes.push('<li>' + getI18nText('dsv41.foldedNote') + '</li>');
             const html = [
                 '<div class="formula-card">',
                 '    <div class="formula-header">' + getI18nText('dsv41.formulaTitle') + '</div>',
@@ -822,11 +838,12 @@ function updateHybridFormulaReference(modelName) {
                 '            <span class="formula-meta-pill">' + getI18nText('dsv41.rowsLabel') + ': <strong>' + p.kvEntryBytes + ' / ' + (p.swaPageBytes / p.blockSize) + ' / ' + p.indexerEntryBytes + ' B</strong></span>',
                 '        </div>',
                 '        <div class="table-scroll"><table class="reference-table">',
-                '            <thead><tr><th>' + getI18nText('dsv41.slotTable.source') + '</th><th>' + getI18nText('dsv41.slotTable.ratio') + '</th><th>' + getI18nText('dsv41.slotTable.longIndex') + '</th><th>' + getI18nText('dsv41.slotTable.swaPage') + '</th><th>' + getI18nText('dsv41.slotTable.statePage') + '</th><th>' + getI18nText('dsv41.slotTable.page') + '</th></tr></thead>',
-                '            <tbody>' + slotRowsHtml + '</tbody>',
+                '            <thead><tr><th>' + getI18nText('dsv41.slotTable.source') + '</th><th>' + getI18nText('dsv41.slotTable.ratio') + '</th><th>' + getI18nText('dsv41.slotTable.longIndex') + '</th><th>' + getI18nText('dsv41.slotTable.swaPage') + '</th><th>' + getI18nText('dsv41.slotTable.statePage') + '</th><th>' + getI18nText('dsv41.slotTable.page') + '</th><th>' + getI18nText('dsv41.slotTable.padding') + '</th></tr></thead>',
+                '            <tbody>' + slotRowsHtml + totalRowHtml + '</tbody>',
                 '        </table></div>',
                 '        <div class="formula-code">pool/block = ' + p.sources.map(function(s) { return s.capacityBytes.toLocaleString(); }).join(' + ') + ' = ' + p.poolBytesPerBlock.toLocaleString() + ' B' + (p.faBytesPerBlock !== p.poolBytesPerBlock ? '<br>UCM FA/block = round_up(' + p.poolBytesPerBlock.toLocaleString() + ', 4096) = ' + p.faBytesPerBlock.toLocaleString() + ' B' : '') + '<br>HBM = floor(' + p.tokens.toLocaleString() + '/' + p.blockSize + ') × ' + p.poolBytesPerBlock.toLocaleString() + ' = ' + p.hashBlocks.toLocaleString() + ' × ' + p.poolBytesPerBlock.toLocaleString() + ' = ' + p.hbmOccupancyBytes.toLocaleString() + ' B<br>' + getI18nText('dsv41.replayShort') + '</div>',
                 '        <ul class="mini-list">',
+                extraNotes.join(''),
                 '            <li>' + getI18nText('dsv41.pageNote') + '</li>',
                 '            <li>' + getI18nText('dsv41.tpNote') + '</li>',
                 '        </ul>',
@@ -1968,9 +1985,13 @@ function calculateDSv41() {
         { label: getI18nText('kpi.blockSize'), value: p.blockSize.toLocaleString() + ' ' + getI18nText('kpi.tokensUnit') },
         { label: getI18nText('kpi.blocksPerReq'), value: (p.isPagePacked ? p.hashBlocks : p.entries).toLocaleString() }
     ]);
+    const paddingBar = (p.isPagePacked && p.paddingBytesPerBlock > 0) ? buildBreakdownBarHtml([
+        { label: getI18nText('dsv41.barLogical'), bytes: batchSize * p.hashBlocks * p.logicalBytesPerBlock, color: 'var(--accent-primary)' },
+        { label: getI18nText('dsv41.barPadding'), bytes: batchSize * p.hashBlocks * p.paddingBytesPerBlock, color: '#f59e0b' }
+    ]) : '';
     const resultsContainer = document.getElementById('results-container');
     if (resultsContainer) {
-        resultsContainer.innerHTML = summary + kpiStrip + dsv41ConfigCardHtml(modelName, config, platform, p);
+        resultsContainer.innerHTML = summary + kpiStrip + paddingBar + dsv41ConfigCardHtml(modelName, config, platform, p);
     }
     moveDetailCards();
 }

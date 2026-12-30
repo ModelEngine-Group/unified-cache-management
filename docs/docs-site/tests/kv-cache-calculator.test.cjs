@@ -205,7 +205,10 @@ test('DeepSeek V4.1 shared cache entries and Ascend page-pool sizing', () => {
     assert.equal(a5.entries, 3 * 512 + 1024);
     assert.equal(a5.kvEntryBytes, 320);
     assert.equal(a5.indexerEntryBytes, 68);
-    assert.equal(a5.logicalBytesPerSequence, 2560 * 388);
+    // A5 layer 20 includes k_cache_folded (+8,704 B/block): 3*24,832 + 58,368 = 132,864 B/block.
+    assert.equal(a5.logicalBytesPerBlock, 132864);
+    assert.equal(a5.paddingBytesPerBlock, 329984);
+    assert.equal(a5.logicalBytesPerSequence, 8 * 132864);
     assert.equal(a5.isPagePacked, true);
     assert.equal(a5.blockSize, 128);
     assert.equal(a5.poolBytesPerBlock, 462848);
@@ -244,8 +247,10 @@ test('DeepSeek V4.1 shared cache entries and Ascend page-pool sizing', () => {
     const a2int8 = CORE.deriveDSv41Params(cfg, 'vllm-ascend-a2', 'int8', 1024, opts);
     assert.equal(a2int8.kvDtype, 'int8_swa_bf16');
     assert.equal(a2int8.kvEntryBytes, 544);
-    assert.equal(a2int8.poolBytesPerBlock, 524288);
-    assert.equal(a2int8.hbmOccupancyBytes, 8 * 524288);
+    // INT8_LONG_KV_SLOTS = 2 in vllm-ascend cache_config.py: 2 * 131,072 = 262,144 B/block.
+    assert.equal(a2int8.sources.length, 2);
+    assert.equal(a2int8.poolBytesPerBlock, 262144);
+    assert.equal(a2int8.hbmOccupancyBytes, 8 * 262144);
 });
 
 test('DeepSeek V4.1 1M-token Ascend HBM and UCM sizes match the shared page layout', () => {

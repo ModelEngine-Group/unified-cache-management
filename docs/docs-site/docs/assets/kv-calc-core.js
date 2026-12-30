@@ -357,29 +357,85 @@
         if (!isAscend) return result;
 
         // Ascend V4.1 packs all persistent caches into one shared physical pool:
-        // one page slot per KV source, with SWA and compressor-state pages
-        // aliased into the same slot. A slot's capacity is the max of its aliases.
+        // - BF16 (A2/A3) and A5 packed: one page slot per KV source, with SWA
+        //   and compressor-state pages aliased into the same slot. A5 also
+        //   creates a folded indexer view (k_cache_folded) on the ratio-1
+        //   candidate-source layer (layer 20).
+        // - int8_swa_bf16 (A2/A3): greedy bin-packs all 4 (long_kv, indexer)
+        //   pairs into INT8_LONG_KV_SLOTS = 2 slots aliased with SWA/State.
         const swaRow = isA5 ? 544 : 1024; // A5 MXFP8 SWA; A2/A3 BF16 (also for int8_swa_bf16)
         const statePageBytes = 32 * (2 * headDim) * 4; // STATE_RING_ROWS=32, FP32 [kv, score]
         const swaPageBytes = blockSize * swaRow;
-        const sources = ids.map(function(id) {
+        const rawSources = ids.map(function(id) {
             const ratio = Number(ratios[id]) || 1;
             const states = Math.floor(blockSize / ratio);
             const longPageBytes = states * kvEntryBytes;
             const indexPageBytes = states * indexerEntryBytes;
-            let capacity = Math.max(longPageBytes + indexPageBytes, swaPageBytes);
+            const foldedIndexPageBytes = (isA5 && ratio === 1) ? (blockSize * indexerEntryBytes) : 0;
+            const logicalPageBytes = longPageBytes + indexPageBytes + foldedIndexPageBytes;
+            let capacity = Math.max(logicalPageBytes, swaPageBytes);
             if (ratio > 1) capacity = Math.max(capacity, statePageBytes);
             return {
-                id: id, ratio: ratio, states: states,
+                id: id, label: String(id), ratio: ratio, ratioLabel: String(ratio), states: states,
                 longPageBytes: longPageBytes, indexPageBytes: indexPageBytes,
+                foldedIndexPageBytes: foldedIndexPageBytes,
+                logicalPageBytes: logicalPageBytes,
                 statePageBytes: ratio > 1 ? statePageBytes : 0,
-                capacityBytes: capacity
+                capacityBytes: capacity,
+                paddingBytes: Math.max(0, capacity - logicalPageBytes)
             };
         });
+        let sources = rawSources;
+        if (effectiveDtype === 'int8_swa_bf16') {
+            const numSlots = 2; // INT8_LONG_KV_SLOTS = 2 in vllm-ascend cache_config.py
+            const bins = [];
+            for (let b = 0; b < numSlots; b++) {
+                bins.push({ ids: [], ratios: [], longPageBytes: 0, indexPageBytes: 0, foldedIndexPageBytes: 0, logicalPageBytes: 0 });
+            }
+            const sorted = rawSources.slice().sort(function(a, b) {
+                if (b.logicalPageBytes !== a.logicalPageBytes) return b.logicalPageBytes - a.logicalPageBytes;
+                return a.id - b.id;
+            });
+            sorted.forEach(function(src) {
+                let targetIdx = 0;
+                for (let b = 1; b < bins.length; b++) {
+                    if (bins[b].logicalPageBytes < bins[targetIdx].logicalPageBytes) targetIdx = b;
+                }
+                const bin = bins[targetIdx];
+                bin.ids.push(src.id);
+                bin.ratios.push(src.ratio);
+                bin.longPageBytes += src.longPageBytes;
+                bin.indexPageBytes += src.indexPageBytes;
+                bin.foldedIndexPageBytes += src.foldedIndexPageBytes;
+                bin.logicalPageBytes += src.logicalPageBytes;
+            });
+            sources = bins.filter(function(bin) { return bin.ids.length > 0; }).map(function(bin, idx) {
+                const hasRing = idx < ratio2Sources;
+                const slotStateBytes = hasRing ? statePageBytes : 0;
+                const capacity = Math.max(bin.logicalPageBytes, swaPageBytes, slotStateBytes);
+                return {
+                    id: bin.ids[0],
+                    label: 'L' + bin.ids.join(' + L'),
+                    ratio: bin.ratios[0],
+                    ratioLabel: bin.ratios.join('/'),
+                    states: 0,
+                    longPageBytes: bin.longPageBytes,
+                    indexPageBytes: bin.indexPageBytes,
+                    foldedIndexPageBytes: bin.foldedIndexPageBytes,
+                    logicalPageBytes: bin.logicalPageBytes,
+                    statePageBytes: slotStateBytes,
+                    capacityBytes: capacity,
+                    paddingBytes: Math.max(0, capacity - bin.logicalPageBytes)
+                };
+            });
+        }
         let poolBytesPerBlock = 0;
+        let logicalBytesPerBlock = 0;
         sources.forEach(function(src) {
             poolBytesPerBlock += src.capacityBytes;
+            logicalBytesPerBlock += src.logicalPageBytes;
         });
+        const paddingBytesPerBlock = Math.max(0, poolBytesPerBlock - logicalBytesPerBlock);
         const tailBlocks = numLayers > 0 ? Math.max(Math.ceil(slidingWindow / blockSize), 1) : 0;
         // DeepSeek V4.1 Flash supports SWA replay: WA is rebuilt from the
         // compressed cache on load instead of being persisted, so UCM stores
@@ -394,6 +450,9 @@
         result.chunkPrefill = chunkPrefill;
         result.alignedChunk = actualChunk;
         result.poolBytesPerBlock = poolBytesPerBlock;
+        result.logicalBytesPerBlock = logicalBytesPerBlock;
+        result.paddingBytesPerBlock = paddingBytesPerBlock;
+        result.paddingRatio = logicalBytesPerBlock > 0 ? poolBytesPerBlock / logicalBytesPerBlock : 1;
         result.faBytesPerBlock = faBytesPerBlock;
         result.swaReplay = true;
         result.waBytesPerBlock = 0;
@@ -402,6 +461,8 @@
         result.tailBlocks = tailBlocks;
         result.swaLayers = numLayers;
         result.sources = sources;
+        result.rawSources = rawSources;
+        result.logicalBytesPerSequence = hashBlocks * logicalBytesPerBlock;
         result.hbmOccupancyBytes = hashBlocks * poolBytesPerBlock;
         result.ucmBlockwiseBytes = hashBlocks * faBytesPerBlock;
         result.ucmChunkwiseBytes = hashBlocks * faBytesPerBlock;
