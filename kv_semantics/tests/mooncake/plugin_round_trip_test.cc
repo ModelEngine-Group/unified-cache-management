@@ -31,10 +31,18 @@ TEST(MooncakePluginTest, ProviderRoundTrip)
     static device::AcceleratorDeviceRegistrar registered(device);
     auto& bytes = device.buffer;
     alignas(512) std::array<char, 1024> host{};
-    auto opened = ExternalStoreBackend::Open(KVCLIENT_MOONCAKE_PLUGIN, KVCLIENT_TEST_CONFIG,
-                                             TenantId("tenant"));
+    ExternalStoreBackend::Options options;
+    options["plugin_path"] = KVCLIENT_MOONCAKE_PLUGIN;
+    options["config_path"] = KVCLIENT_TEST_CONFIG;
+    auto opened = CreateExternalStoreBackend("plugin", options, TenantId("tenant"));
     ASSERT_TRUE(opened);
     auto& backend = *opened;
+    const auto caps = backend->Capabilities();
+    EXPECT_TRUE(caps.supports_host_memory);
+    EXPECT_TRUE(caps.supports_device_memory);
+    EXPECT_TRUE(caps.requires_memory_registration);
+    EXPECT_TRUE(caps.supports_range_read);
+    EXPECT_TRUE(caps.supports_range_write);
     ASSERT_TRUE(backend->RegisterMemory(bytes.data(), bytes.size(), "*"));
     ASSERT_TRUE(backend->RegisterMemory(host.data(), host.size(), "*"));
     std::memset(bytes.data(), 'a', 512);
@@ -64,6 +72,14 @@ TEST(MooncakePluginTest, ProviderRoundTrip)
     EXPECT_EQ(output.exists, (std::vector<uint8_t>{1, 0}));
     EXPECT_EQ(output.object_sizes, (std::vector<size_t>{1024, 0}));
 
+    auto mixed = backend->BatchExistsAsync({"missing", key, key});
+    ASSERT_TRUE(mixed);
+    auto hits = backend->Wait(*mixed, output);
+    ASSERT_EQ(hits.size(), 3);
+    ASSERT_TRUE(hits[0] && hits[1] && hits[2]);
+    EXPECT_EQ(output.exists, (std::vector<uint8_t>{0, 1, 1}));
+    EXPECT_EQ(output.object_sizes, (std::vector<size_t>{0, 1024, 1024}));
+
     auto get = backend->BatchGetAsync({key}, {{{host.data(), host.size()}}});
     ASSERT_TRUE(get);
     ASSERT_TRUE(backend->Wait(*get, output).at(0));
@@ -82,6 +98,7 @@ TEST(MooncakePluginTest, ProviderRoundTrip)
     ASSERT_TRUE(ranges[1]);
     EXPECT_EQ(output.actual_sizes, (std::vector<size_t>{512, 512}));
     EXPECT_EQ(std::memcmp(bytes.data(), bytes.data() + 1536, 512), 0);
+    EXPECT_EQ(std::memcmp(bytes.data(), bytes.data() + 1024, 512), 0);
 
     auto remove = backend->BatchRemoveAsync({key});
     ASSERT_TRUE(remove);

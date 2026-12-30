@@ -284,8 +284,9 @@ int32_t Remove(void* instance, const mc_store_object* objects, size_t count, voi
 
 int32_t Exists(void* instance, const mc_store_object* objects, size_t count, void** handle) noexcept
 {
+    // Mooncake needs each key's status, including hits after the first miss.
     return SubmitKeys<&kv::KvClient::QueryAsync>(instance, objects, count, handle,
-                                                 kv::QueryMode::PREFIX);
+                                                 kv::QueryMode::EXACT);
 }
 
 int32_t Wait(void* instance, void* handle, mc_store_result* results, size_t count) noexcept
@@ -323,6 +324,11 @@ int32_t Wait(void* instance, void* handle, mc_store_result* results, size_t coun
 }
 constexpr mc_store_plugin api = [] {
     mc_store_plugin plugin{};
+    plugin.abi_version = MC_STORE_ABI_VERSION;
+    plugin.struct_size = sizeof(mc_store_plugin);
+    plugin.capabilities = MC_STORE_CAP_HOST_MEMORY | MC_STORE_CAP_DEVICE_MEMORY |
+                          MC_STORE_CAP_RANGE_READ | MC_STORE_CAP_RANGE_WRITE |
+                          MC_STORE_CAP_MEMORY_REG;
     plugin.create = Create;
     plugin.destroy = Destroy;
     plugin.register_memory = Register;

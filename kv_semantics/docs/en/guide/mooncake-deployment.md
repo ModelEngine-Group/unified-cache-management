@@ -256,12 +256,13 @@ For DeepSeek-V4.1-Flash on vLLM-Ascend v0.30.0, all SWA groups for a block, incl
 Start Mooncake Master with your existing command, listen address, and port.
 Add the following environment variables to the startup script of the inference process that creates the in-process Mooncake client (`RealClient`). Pass them to every worker in multi-node deployments (if workers connect via an IPC `DummyClient`, set these variables on the standalone Store Client daemon instead):
 
-Section 2.2 installs the plugin and its three SDK libraries together in the platform library directory under `$CODE_ROOT/install/`. Set `MC_EXTERNAL_STORE_PLUGIN` to the installed plugin’s absolute path on each worker. The example uses `lib` for `CMAKE_INSTALL_LIBDIR`. Use your configured directory if it differs, for example `lib64`.
+Section 2.2 installs the plugin and its three SDK libraries together in the platform library directory under `$CODE_ROOT/install/`. Set `MC_EXTERNAL_STORE_BACKEND=plugin` and pass both `plugin_path` (must contain `/`) and `config_path` in `MC_EXTERNAL_STORE_OPTIONS` on each worker. Leave `MC_EXTERNAL_STORE_BACKEND` unset for native-only behavior. The example uses `lib` for `CMAKE_INSTALL_LIBDIR`; use your configured directory if it differs, for example `lib64`.
 
 ```bash
 export SDK_CONFIG="${SDK_CONFIG:-$HOME/kvclient-mooncake/run/kvclient.conf}"  # Replace with the actual path on this worker.
-export MC_EXTERNAL_STORE_PLUGIN="${CODE_ROOT:-$HOME/kvclient-mooncake}/install/lib/libkvclient_mooncake_plugin.so"
-export MC_EXTERNAL_STORE_OPTIONS="{\"config_path\":\"$SDK_CONFIG\"}"
+export PLUGIN_PATH="${CODE_ROOT:-$HOME/kvclient-mooncake}/install/lib/libkvclient_mooncake_plugin.so"
+export MC_EXTERNAL_STORE_BACKEND=plugin
+export MC_EXTERNAL_STORE_OPTIONS="{\"plugin_path\":\"$PLUGIN_PATH\",\"config_path\":\"$SDK_CONFIG\"}"
 ```
 
 Keep the engine's existing Mooncake configuration for the Master address, transport protocol, and local buffer parameters. To isolate KVClient external reads during verification (preventing reads from hitting the Mooncake memory pool), set `global_segment_size` to `0` in Mooncake's configuration on every node before startup while keeping `local_buffer_size` nonzero.
