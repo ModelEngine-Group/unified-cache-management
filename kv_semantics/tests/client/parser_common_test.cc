@@ -21,9 +21,6 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
-// 说明：本文件不覆盖 parser_common.h 中的 NormalizeAttrValue、GetUint64Attr、GetBoolAttr。
-// 这三个接口目前只有声明、没有定义（同名实现位于 router/config.cc 的匿名命名空间且返回类型不同），
-// 直接调用会链接失败，需先在源码侧删除声明或下沉实现后再补充测试。
 #include "parser_common.h"
 #include <cstddef>
 #include <cstdint>
@@ -96,7 +93,7 @@ TEST(ParserCommonTest, ParseConfigUint64SupportsRadixPrefixes)
     EXPECT_EQ(ParseConfigUint64(" 42"), std::uint64_t{42});
 }
 
-// 不带 fallback 的重载直接暴露 std::stoull 的异常语义。
+// The overload without a fallback propagates std::stoull exceptions.
 TEST(ParserCommonTest, ParseConfigUint64WithoutFallbackPropagatesParseErrors)
 {
     EXPECT_THROW(ParseConfigUint64("abc"), std::invalid_argument);
@@ -112,13 +109,13 @@ TEST(ParserCommonTest, ParseConfigUint64WithFallbackRejectsUnconsumedInput)
     EXPECT_EQ(ParseConfigUint64("", 7), std::uint64_t{7});
     EXPECT_EQ(ParseConfigUint64("0x", 7), std::uint64_t{7});
     EXPECT_EQ(ParseConfigUint64("18446744073709551616", 7), std::uint64_t{7});
-    // 尾随空白不会被消费，按解析失败处理（与前置空白的行为不同）。
+    // Trailing whitespace remains unconsumed and triggers the fallback.
     EXPECT_EQ(ParseConfigUint64("42 ", 7), std::uint64_t{7});
 }
 
 TEST(ParserCommonTest, ParseConfigUint64WithFallbackStopsAtEmbeddedNul)
 {
-    // 实现使用 c_str()[consumed] 判断，内嵌 NUL 之后的内容被忽略。
+    // The end-of-input check stops at the first NUL.
     const std::string value("42\0abc", 6);
     EXPECT_EQ(ParseConfigUint64(value, 7), std::uint64_t{42});
 }
@@ -146,7 +143,7 @@ TEST(ParserCommonTest, ParseConfigProtocolIsCaseInsensitive)
     EXPECT_EQ(ParseConfigProtocol("ubg"), Protocol::UB);
     EXPECT_EQ(ParseConfigProtocol("RoCe"), Protocol::ROCE);
     EXPECT_EQ(ParseConfigProtocol("tcp"), Protocol::TCP);
-    // 未知取值默认走 TCP。
+    // Unrecognized protocols default to TCP.
     EXPECT_EQ(ParseConfigProtocol("unknown"), Protocol::TCP);
     EXPECT_EQ(ParseConfigProtocol(""), Protocol::TCP);
 }
@@ -156,6 +153,12 @@ TEST(ParserCommonTest, ParseConfigTransProviderTypeIsCaseInsensitive)
     EXPECT_EQ(ParseConfigTransProviderType("fake"), TransProviderType::FAKE);
     EXPECT_EQ(ParseConfigTransProviderType("AIV"), TransProviderType::AIV);
     EXPECT_EQ(ParseConfigTransProviderType("aicpu"), TransProviderType::AICPU);
+    EXPECT_EQ(ParseConfigTransProviderType("cpu_roce"), TransProviderType::CPU_ROCE);
+    EXPECT_EQ(ParseConfigTransProviderType("CPU-RoCE"), TransProviderType::CPU_ROCE);
+    EXPECT_EQ(ParseConfigTransProviderType("aiv_roce"), TransProviderType::AIV_ROCE);
+    EXPECT_EQ(ParseConfigTransProviderType("NPU-RoCE"), TransProviderType::AIV_ROCE);
+    EXPECT_EQ(ParseConfigTransProviderType("aiv_ub"), TransProviderType::AIV);
+    EXPECT_EQ(ParseConfigTransProviderType("aicpu_ub"), TransProviderType::AICPU);
     EXPECT_EQ(ParseConfigTransProviderType("unknown"), TransProviderType::UNSUPPORTED);
     EXPECT_EQ(ParseConfigTransProviderType(""), TransProviderType::UNSUPPORTED);
 }
@@ -191,7 +194,7 @@ TEST(ParserCommonTest, GetAttrWithNamesReturnsFirstPresentKey)
     };
 
     EXPECT_EQ(GetAttr(attrs, {"first", "last"}), "1");
-    // 第一个命中的 key 即使值为空也会立即返回。
+    // The first matching key takes precedence even when its value is empty.
     EXPECT_EQ(GetAttr(attrs, {"empty", "last"}), "");
     EXPECT_EQ(GetAttr(attrs, {"missing", "last"}), "3");
     EXPECT_EQ(GetAttr(attrs, {"missing", "absent"}), "");
@@ -208,48 +211,6 @@ TEST(ParserCommonTest, GetConfigAndEndpointAttrUseTheirAttrMaps)
     EXPECT_EQ(GetConfigAttr(config, {"missing", "config_key"}), "config_value");
     EXPECT_EQ(GetEndpointAttr(&endpoint, {"endpoint_key"}), "endpoint_value");
     EXPECT_EQ(GetEndpointAttr(nullptr, {"endpoint_key"}), "");
-}
-
-TEST(ParserCommonTest, ApplyTransportBufferConfigFieldHandlesAliases)
-{
-    TransportConfig config;
-
-    EXPECT_TRUE(ApplyTransportBufferConfigField(config, "sendBufferSlotSize", "1024"));
-    EXPECT_EQ(config.sendBufferSlotSize, std::size_t{1024});
-    EXPECT_TRUE(ApplyTransportBufferConfigField(config, "send_buffer_slot_num", "8"));
-    EXPECT_EQ(config.sendBufferSlotNum, std::size_t{8});
-    EXPECT_TRUE(ApplyTransportBufferConfigField(config, "ioBuffer.sendBufferSlotSize", "2048"));
-    EXPECT_EQ(config.sendBufferSlotSize, std::size_t{2048});
-    EXPECT_TRUE(ApplyTransportBufferConfigField(config, "io_buffer.send_buffer_slot_num", "9"));
-    EXPECT_EQ(config.sendBufferSlotNum, std::size_t{9});
-    EXPECT_TRUE(ApplyTransportBufferConfigField(config, "flagBufferSlotSize", "71"));
-    EXPECT_EQ(config.flagBufferSlotSize, std::size_t{71});
-    EXPECT_TRUE(ApplyTransportBufferConfigField(config, "flag_buffer_slot_num", "16"));
-    EXPECT_EQ(config.flagBufferSlotNum, std::size_t{16});
-    EXPECT_TRUE(ApplyTransportBufferConfigField(config, "io_buffer.flag_buffer_slot_size", "72"));
-    EXPECT_EQ(config.flagBufferSlotSize, std::size_t{72});
-
-    EXPECT_FALSE(ApplyTransportBufferConfigField(config, "unknown", "1"));
-}
-
-TEST(ParserCommonTest, ApplyTransportIoNumConfigFieldHandlesAliases)
-{
-    TransportConfig config;
-
-    EXPECT_TRUE(ApplyTransportIoNumConfigField(config, "batchLoadIoNum", "11"));
-    EXPECT_EQ(config.batchLoadIoNum, std::size_t{11});
-    EXPECT_TRUE(ApplyTransportIoNumConfigField(config, "batch_load_io_num", "12"));
-    EXPECT_EQ(config.batchLoadIoNum, std::size_t{12});
-    EXPECT_TRUE(ApplyTransportIoNumConfigField(config, "batchStoreIoNum", "13"));
-    EXPECT_EQ(config.batchStoreIoNum, std::size_t{13});
-    EXPECT_TRUE(ApplyTransportIoNumConfigField(config, "batch_store_io_num", "14"));
-    EXPECT_EQ(config.batchStoreIoNum, std::size_t{14});
-    EXPECT_TRUE(ApplyTransportIoNumConfigField(config, "deleteIoNum", "15"));
-    EXPECT_EQ(config.deleteIoNum, std::size_t{15});
-    EXPECT_TRUE(ApplyTransportIoNumConfigField(config, "query_io_num", "16"));
-    EXPECT_EQ(config.queryIoNum, std::size_t{16});
-
-    EXPECT_FALSE(ApplyTransportIoNumConfigField(config, "batch_load_io", "1"));
 }
 
 TEST(ParserCommonTest, ApplyTransportCompletionConfigFieldHandlesAliases)
@@ -308,7 +269,7 @@ TEST(ParserCommonTest, ParseTransportEndpointShorthandDefaultsRemainingFields)
     const auto withPort = ParseTransportEndpoint("10.0.0.1:2345");
     EXPECT_EQ(withPort.ip, "10.0.0.1");
     EXPECT_EQ(withPort.port, std::uint16_t{2345});
-    // NodeEndpoint 的默认协议是 ROCE。
+    // NodeEndpoint defaults to RoCE.
     EXPECT_EQ(withPort.protocol, Protocol::ROCE);
 
     const auto hostOnly = ParseTransportEndpoint("10.0.0.1");
@@ -348,7 +309,7 @@ TEST(ParserCommonTest, ParseTransportEndpointSkipsSegmentsWithoutValue)
     EXPECT_EQ(endpoint.port, std::uint16_t{80});
 }
 
-// 当前实现对非法端口没有兜底，异常会直接向上传播。
+// Invalid ports propagate the conversion error.
 TEST(ParserCommonTest, ParseTransportEndpointShorthandPropagatesInvalidPort)
 {
     EXPECT_THROW(ParseTransportEndpoint("10.0.0.1:notaport"), std::invalid_argument);

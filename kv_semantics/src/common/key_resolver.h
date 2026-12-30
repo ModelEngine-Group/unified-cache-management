@@ -48,7 +48,6 @@ struct ResolvedKVBuffer {
     ResolvedCacheKey key;
     Buffer buffer;
     std::uint32_t offset{0};
-    std::optional<std::uint32_t> mrKey;
 };
 
 // Source ranges use logical offsets before ASU alignment.

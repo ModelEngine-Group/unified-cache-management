@@ -1,0 +1,76 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# SPDX-License-Identifier: MIT
+
+set(KVCLIENT_MODULE "all" CACHE STRING "Module to check or all")
+set(modules common)
+if(NOT KVCLIENT_MODULE STREQUAL "all" AND NOT KVCLIENT_MODULE IN_LIST modules)
+    message(FATAL_ERROR "Unknown KVCLIENT_MODULE: ${KVCLIENT_MODULE}")
+endif()
+if(KVCLIENT_MODULE STREQUAL "all")
+    set(selected_modules ${modules})
+elseif(KVCLIENT_MODULE STREQUAL "transport")
+    set(selected_modules transport worker pipeline completion)
+else()
+    set(selected_modules ${KVCLIENT_MODULE})
+endif()
+
+add_library(kvclient_common INTERFACE)
+target_compile_features(kvclient_common INTERFACE cxx_std_17)
+target_include_directories(kvclient_common INTERFACE include)
+
+# Each translation unit includes just one header, without a PCH or unity build.
+function(kvclient_probe target)
+    set(probes)
+    foreach(header IN LISTS ARGN)
+        string(MAKE_C_IDENTIFIER "${target}_${header}" stem)
+        set(path "${CMAKE_CURRENT_BINARY_DIR}/${stem}.cc")
+        file(GENERATE OUTPUT "${path}" CONTENT "#include <${header}>\n")
+        list(APPEND probes "${path}")
+    endforeach()
+    add_library(${target} OBJECT ${probes})
+    target_link_libraries(${target} PRIVATE kvclient_common)
+    set_target_properties(${target} PROPERTIES UNITY_BUILD OFF DISABLE_PRECOMPILE_HEADERS ON)
+endfunction()
+
+# The common selection builds only the SDK and shared header probes.
+kvclient_probe(kvclient_headers kv_client.h kv_types.h kvclient/base.h
+               kvclient/wire.h)
+
+# Check public and private headers separately for each selected module.
+function(kvclient_module name public_header)
+    if(NOT name IN_LIST selected_modules)
+        return()
+    endif()
+    set(target kvclient_${name})
+    kvclient_probe(${target} ${ARGN})
+    target_include_directories(${target} PRIVATE src src/common)
+    if(public_header)
+        kvclient_probe(${target}_public kvclient/${public_header})
+        add_dependencies(${target} ${target}_public)
+    endif()
+endfunction()
+
+set(kv_layout_sources src/common/layout/kv_offset_map.cc src/common/layout/model_layout.cc
+    src/common/layout/model_config_parser.cc src/common/layout/model_spec.cc)
+set(kv_common_dirs src src/common src/common/layout src/common/utils src/common/logger
+    src/common/third_party/xxhash)
+add_library(kv_logging STATIC src/common/logger/logger.cc src/common/logger/spdlog_logger.cc)
+target_include_directories(kv_logging PUBLIC src/common/logger)
+target_compile_definitions(kv_logging PUBLIC SPDLOG_FMT_EXTERNAL)
+target_link_libraries(kv_logging PUBLIC ${kv_logging_deps})
+
+if(BUILD_UNIT_TESTS OR KVCLIENT_MODULE STREQUAL "all")
+    find_package(Threads REQUIRED)
+endif()
+
+if(NOT KVCLIENT_MODULE STREQUAL "all")
+    return()
+endif()
+
+add_library(kvclient_core OBJECT
+    src/common/key_resolver.cc
+    src/common/utils/parser_common.cc
+    ${kv_layout_sources})
+target_include_directories(kvclient_core PRIVATE ${kv_common_dirs})
+target_link_libraries(kvclient_core PRIVATE kvclient_common Threads::Threads kv_metrics kv_logging)
+set_target_properties(kvclient_core PROPERTIES POSITION_INDEPENDENT_CODE ON)

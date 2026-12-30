@@ -132,8 +132,6 @@ struct IoContext {
 };
 
 // Matching mode for QueryAsync.
-// QueryAsync currently treats EXACT as PREFIX and returns UNSUPPORTED for REVERSED
-// without submitting a task.
 enum class QueryMode : std::uint8_t {
     // Counts consecutive hits from the beginning of the input.
     PREFIX = 0,
@@ -147,7 +145,7 @@ struct QueryResult {
     // One flag per key in input order. A value of 1 indicates a hit.
     // Keys skipped after a miss in PREFIX mode retain the default value of 0.
     std::vector<std::uint8_t> exists;
-    // Consecutive hits from the first key in input order.
+    // Hit count according to the requested QueryMode.
     std::uint32_t matchedKeyCount{0};
     // Logical bytes in input order. Read only for successful hits.
     // Zero for an unconfigured namespace. Empty when no sizes are configured.
@@ -177,7 +175,7 @@ struct KVBuffer {
     CacheKey key;
     Buffer buffer;
     std::uint32_t offset{0};
-    // Resolved by KvClient from buffer.handle before the entry reaches the transport.
+    // Retained for callers. The selected provider resolves rkeys from the registration.
     std::optional<std::uint32_t> mrKey;
 };
 
@@ -192,7 +190,7 @@ struct TaskResult {
     Status status;
     std::vector<Status> entryStatus;
     std::optional<QueryResult> queryResult;
-    // View epoch used by the task. Reserved for now and defaults to kInvalidEpoch.
+    // View epoch used to route this task.
     std::uint64_t epoch{kInvalidEpoch};
 };
 
@@ -202,7 +200,8 @@ enum class Protocol {
     TCP = 2,
 };
 
-enum class TransProviderType { AICPU, FAKE, AIV, UNSUPPORTED };
+// AICPU and AIV select the UB backends. Keep their values distinct from RoCE.
+enum class TransProviderType { AICPU, FAKE, AIV, UNSUPPORTED, CPU_ROCE, AIV_ROCE };
 
 struct NodeEndpoint {
     std::string ip;
@@ -214,12 +213,7 @@ struct NodeEndpoint {
     std::unordered_map<std::string, std::string> attrs;
 };
 
-struct NodeInfo {
-    std::vector<NodeEndpoint> endpoints;
-};
-
 struct TransportConfig {
-    // TODO: 拆分Config，按逻辑模块细化
     std::string nodeName;
     NodeId nodeId{0};
     // Local logical device ID used by the transport provider.
@@ -228,8 +222,6 @@ struct TransportConfig {
 
     TransProviderType providerType{TransProviderType::AICPU};
 
-    std::uint32_t qpNum{1};
-
     std::uint32_t maxInflightTasks{1024};
     std::uint64_t maxInflightBytes{1ULL << 30};
 
@@ -237,25 +229,7 @@ struct TransportConfig {
     std::uint32_t maxErrorCount{2};
     std::size_t completionPollSpinLimit{16};
 
-    bool enableDeviceDirect{true};
-    bool enableHostFallback{false};
-    bool preconnect{true};
-    bool bindCqPoller{true};
-
-    // Slot sizes are caller-visible capacities; BufferManager computes the
-    // aligned physical stride used for allocation and memory registration.
-    std::size_t sendBufferSlotSize{4160};
-    std::size_t sendBufferSlotNum{128};
-    // Maximum memory required by a batch store/retrieve response flag buffer.
-    std::size_t flagBufferSlotSize{71};
-    std::size_t flagBufferSlotNum{4096};
-    std::size_t batchLoadIoNum{110};
-    std::size_t batchStoreIoNum{110};
-    std::size_t deleteIoNum{254};
-    std::size_t queryIoNum{256};
-
-    // Transport attrs loaded from config, including SQE request attrs
-    // (kv_ns_id, dtype, dspec, lr, sc) and send attrs (kernel_count, quiet_count).
+    // Per-node attributes, including node.type and kvns.
     std::unordered_map<std::string, std::string> attrs;
 };
 

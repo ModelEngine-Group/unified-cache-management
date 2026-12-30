@@ -219,9 +219,10 @@ TEST(ModelConfigTest, RejectsMissingModelNameWithOnlyUnrelatedAttrs)
 TEST(ModelConfigTest, LoadFromFileKeepsLastModelValueForLayout)
 {
     const std::string path = "kv-model-attrs.conf";
-    std::ofstream(path) << "model.name=glm-5.2\nmodel.base_kvns=tenant-a\nmodel.block_size="
-                           "bad\nmodel.block_size=128\n"
-                        << "model.block_size=256\ninference.engine=vllm_ascend\n";
+    std::ofstream(path)
+        << "kvns=tenant-a\nmodel.name=glm-5.2\nmodel.base_kvns=tenant-a\nmodel.block_size="
+           "bad\nmodel.block_size=128\n"
+        << "model.block_size=256\ninference.engine=vllm_ascend\n";
     KvClientConfig cfg;
     auto status = KvClientConfig::LoadFromFile(path, cfg);
     std::remove(path.c_str());
