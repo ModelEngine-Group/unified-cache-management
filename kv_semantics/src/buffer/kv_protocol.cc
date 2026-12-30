@@ -27,6 +27,15 @@
 
 namespace kv {
 
+// A key slot is wider than the SDK key. Clear the reserved tail on every reuse.
+static void PackKey(std::uint32_t* dest, const BinaryKey& key)
+{
+    static_assert(sizeof(BinaryKey) <= kKeyEntrySizeBytes);
+    auto* bytes = reinterpret_cast<std::byte*>(dest);
+    std::memcpy(bytes, key.data(), key.size());
+    std::fill(bytes + key.size(), bytes + kKeyEntrySizeBytes, std::byte{});
+}
+
 static void UnpackCqeBase(const std::uint32_t* data, KvResponse& out)
 {
     out.cid = data[3] & 0xFFFF;
@@ -165,7 +174,7 @@ Status KvStoreProtocol::PackSqe(const SqeRequest& req, std::uint32_t* target)
     target[10] = r.offset;
     target[11] = (r.lr ? (1U << 31) : 0) | (r.length & 0xFFFFFF);
 
-    std::memcpy(&target[12], r.key.data(), kCacheKeySizeBytes);
+    PackKey(&target[12], r.key);
     return Status::OK();
 }
 
@@ -286,7 +295,7 @@ Status KvRetrieveProtocol::PackSqe(const SqeRequest& req, std::uint32_t* target)
     target[10] = r.offset;
     target[11] = (r.lr ? (1U << 31) : 0) | (r.length & 0xFFFFFF);
 
-    std::memcpy(&target[12], r.key.data(), kCacheKeySizeBytes);
+    PackKey(&target[12], r.key);
     return Status::OK();
 }
 
@@ -460,7 +469,7 @@ Status KvBatchStoreProtocol::ValidateRequest(const KvBatchStoreRequest& r) const
     }
     for (std::size_t i = 0; i < r.batch_number; ++i) {
         const auto& entry = r.entries[i];
-        if (IsCacheKeyAllZero(entry.key)) [[unlikely]] {
+        if (!r.allowZeroKeys && IsCacheKeyAllZero(entry.key)) [[unlikely]] {
             return Status::Error(
                 StatusCode::INVALID_ARGUMENT,
                 "entry[" + std::to_string(i) + "] key is all zeros in BatchStore request");
@@ -489,7 +498,7 @@ void KvBatchStoreProtocol::PackEntry(const KvBatchStoreEntry& entry, std::uint32
 {
     base[0] = entry.offset;
 
-    std::memcpy(&base[1], entry.key.data(), kCacheKeySizeBytes);
+    PackKey(&base[1], entry.key);
 
     base[5] = entry.buffer_addr & 0xFFFFFFFFULL;
     base[6] = (entry.buffer_addr >> 32) & 0xFFFFFFFFULL;
@@ -638,7 +647,7 @@ Status KvBatchRetrieveProtocol::ValidateRequest(const KvBatchRetrieveRequest& r)
     }
     for (std::size_t i = 0; i < r.batch_number; ++i) {
         const auto& entry = r.entries[i];
-        if (IsCacheKeyAllZero(entry.key)) [[unlikely]] {
+        if (!r.allowZeroKeys && IsCacheKeyAllZero(entry.key)) [[unlikely]] {
             return Status::Error(
                 StatusCode::INVALID_ARGUMENT,
                 "entry[" + std::to_string(i) + "] key is all zeros in BatchRetrieve request");
@@ -667,7 +676,7 @@ void KvBatchRetrieveProtocol::PackEntry(const KvBatchRetrieveEntry& entry, std::
 {
     base[0] = entry.offset;
 
-    std::memcpy(&base[1], entry.key.data(), kCacheKeySizeBytes);
+    PackKey(&base[1], entry.key);
 
     base[5] = entry.buffer_addr & 0xFFFFFFFFULL;
     base[6] = (entry.buffer_addr >> 32) & 0xFFFFFFFFULL;
@@ -814,7 +823,7 @@ Status KvDeleteProtocol::ValidateRequest(const KvDeleteRequest& r) const
         }
     }
     for (std::size_t i = 0; i < r.batch_number; ++i) {
-        if (IsCacheKeyAllZero(r.keys[i])) [[unlikely]] {
+        if (!r.allowZeroKeys && IsCacheKeyAllZero(r.keys[i])) [[unlikely]] {
             return Status::Error(StatusCode::INVALID_ARGUMENT,
                                  "key[" + std::to_string(i) + "] is all zeros in Delete request");
         }
@@ -824,7 +833,7 @@ Status KvDeleteProtocol::ValidateRequest(const KvDeleteRequest& r) const
 
 void KvDeleteProtocol::PackEntry(const BinaryKey& key, std::uint32_t* base)
 {
-    std::memcpy(&base[0], key.data(), kCacheKeySizeBytes);
+    PackKey(&base[0], key);
 }
 
 Status KvDeleteProtocol::UnpackCqe(const std::uint32_t* data, std::uint16_t batch_number,
@@ -965,7 +974,7 @@ Status KvExistProtocol::ValidateRequest(const KvExistRequest& r) const
         }
     }
     for (std::size_t i = 0; i < r.batch_number; ++i) {
-        if (IsCacheKeyAllZero(r.keys[i])) [[unlikely]] {
+        if (!r.allowZeroKeys && IsCacheKeyAllZero(r.keys[i])) [[unlikely]] {
             return Status::Error(StatusCode::INVALID_ARGUMENT,
                                  "key[" + std::to_string(i) + "] is all zeros in Exist request");
         }
@@ -975,7 +984,7 @@ Status KvExistProtocol::ValidateRequest(const KvExistRequest& r) const
 
 void KvExistProtocol::PackEntry(const BinaryKey& key, std::uint32_t* base)
 {
-    std::memcpy(&base[0], key.data(), kCacheKeySizeBytes);
+    PackKey(&base[0], key);
 }
 
 Status KvExistProtocol::UnpackCqe(const std::uint32_t* data, std::uint16_t batch_number,
@@ -1064,6 +1073,15 @@ Status KvKeepAliveProtocol::PackSqe(const SqeRequest& req, std::uint32_t* target
     target[3] = r.response_buffer_addr & 0xFFFFFFFFULL;
     target[4] = (r.response_buffer_addr >> 32) & 0xFFFFFFFFULL;
     target[5] = r.response_mr_key;
+    return Status::OK();
+}
+
+Status KvKeepAliveProtocol::UnpackCqe(const std::uint32_t* data, std::uint16_t,
+                                      KvResponse& out) const
+{
+    UnpackCqeBase(data, out);
+    out.result_buffer.clear();
+    out.existing_key_number = 0;
     return Status::OK();
 }
 

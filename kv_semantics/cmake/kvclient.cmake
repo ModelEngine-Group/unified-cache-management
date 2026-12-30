@@ -56,6 +56,11 @@ kvclient_module(scheduler scheduler.h scheduler/scheduler_impl.h)
 kvclient_module(connection connection_manager.h connection/connection_manager_impl.h)
 kvclient_module(buffer buffer_manager.h buffer/buffer_manager_impl.h)
 
+set(buffer_codec_sources src/buffer/kv_codec.cc src/buffer/kv_protocol.cc)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 10)
+    set_property(SOURCE src/buffer/kv_protocol.cc APPEND PROPERTY
+                 COMPILE_OPTIONS -Wno-error=attributes)
+endif()
 set(kv_layout_sources src/common/layout/kv_offset_map.cc src/common/layout/model_layout.cc
     src/common/layout/model_config_parser.cc src/common/layout/model_spec.cc)
 set(kv_common_dirs src src/common src/common/layout src/common/utils src/common/logger
@@ -83,6 +88,8 @@ add_library(kvclient_core OBJECT
     src/connection/connection.cc
     src/connection/connection_manager.cc
     src/scheduler/scheduler.cc
+    src/buffer/buffer_manager.cc
+    ${buffer_codec_sources}
     src/transport/inflight_nodes.cc)
 target_include_directories(kvclient_core PRIVATE ${kv_common_dirs})
 target_link_libraries(kvclient_core PRIVATE kvclient_common Threads::Threads kv_metrics kv_logging)
