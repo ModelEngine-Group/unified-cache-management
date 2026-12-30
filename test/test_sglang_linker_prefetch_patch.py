@@ -33,8 +33,8 @@ class RadixKey(tuple):
     def __new__(cls, tokens, extra_key, *, is_bigram, cache_salt, limit):
         return super().__new__(cls, tokens[:limit])
 
-    def page_aligned(self, page):
-        return self[: len(self) // page * page]
+    def page_aligned(self, page_size):
+        return self[: len(self) // page_size * page_size]
 
 
 def prompt_fields():
@@ -123,6 +123,11 @@ class PrefillAdmissionTest(unittest.TestCase):
     def setUp(self):
         class Scheduler:
             enable_hicache_storage = enable_lmcache = False
+            _engine_paused = False
+            _record_scheduler_state_for_paused_engine = Mock()
+
+            def flush_cache(self, empty_cache=True):
+                return self.is_fully_idle(ignore_waiting=self._engine_paused)
 
             _prefetch_kvcache = Mock(_ucm_prefill_prefetch=False)
 
@@ -211,6 +216,53 @@ class PrefillAdmissionTest(unittest.TestCase):
         self.scheduler._prefetch_kvcache.__wrapped__.assert_called_once_with(
             self.scheduler, req, None
         )
+
+    def test_paused_requeue_skips_prefetch_until_resume(self):
+        req = NS(origin_input_ids=[1])
+        self.scheduler._engine_paused = True
+        self.scheduler._prefetch_kvcache(req)
+        self.cache.linker.prefetch.assert_not_called()
+        self.scheduler._engine_paused = False
+        self.scheduler._prefetch_kvcache(req)
+        self.cache.linker.prefetch.assert_called_once_with(req)
+
+    def test_paused_flush_waits_for_peer_before_releasing_slots(self):
+        scheduler = self.scheduler
+        scheduler._engine_paused = True
+        wrapper = self.cache.linker
+        future = Future()
+        setup_full_cache(self.cache, wrapper, future)
+        slots = np.arange(4)
+        state = NS(
+            future=future,
+            discard=False,
+            key=slots,
+            anchor=1,
+            anchor_lock=2,
+            component_transfers=[(wrapper._components[0], NS(device_indices=slots))],
+        )
+        wrapper._ucm_prefetches = {"pending": state}
+        wrapper.cancel_prefetch.side_effect = partial(
+            linker_patch._cancel_prefetch, wrapper
+        )
+        wrapper.check_prefetch_events.side_effect = partial(
+            linker_patch._check_prefetch_events, wrapper
+        )
+        future.set_result(True)
+        reduce = self.cache._all_reduce_attn_groups
+        reduce.side_effect = lambda values, op: values.fill(0)
+        self.assertFalse(scheduler.flush_cache())
+        self.assertTrue(state.discard)
+        self.cache.dec_lock_ref.assert_not_called()
+        self.cache.token_to_kv_pool_allocator.free.assert_not_called()
+
+        reduce.side_effect = None
+        scheduler._record_scheduler_state_for_paused_engine()
+        self.assertFalse(wrapper._ucm_prefetches)
+        self.assertTrue(scheduler.flush_cache())
+        self.cache.insert.assert_not_called()
+        self.cache.dec_lock_ref.assert_called_once_with(1, 2)
+        self.cache.token_to_kv_pool_allocator.free.assert_called_once_with(slots)
 
     def test_changed_scheduler_fails_at_install(self):
         with self.assertRaisesRegex(RuntimeError, "admission loop"):

@@ -50,10 +50,15 @@ def _install_hooks(scheduler):
     if getattr(original_prefetch, "_ucm_prefill_prefetch", False):
         return
     original_idle = scheduler.is_fully_idle
+    original_paused = scheduler._record_scheduler_state_for_paused_engine
+    original_flush = scheduler.flush_cache
 
     @wraps(original_prefetch)
     def prefetch_kvcache(self, req, storage_hit_end=None):
         if getattr(self.tree_cache, "_ucm_prefill_prefetch", False):
+            # Retract can requeue requests after the engine has paused.
+            if self._engine_paused:
+                return
             # v0.5.21 rejects oversized prompts before creating the sender.
             queue = self.disagg_prefill_bootstrap_queue
             if (
@@ -77,6 +82,29 @@ def _install_hooks(scheduler):
             return not self.tree_cache.linker._ucm_prefetches
         return idle
 
+    @wraps(original_paused)
+    def record_paused(self):
+        # Paused loops skip the usual cache event polling.
+        if getattr(self.tree_cache, "_ucm_prefill_prefetch", False):
+            self.tree_cache.linker.check_prefetch_events()
+        return original_paused(self)
+
+    @wraps(original_flush)
+    def flush_cache(self, empty_cache=True):
+        if (
+            self._engine_paused
+            and getattr(self.tree_cache, "_ucm_prefill_prefetch", False)
+            and original_idle(self, ignore_waiting=True)
+        ):
+            linker = self.tree_cache.linker
+            for request in linker._ucm_prefetches:
+                linker.cancel_prefetch(request)
+            # The normal idle guard still blocks reset until all ranks finish.
+            linker.check_prefetch_events()
+        return original_flush(self, empty_cache=empty_cache)
+
+    scheduler._record_scheduler_state_for_paused_engine = record_paused
+    scheduler.flush_cache = flush_cache
     scheduler._get_new_batch_prefill_raw = _patch_admission(
         scheduler._get_new_batch_prefill_raw
     )

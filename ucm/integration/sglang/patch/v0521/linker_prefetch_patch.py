@@ -70,7 +70,7 @@ def _prefetch(wrapper, req):
     if request in wrapper._ucm_prefetches:
         return 0
 
-    page = cache.page_size
+    page_size = cache.page_size
     req.init_next_round_input(cache, cow_mamba=False)
     token_ids = req.full_untruncated_fill_ids
     max_prefix_len = req._compute_max_prefix_len(len(token_ids))
@@ -84,7 +84,7 @@ def _prefetch(wrapper, req):
         is_bigram=cache.tree_core.is_eagle,
         cache_salt=req.cache_salt,
         limit=max_prefix_len,
-    ).page_aligned(page)
+    ).page_aligned(page_size)
     prefix = req.prefix_indices
     start = len(prefix)
     anchor = req.last_node
@@ -114,7 +114,9 @@ def _prefetch(wrapper, req):
         return 0
 
     anchor_lock = cache.inc_lock_ref(anchor).to_dec_params()
-    state = _ExternalPrefetch(key[: start + pages * page], anchor, anchor_lock, prefix)
+    state = _ExternalPrefetch(
+        key[: start + pages * page_size], anchor, anchor_lock, prefix
+    )
     state.timeout_s = (
         cache.prefetch_timeout_base + len(hashes) * cache.prefetch_timeout_per_page
     )
@@ -138,7 +140,7 @@ def _prefetch(wrapper, req):
         _cancel_prefetch(wrapper, request)
         _check_prefetch_events(wrapper)
         return 0
-    return pages * page
+    return pages * page_size
 
 
 def _check_prefetch_progress(wrapper, request):
