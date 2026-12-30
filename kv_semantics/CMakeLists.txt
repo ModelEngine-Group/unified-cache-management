@@ -18,6 +18,7 @@ endif()
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 option(BUILD_MOONCAKE_PLUGIN "Build the Mooncake external store plugin" OFF)
+option(KVCLIENT_ENABLE_CPU_ROCE "Enable the Linux ibverbs backend" OFF)
 
 # Full UCM builds supply these targets through ucm/shared/vendor.
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)

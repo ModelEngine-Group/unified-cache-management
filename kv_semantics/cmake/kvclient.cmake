@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 set(KVCLIENT_MODULE "all" CACHE STRING "Module to check or all")
-set(modules common view router scheduler connection buffer fake pipeline transport worker completion)
+set(modules common view router scheduler connection buffer cpu_roce fake pipeline transport worker completion)
 if(NOT KVCLIENT_MODULE STREQUAL "all" AND NOT KVCLIENT_MODULE IN_LIST modules)
     message(FATAL_ERROR "Unknown KVCLIENT_MODULE: ${KVCLIENT_MODULE}")
 endif()
@@ -55,6 +55,7 @@ kvclient_module(router router.h router/router_impl.h)
 kvclient_module(scheduler scheduler.h scheduler/scheduler_impl.h)
 kvclient_module(connection connection_manager.h connection/connection_manager_impl.h)
 kvclient_module(buffer buffer_manager.h buffer/buffer_manager_impl.h)
+kvclient_module(cpu_roce cpu_roce_provider.h provider/cpu_roce/cpu_roce_provider_impl.h)
 if("fake" IN_LIST selected_modules)
     kvclient_probe(kvclient_fake kvclient/fake_provider.h)
 endif()
@@ -73,6 +74,20 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
     set_property(SOURCE src/buffer/kv_protocol.cc APPEND PROPERTY
                  COMPILE_OPTIONS -Wno-error=attributes)
 endif()
+set(cpu_roce_sources
+    src/provider/cpu_roce/cpu_roce_provider.cc
+    src/provider/cpu_roce/connection.cc
+    src/provider/cpu_roce/send.cc
+    src/provider/cpu_roce/roce_wire.cc
+    src/provider/cpu_roce/roce_tcp_channel.cc)
+if(KVCLIENT_ENABLE_CPU_ROCE)
+    find_path(IBVERBS_INCLUDE_DIR infiniband/verbs.h REQUIRED)
+    find_library(IBVERBS_LIBRARY NAMES ibverbs REQUIRED)
+    set(cpu_roce_device src/provider/cpu_roce/verbs_device.cc)
+else()
+    set(cpu_roce_device src/provider/cpu_roce/no_verbs.cc)
+endif()
+
 set(kv_layout_sources src/common/layout/kv_offset_map.cc src/common/layout/model_layout.cc
     src/common/layout/model_config_parser.cc src/common/layout/model_spec.cc)
 set(kv_common_dirs src src/common src/common/layout src/common/utils src/common/logger
@@ -91,6 +106,7 @@ if(NOT KVCLIENT_MODULE STREQUAL "all")
 endif()
 
 add_library(kvclient_core OBJECT
+    ${cpu_roce_sources}
     src/common/key_resolver.cc
     src/common/utils/parser_common.cc
     ${kv_layout_sources}
