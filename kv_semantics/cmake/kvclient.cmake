@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 set(KVCLIENT_MODULE "all" CACHE STRING "Module to check or all")
-set(modules common view router scheduler connection buffer)
+set(modules common view router scheduler connection buffer completion)
 if(NOT KVCLIENT_MODULE STREQUAL "all" AND NOT KVCLIENT_MODULE IN_LIST modules)
     message(FATAL_ERROR "Unknown KVCLIENT_MODULE: ${KVCLIENT_MODULE}")
 endif()
@@ -55,6 +55,8 @@ kvclient_module(router router.h router/router_impl.h)
 kvclient_module(scheduler scheduler.h scheduler/scheduler_impl.h)
 kvclient_module(connection connection_manager.h connection/connection_manager_impl.h)
 kvclient_module(buffer buffer_manager.h buffer/buffer_manager_impl.h)
+kvclient_module(completion "" transport/completion_looper.h transport/write_rsp_looper.h
+                transport/write_rsp_looper_impl.h)
 
 set(buffer_codec_sources src/buffer/kv_codec.cc src/buffer/kv_protocol.cc)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 10)
@@ -90,7 +92,9 @@ add_library(kvclient_core OBJECT
     src/scheduler/scheduler.cc
     src/buffer/buffer_manager.cc
     ${buffer_codec_sources}
-    src/transport/inflight_nodes.cc)
+    src/transport/inflight_nodes.cc
+    src/transport/completion_looper.cc
+    src/transport/write_rsp_looper.cc)
 target_include_directories(kvclient_core PRIVATE ${kv_common_dirs})
 target_link_libraries(kvclient_core PRIVATE kvclient_common Threads::Threads kv_metrics kv_logging)
 set_target_properties(kvclient_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
