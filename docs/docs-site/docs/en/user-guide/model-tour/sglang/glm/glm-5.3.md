@@ -131,7 +131,7 @@ Choose an integration and run the corresponding command **inside the container**
       --tool-call-parser glm47 \
       --context-length 300000 \
       --kv-cache-dtype fp8_e4m3 \
-      --cuda-graph-max-bs 32 \
+      --cuda-graph-max-bs-decode 32 \
       --speculative-algorithm EAGLE \
       --speculative-num-steps 5 \
       --speculative-eagle-topk 1 \
@@ -182,7 +182,7 @@ Choose an integration and run the corresponding command **inside the container**
       --tool-call-parser glm47 \
       --context-length 300000 \
       --kv-cache-dtype fp8_e4m3 \
-      --cuda-graph-max-bs 32 \
+      --cuda-graph-max-bs-decode 32 \
       --speculative-algorithm EAGLE \
       --speculative-num-steps 5 \
       --speculative-eagle-topk 1 \
