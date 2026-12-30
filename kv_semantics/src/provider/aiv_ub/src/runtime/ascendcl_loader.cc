@@ -26,6 +26,11 @@
 #include <dlfcn.h>
 #include "src/ub/log.h"
 
+namespace umc::kv {
+// The shared logging macros resolve kv::logger relative to the calling namespace.
+namespace logger = ::kv::logger;
+}  // namespace umc::kv
+
 namespace umc::kv::dl {
 
 using ::umc::comm::UbErrorCode;

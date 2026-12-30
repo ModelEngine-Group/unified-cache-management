@@ -29,7 +29,7 @@
 #include <string>
 #include <vector>
 #include "kv_types.h"
-#include "trans_types.h"
+#include "provider/ub_common/trans_types.h"
 
 namespace kv {
 
