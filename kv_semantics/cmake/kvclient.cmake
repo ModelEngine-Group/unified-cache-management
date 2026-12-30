@@ -34,7 +34,7 @@ endfunction()
 
 # The common selection builds only the SDK and shared header probes.
 kvclient_probe(kvclient_headers kv_client.h kv_types.h kvclient/base.h kvclient/view.h
-               kvclient/transport_provider.h kvclient/tasks.h kvclient/wire.h)
+               kvclient/transport_provider.h kvclient/tasks.h kvclient/dispatch.h kvclient/wire.h)
 
 # Check public and private headers separately for each selected module.
 function(kvclient_module name public_header)
@@ -79,7 +79,10 @@ add_library(kvclient_core OBJECT
     src/router/router.cc
     src/view/view_manager.cc
     src/view/view_io.cc
-    src/connection/connection.cc)
+    src/connection/connection.cc
+    src/connection/connection_manager.cc
+    src/scheduler/scheduler.cc
+    src/transport/inflight_nodes.cc)
 target_include_directories(kvclient_core PRIVATE ${kv_common_dirs})
 target_link_libraries(kvclient_core PRIVATE kvclient_common Threads::Threads kv_metrics kv_logging)
 set_target_properties(kvclient_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
