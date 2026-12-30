@@ -61,6 +61,13 @@
                             <option value="int8" data-i18n="hybridDtype.int8">int8 (A2/A3 only)</option>
                         </select>
                     </div>
+                    <div class="form-group hidden" id="linear-kv-dtype-group">
+                        <label class="form-label" for="linear-kv-dtype" data-i18n="label.linearDtype">Ascend KV Cache Format</label>
+                        <select id="linear-kv-dtype" class="form-select">
+                            <option value="auto" data-i18n="linearDtype.auto">BF16 (default)</option>
+                            <option value="c8" data-i18n="linearDtype.c8">Ascend C8 (INT8 / FP8 packed)</option>
+                        </select>
+                    </div>
                 </div>
 
                 <div class="form-grid-2">

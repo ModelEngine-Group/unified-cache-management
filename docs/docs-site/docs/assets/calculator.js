@@ -601,6 +601,8 @@ function updateModelInputsVisibility() {
     setGroupVisible('standard-block-size-group', !!config && !hybrid);
     setGroupVisible('indexer-precision-group', standardDsa);
     setGroupVisible('hybrid-kv-dtype-group', !!(config && (config.is_dsv4 || config.is_dsv41) && platform.isAscend));
+    const showLinearC8 = !!(config && config.is_linear_hybrid && platform.isAscend && (config.is_mla || config.is_qwen4_exp));
+    setGroupVisible('linear-kv-dtype-group', showLinearC8);
     const showV41PageLayout = !!(config && config.is_dsv41 && platform.isAscend);
     setGroupVisible('hybrid-vllm-block-size-group', !!(config && (config.is_dsv4 || showV41PageLayout)));
     setGroupVisible('hybrid-chunk-prefill-group', !!(config && (config.is_linear_hybrid || config.is_dsv4)));
@@ -694,7 +696,10 @@ function updateHybridFormulaReference(modelName) {
         const tp = parseInt(document.getElementById('tp').value) || 1;
         const mtpEl = document.getElementById('hybrid-mtp');
         const mtp = config.mtp_supported && mtpEl ? mtpEl.checked : false;
-        const p = deriveLinearHybridParams(config, tp, platform.isAscend, mtp);
+        const p = deriveLinearHybridParams(config, tp, platform.isAscend, mtp, {
+            kvDtype: getLinearKvDtype(config, platform),
+            isA5: platform.isA5
+        });
         const kernel = Core.resolveLinearHybridKernel(isMLA, platform.isAscend);
         const headerLabel = isGLM
             ? 'MLA + KDA + Indexer hybrid (GLM-5.3-Flash)'
@@ -1199,8 +1204,14 @@ function reachableHashCount(tokens, lbs, sw, alignment) {
 //        page_size is unchanged, so block_data_size grows by one page_size.
 //        fa_blocks / mamba_blocks / num_mamba_groups are unaffected (MTP reuses
 //        the FA group's block ids).
-function deriveLinearHybridParams(config, tp, isAscend, mtp) {
-    return Core.deriveLinearHybridParams(config, tp, isAscend, mtp);
+function getLinearKvDtype(config, platform) {
+    if (!config || !platform || !platform.isAscend || !(config.is_mla || config.is_qwen4_exp)) return 'auto';
+    const el = document.getElementById('linear-kv-dtype');
+    return el ? el.value : 'auto';
+}
+
+function deriveLinearHybridParams(config, tp, isAscend, mtp, options) {
+    return Core.deriveLinearHybridParams(config, tp, isAscend, mtp, options);
 }
 
 // One card when HBM (single-card) and UCM dump totals are identical; otherwise two cards.
@@ -1251,7 +1262,10 @@ function calculateLinearHybrid() {
         return;
     }
 
-    const p = deriveLinearHybridParams(config, tp, isAscend, mtp);
+    const p = deriveLinearHybridParams(config, tp, isAscend, mtp, {
+        kvDtype: getLinearKvDtype(config, platform),
+        isA5: platform.isA5
+    });
 
     // Block counts (0-hit dump scenario)
     // Only full blocks (with hash) are dumped to UCM and persist in HBM.
@@ -1416,7 +1430,10 @@ function calculateLinearMaxTokens() {
         return;
     }
 
-    const p = deriveLinearHybridParams(config, tp, isAscend, mtp);
+    const p = deriveLinearHybridParams(config, tp, isAscend, mtp, {
+        kvDtype: getLinearKvDtype(config, platform),
+        isA5: platform.isA5
+    });
 
     const totalMemoryBytes = gpuMemoryGiB * Math.pow(1024, 3);
     const totalBlocks = Math.floor(totalMemoryBytes / p.blockDataSize);
@@ -2535,7 +2552,7 @@ function initializeEventListeners() {
             if (lastCalcMode === 'maxTokens') scheduleRecalculate(false, 'maxTokens');
         });
     }
-    ['dtype-select', 'indexer-precision', 'hybrid-base-block-size', 'hybrid-kv-dtype', 'dsv4-draft-mode', 'hybrid-mtp'].forEach(function(id) {
+    ['dtype-select', 'indexer-precision', 'hybrid-base-block-size', 'hybrid-kv-dtype', 'linear-kv-dtype', 'dsv4-draft-mode', 'hybrid-mtp'].forEach(function(id) {
         const el = document.getElementById(id);
         if (el) el.addEventListener('change', function() {
             updateModelInputsVisibility();

@@ -371,6 +371,36 @@ test('Qwen4 QSA compressed key lives in independent slots (does not shrink block
     assert.equal(pNoMtp.numTensors, 12);
 });
 
+test('Ascend C8 packed formats match vllm-ascend formulas across DSA, GLM-5.3-Flash, Kimi-K3, MiniMax-M3, and Qwen4', () => {
+    // DSA (GLM-5.2 / GLM-5.3 / DeepSeek-V3.2): 512 + 64*2 + 16 = 656 B/token on Ascend C8.
+    const glm53 = models['zai-org/GLM-5.3'];
+    const glm53C8 = CORE.computeStandardSpec(glm53, { tp: 1, blockSize: 128, dtypeSize: 1, indexerPrecision: 'int8_scale', isAscend: true });
+    assert.equal(glm53C8.mainLayerBytes, 656);
+    assert.equal(glm53C8.indexerBytes, 130);
+
+    // GLM-5.3-Flash (pure NoPE, qk_rope=0): 512 + 0 + 16 = 528 B/token on Ascend C8.
+    const glm53f = models['zai-org/GLM-5.3-Flash'];
+    const glm53fC8 = CORE.deriveLinearHybridParams(glm53f, 1, true, false, { kvDtype: 'c8', isA5: false });
+    assert.equal(glm53fC8.attnTokenPerPageToken, 528);
+
+    // Kimi-K3 (MLA + KDA, qk_rope=64): 512 + 64*2 + 16 = 656 B/token on Ascend C8.
+    const kimi = models['moonshot/Kimi-K3'];
+    const kimiC8 = CORE.deriveLinearHybridParams(kimi, 1, true, false, { kvDtype: 'c8', isA5: false });
+    assert.equal(kimiC8.attnTokenPerPageToken, 656);
+
+    // MiniMax-M3 Ascend INT8 C8: 2*128 + 4 FP32 K scale = 260 B/head.
+    const m3 = models['minimax/MiniMax-M3'];
+    const m3C8 = CORE.computeStandardSpec(m3, { tp: 1, blockSize: 128, dtypeSize: 1, indexerPrecision: 'auto', isAscend: true });
+    assert.equal(m3C8.mainLayerBytes, 4 * 260);
+
+    // Qwen4 QSA Ascend C8: A2/A3 INT8 (2*256 + 4 = 516 B/head), A5 MXFP8 (2*(256+8) = 528 B/head).
+    const qwen4 = models['Qwen/Qwen3.8-Flash-Next'];
+    const q4A2 = CORE.deriveLinearHybridParams(qwen4, 1, true, false, { kvDtype: 'c8', isA5: false });
+    const q4A5 = CORE.deriveLinearHybridParams(qwen4, 1, true, false, { kvDtype: 'c8', isA5: true });
+    assert.equal(q4A2.attnTokenPerPageToken, 2 * 516);
+    assert.equal(q4A5.attnTokenPerPageToken, 2 * 528);
+});
+
 test('V4.1 and MSA interface keys are translated', () => {
     const i18n = require(path.join(DOCS_ROOT, 'docs/assets/kv-calc-i18n.js'));
     assert.equal(i18n.STATIC.en['modelType.msa'], 'MSA');

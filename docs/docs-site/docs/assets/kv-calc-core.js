@@ -90,14 +90,24 @@
             const kvLora = Number(config.kv_lora_rank) || 0;
             const rope = Number(config.qk_rope_head_dim) || 0;
             const indexHeadDim = Number(config.index_head_dim) || 0;
-            mainLayerBytes = (kvLora + rope) * dtypeSize;
+            const isAscendC8 = isAscend && dtypeSize === 1 && kvLora > 0 && kvLora % 128 === 0;
+            if (isAscendC8) {
+                // vllm-ascend get_sfa_qsfa_packed_head_dim: int8/fp8 nope + BF16 rope + fp32 scale per 128 nope dims (656 B for 512+64).
+                const scaleBytes = Math.floor(kvLora / 128) * 4;
+                mainLayerBytes = kvLora + rope * 2 + scaleBytes;
+            } else {
+                mainLayerBytes = (kvLora + rope) * dtypeSize;
+            }
             indexerLayers = Number(config.indexer_full_layers) || numLayers;
             // vLLM-Ascend defaults to unquantized BF16 indexer (scale_dim=0);
             // vLLM CUDA DeepSeek V3.2 defaults to uint8 + fp32 scale (132 B).
             indexerBytes = indexerRowBytes(indexHeadDim, indexerPrecision, isAscend);
             blockDataSize = numLayers * blockSize * mainLayerBytes + indexerLayers * blockSize * indexerBytes;
-            blockFormula = String(numLayers) + ' × ' + String(blockSize) + ' × ((' + String(kvLora) + ' + ' + String(rope) + ') × ' + String(dtypeSize) + ') + ' + String(indexerLayers) + ' × ' + String(blockSize) + ' × ' + String(indexerBytes) + ' = ' + blockDataSize.toLocaleString() + ' B';
-            archLabel = 'DSA (MLA + Lightning Indexer)';
+            const mainExpr = isAscendC8
+                ? '(' + String(kvLora) + ' + ' + String(rope) + '×2 + ' + String(Math.floor(kvLora / 128) * 4) + ' [Ascend C8])'
+                : '((' + String(kvLora) + ' + ' + String(rope) + ') × ' + String(dtypeSize) + ')';
+            blockFormula = String(numLayers) + ' × ' + String(blockSize) + ' × ' + mainExpr + ' + ' + String(indexerLayers) + ' × ' + String(blockSize) + ' × ' + String(indexerBytes) + ' = ' + blockDataSize.toLocaleString() + ' B';
+            archLabel = isAscendC8 ? 'DSA (Ascend C8 Packed + Indexer)' : 'DSA (MLA + Lightning Indexer)';
         } else if (arch.isMLA) {
             rankShared = true;
             const kvLora = Number(config.kv_lora_rank) || 0;
@@ -121,10 +131,16 @@
             indexerBytes = indexerLayers > 0
                 ? indexHeadsPerRank * indexerRowBytes(indexHeadDim, indexerPrecision, true)
                 : 0;
-            mainLayerBytes = 2 * kvHeadsPerRank * hdim * dtypeSize;
+            const isAscendM3C8 = isAscend && dtypeSize === 1;
+            mainLayerBytes = isAscendM3C8
+                ? kvHeadsPerRank * (2 * hdim + 4) // AscendMiniMaxM3Int8CacheSpec: INT8 K/V + 1 FP32 K scale per head
+                : 2 * kvHeadsPerRank * hdim * dtypeSize;
             blockDataSize = numLayers * blockSize * mainLayerBytes + indexerLayers * blockSize * indexerBytes;
-            blockFormula = '2 × ' + String(numLayers) + ' × ' + String(blockSize) + ' × max(1, floor(' + String(kvHeads) + '/' + String(tp) + ')=' + String(kvHeadsPerRank) + ') × ' + String(hdim) + ' × ' + String(dtypeSize) + (indexerLayers > 0 ? ' + ' + String(indexerLayers) + ' × ' + String(blockSize) + ' × ' + (config.index_head_sharded ? 'max(1, floor(' + String(indexNHeads) + '/' + String(tp) + ')=' + String(indexHeadsPerRank) + ') × ' + String(indexerRowBytes(indexHeadDim, indexerPrecision, true)) : String(indexerBytes)) : '') + ' = ' + blockDataSize.toLocaleString() + ' B';
-            archLabel = 'MSA (Sparse Attention)';
+            const msaMainExpr = isAscendM3C8
+                ? String(numLayers) + ' × ' + String(blockSize) + ' × max(1, floor(' + String(kvHeads) + '/' + String(tp) + ')=' + String(kvHeadsPerRank) + ') × (2×' + String(hdim) + '+4 [C8])'
+                : '2 × ' + String(numLayers) + ' × ' + String(blockSize) + ' × max(1, floor(' + String(kvHeads) + '/' + String(tp) + ')=' + String(kvHeadsPerRank) + ') × ' + String(hdim) + ' × ' + String(dtypeSize);
+            blockFormula = msaMainExpr + (indexerLayers > 0 ? ' + ' + String(indexerLayers) + ' × ' + String(blockSize) + ' × ' + (config.index_head_sharded ? 'max(1, floor(' + String(indexNHeads) + '/' + String(tp) + ')=' + String(indexHeadsPerRank) + ') × ' + String(indexerRowBytes(indexHeadDim, indexerPrecision, true)) : String(indexerBytes)) : '') + ' = ' + blockDataSize.toLocaleString() + ' B';
+            archLabel = isAscendM3C8 ? 'MSA (Ascend C8 + Sparse Indexer)' : 'MSA (Sparse Attention)';
         } else {
             rankShared = false;
             kvHeadsPerRank = Math.max(1, Math.floor(kvHeads / tp));
@@ -490,7 +506,11 @@
         return result;
     }
 
-    function deriveLinearHybridParams(config, tp, isAscend, mtp) {
+    function deriveLinearHybridParams(config, tp, isAscend, mtp, options) {
+        const opts = options || {};
+        const kvDtype = opts.kvDtype || 'auto';
+        const isA5 = !!opts.isA5;
+        const useAscendC8 = !!(isAscend && kvDtype === 'c8');
         const dtypeSizes = { 'float32': 4, 'float16': 2, 'bfloat16': 2, 'int8': 1 };
         const modelDtype = config.dtype || 'bfloat16';
         const modelDtypeSize = dtypeSizes[modelDtype] || 2;
@@ -523,15 +543,38 @@
         if (isMLA) {
             const kvLora = config.kv_lora_rank;
             const qkRope = config.qk_rope_head_dim;
-            attnTokenPerPageToken = (kvLora + qkRope) * 1 * modelDtypeSize;
-            faArchLabel = 'MLA (latent, rank-shared)';
-            faPerTokenFormula = '(' + kvLora + ' + ' + qkRope + ') × 1 × ' + modelDtypeSize + ' = ' + attnTokenPerPageToken + ' B/token';
+            if (useAscendC8 && kvLora > 0 && kvLora % 128 === 0) {
+                // vllm-ascend get_sfa_qsfa_packed_head_dim: 528 B (GLM-5.3-Flash, rope=0) or 656 B (Kimi-K3, rope=64).
+                const scaleBytes = Math.floor(kvLora / 128) * 4;
+                attnTokenPerPageToken = kvLora + qkRope * 2 + scaleBytes;
+                faArchLabel = 'MLA (Ascend C8 packed, rank-shared)';
+                faPerTokenFormula = kvLora + ' + ' + qkRope + '×2 + ' + scaleBytes + ' [C8] = ' + attnTokenPerPageToken + ' B/token';
+            } else {
+                attnTokenPerPageToken = (kvLora + qkRope) * 1 * modelDtypeSize;
+                faArchLabel = 'MLA (latent, rank-shared)';
+                faPerTokenFormula = '(' + kvLora + ' + ' + qkRope + ') × 1 × ' + modelDtypeSize + ' = ' + attnTokenPerPageToken + ' B/token';
+            }
         } else {
             const headDim = config.head_dim;
             const kvHeadsPerRank = Math.max(1, Math.floor(config.num_key_value_heads / safeTp));
-            attnTokenPerPageToken = 2 * headDim * kvHeadsPerRank * modelDtypeSize;
-            faArchLabel = 'GQA (K+V, head-sharded)';
-            faPerTokenFormula = '2 × ' + headDim + ' × max(1, ⌊' + config.num_key_value_heads + '/' + safeTp + '⌋) × ' + modelDtypeSize + ' = ' + attnTokenPerPageToken + ' B/token';
+            if (useAscendC8 && config.is_qwen4_exp) {
+                if (isA5) {
+                    // QSAMXFP8Spec (A5): 2 * kv_heads * (head_dim + head_dim / 32)
+                    const slotPerHead = headDim + Math.floor(headDim / 32);
+                    attnTokenPerPageToken = 2 * kvHeadsPerRank * slotPerHead;
+                    faArchLabel = 'GQA (Ascend A5 MXFP8 C8, head-sharded)';
+                    faPerTokenFormula = '2 × max(1, ⌊' + config.num_key_value_heads + '/' + safeTp + '⌋) × (' + headDim + '+' + Math.floor(headDim / 32) + ') [MXFP8 C8] = ' + attnTokenPerPageToken + ' B/token';
+                } else {
+                    // QSAInt8C8Spec (A2/A3): kv_heads * (2 * head_dim + 4 FP32 K scale)
+                    attnTokenPerPageToken = kvHeadsPerRank * (2 * headDim + 4);
+                    faArchLabel = 'GQA (Ascend A2/A3 INT8 C8, head-sharded)';
+                    faPerTokenFormula = 'max(1, ⌊' + config.num_key_value_heads + '/' + safeTp + '⌋) × (2×' + headDim + '+4 [INT8 C8]) = ' + attnTokenPerPageToken + ' B/token';
+                }
+            } else {
+                attnTokenPerPageToken = 2 * headDim * kvHeadsPerRank * modelDtypeSize;
+                faArchLabel = 'GQA (K+V, head-sharded)';
+                faPerTokenFormula = '2 × ' + headDim + ' × max(1, ⌊' + config.num_key_value_heads + '/' + safeTp + '⌋) × ' + modelDtypeSize + ' = ' + attnTokenPerPageToken + ' B/token';
+            }
         }
 
         const KERNEL = resolveLinearHybridKernel(isMLA, isAscend);
@@ -580,7 +623,7 @@
         }
 
         return {
-            isMLA: isMLA, mtp: !!mtp, modelDtype: modelDtype, modelDtypeSize: modelDtypeSize,
+            isMLA: isMLA, mtp: !!mtp, useAscendC8: useAscendC8, modelDtype: modelDtype, modelDtypeSize: modelDtypeSize,
             ssmDtype: ssmDtype, ssmDtypeSize: ssmDtypeSize,
             numFull: numFull, numLinear: numLinear, numTensors: numTensors, numMambaGroups: numMambaGroups,
             linKeyHeads: linKeyHeads, linValueHeads: linValueHeads, linKeyDim: linKeyDim, linValueDim: linValueDim,
