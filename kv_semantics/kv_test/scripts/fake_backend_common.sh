@@ -80,6 +80,7 @@ write_fake_backend_config() {
     {
         echo "client.client_id=kv-test-fake-backend-script"
         echo "wait_timeout_ms=5000"
+        echo "client.namespace_value_sizes=tenant-a:4096,tenant-b:8192"
         echo
         echo "fake_backend.path=${store_path}"
         echo "fake_backend.latency_us=1000"
@@ -180,7 +181,7 @@ assert_dir_has_bins() {
         return 1
     fi
 
-    if ! find "${dir}" -maxdepth 1 -type f -name '*.bin' | grep -q .; then
+    if ! find "${dir}" -mindepth 2 -maxdepth 2 -type f -name '*.bin' | grep -q .; then
         print_error "directory has no .bin files: ${dir}"
         return 1
     fi

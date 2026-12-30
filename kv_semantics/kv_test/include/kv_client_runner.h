@@ -34,6 +34,7 @@ public:
 
 private:
     std::unique_ptr<kv::KvClient> client_;
+    std::string kvns_;
 };
 
 }  // namespace kv::bench

@@ -30,6 +30,7 @@
 #include "key_resolver.h"
 #include "kv_types.h"
 #include "model_spec.h"
+#include "parser_common.h"
 namespace kv {
 namespace {
 

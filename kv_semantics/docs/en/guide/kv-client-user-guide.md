@@ -56,6 +56,7 @@ Save the following as `build/kv-local.conf`. It configures one simulated node wi
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 client.client_id=local-demo
 wait_timeout_ms=5000
+client.namespace_value_sizes=kv_test:4096
 client.hash_table.type=RING_HASH
 client.asu_shared_provider=0
 transport.asu_ids=1
@@ -277,7 +278,7 @@ Client and connection parameters do not reload after initialization. View files 
 | Field | Default | Description |
 | --- | --- | --- |
 | `client.client_id` | Empty | Client identifier |
-| `client.namespace_value_sizes` | Empty | Comma-separated `resolved_namespace:positive_bytes`; duplicate names and invalid sizes are rejected; optional Query size metadata |
+| `client.namespace_value_sizes` | Empty | Comma-separated `resolved_namespace:positive_bytes`; duplicate names and invalid sizes are rejected; optional Query size metadata. File-backed FAKE uses these sizes to detect complete writes. |
 | `client.max_inflight_tasks` | 1024 | Client submission queue capacity |
 | `wait_timeout_ms` | 100 ms | Default task wait and transport timeout; also used for remaining tasks at shutdown |
 | `client.use_batch_io_for_single_key` | true | Batch protocol even for one Load/Store entry |
@@ -378,7 +379,7 @@ model I/O support.
 
 | Field | Default or purpose |
 | --- | --- |
-| `fake_backend.path` | Default `./kv-test-fake-backend-store`, separated by ASU ID |
+| `fake_backend.path` | Default `./kv-test-fake-backend-store`, with files under `asu-<nodeId>/ns-<gnsid>/` |
 | `fake_backend.latency_us` | Default 1000 microseconds |
 | `fake_backend.worker_threads` | Default 4; positive |
 | `fake_backend.complete_immediately` | Default false; true skips file I/O and treats reads and queries as misses |

@@ -29,6 +29,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <utility>
+#define XXH_INLINE_ALL
+#include "../third_party/xxhash/xxhash.h"
 
 namespace kv {
 namespace {
@@ -90,6 +92,29 @@ std::vector<std::string> SplitConfigValue(const std::string& value, char delimit
         if (!part.empty()) { parts.emplace_back(std::move(part)); }
     }
     return parts;
+}
+
+std::uint32_t HashNamespace(std::string_view kvns)
+{
+    return XXH32(kvns.data(), kvns.size(), HASH_SEED_VALUE);
+}
+
+Status ParseNamespaceValueSizes(const std::string& value,
+                                std::unordered_map<std::string, std::size_t>& sizes)
+{
+    for (const auto& entry : SplitConfigValue(value, ',')) {
+        const auto pos = entry.rfind(':');
+        const auto name = TrimConfigValue(entry.substr(0, pos));
+        std::size_t bytes;
+        if (pos == std::string::npos || name.empty() ||
+            !TryParseDecimalInteger(TrimConfigValue(entry.substr(pos + 1)), bytes) || bytes == 0) {
+            return Status::Error(StatusCode::INVALID_ARGUMENT, "invalid namespace size: " + entry);
+        }
+        if (!sizes.emplace(name, bytes).second) {
+            return Status::Error(StatusCode::INVALID_ARGUMENT, "duplicate namespace: " + name);
+        }
+    }
+    return Status::OK();
 }
 
 std::uint64_t ParseConfigUint64(const std::string& value)
