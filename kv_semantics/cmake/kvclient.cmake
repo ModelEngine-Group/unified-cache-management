@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 set(KVCLIENT_MODULE "all" CACHE STRING "Module to check or all")
-set(modules common view router connection)
+set(modules common view router scheduler connection)
 if(NOT KVCLIENT_MODULE STREQUAL "all" AND NOT KVCLIENT_MODULE IN_LIST modules)
     message(FATAL_ERROR "Unknown KVCLIENT_MODULE: ${KVCLIENT_MODULE}")
 endif()
@@ -34,7 +34,7 @@ endfunction()
 
 # The common selection builds only the SDK and shared header probes.
 kvclient_probe(kvclient_headers kv_client.h kv_types.h kvclient/base.h kvclient/view.h
-               kvclient/transport_provider.h kvclient/wire.h)
+               kvclient/transport_provider.h kvclient/tasks.h kvclient/wire.h)
 
 # Check public and private headers separately for each selected module.
 function(kvclient_module name public_header)
@@ -52,6 +52,7 @@ endfunction()
 
 kvclient_module(view view_manager.h view/view_manager_impl.h)
 kvclient_module(router router.h router/router_impl.h)
+kvclient_module(scheduler scheduler.h scheduler/scheduler_impl.h)
 kvclient_module(connection connection_manager.h connection/connection_manager_impl.h)
 
 set(kv_layout_sources src/common/layout/kv_offset_map.cc src/common/layout/model_layout.cc
