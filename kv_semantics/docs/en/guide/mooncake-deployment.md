@@ -195,6 +195,7 @@ EOF
 
 cat > "$SDK_CONFIG" <<EOF
 client.client_id=mooncake-fake
+client.namespace_value_sizes=tenant-a:4096,tenant-b:8192
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
 view.config_path=$RUN_DIR/kv_client_view.conf
@@ -222,8 +223,8 @@ EOF
 | `transport.provider_type` | Selects the transport provider enabled at build time (`FAKE`, `AICPU`, or `AIV`). |
 | `view.config_path`, `transport.asu_ids`, `asu_info.<id>` | Configures ASU membership and endpoints; node IDs must match between the client and view files. The `FAKE` example uses ID `1` and a placeholder TCP endpoint to construct its view, while Mooncake's own configuration still governs Mooncake's transport protocol. |
 | `transport.device_id` | Local ACL logical device ID (providers such as `AICPU` and `FAKE` prefer the device already bound to the calling thread and fall back to this value when unbound). On multi-NPU nodes, bind each worker to its local NPU before initializing its Mooncake client. |
-| `transport.fake_backend.*` | Used only by the `FAKE` provider (fields must carry the `transport.` prefix when loaded directly by the SDK). With `complete_immediately=false`, `FAKE` reads and writes files under `path` as `asu-<gnsid>/<key-hash>.bin`, where `<gnsid>` is the decimal `XXH32` hash of the resolved namespace, `latency_us` is the simulated delay in microseconds, and `worker_threads` is the background file I/O thread count. Setting `true` skips file I/O and reports misses for all lookups. |
-| `client.namespace_value_sizes` | Optional fixed object byte sizes (`namespace:bytes`, comma-separated) for single-object reads that automatically allocate destination buffers. Standard inference engine KV cache transfers supply target lengths and do not need this setting. |
+| `transport.fake_backend.*` | Used only by the `FAKE` provider (fields must carry the `transport.` prefix when loaded directly by the SDK). With `complete_immediately=false`, `FAKE` reads and writes files under `path` as `asu-<nodeId>/ns-<gnsid>/<key-hash>.bin`, where `<gnsid>` is the decimal `XXH32` hash of the resolved namespace, `latency_us` is the simulated delay in microseconds, and `worker_threads` is the background file I/O thread count. Setting `true` skips file I/O and reports misses for all lookups. |
+| `client.namespace_value_sizes` | Fixed object byte sizes (`namespace:bytes`, comma-separated) for single-object reads that automatically allocate destination buffers. Standard inference engine KV cache transfers supply target lengths and do not need this setting. File-backed FAKE uses these sizes to detect complete writes. |
 
 For **SGLang**, change `inference.engine` to `sglang` in `$SDK_CONFIG`. Some SGLang versions write and read back a 4096-byte warmup object during startup; if the Mooncake memory pool is disabled (for example, `global_segment_size=0`), also configure the fixed size for the tenant's default namespace (`default` for the default tenant, or substitute `tenant_id` from the Mooncake configuration):
 
@@ -284,5 +285,5 @@ fi
    Initialized external store: .../libkvclient_mooncake_plugin.so
    ```
 2. **Verify KV cache offload and retrieval.**
-   - Send an inference request that triggers KV cache writes. When using the `FAKE` example from Chapter 4, run `find "$FAKE_STORE_DIR" -type f -name '*.bin'` to confirm that cached object files (`<16-digit-hex-hash>.bin`) are created under `asu-<gnsid>/`.
+   - Send an inference request that triggers KV cache writes. When using the `FAKE` example from Chapter 4, run `find "$FAKE_STORE_DIR" -type f -name '*.bin'` to confirm that cached object files (`<16-digit-hex-hash>.bin`) are created under `asu-<nodeId>/ns-<gnsid>/`.
    - With `global_segment_size=0`, send another request sharing the same prefix and confirm that the engine records an external cache load, produces valid outputs, and logs no `KVClient load`, `KVClient store`, or `KVClient entry failed` warnings.

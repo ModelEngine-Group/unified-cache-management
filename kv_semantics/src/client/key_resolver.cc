@@ -23,10 +23,9 @@
  * */
 #include "key_resolver.h"
 #include <charconv>
+#include "parser_common.h"
 #define XXH_INLINE_ALL
 #include "xxhash.h"
-
-#define HASH_SEED_VALUE (5381)
 
 namespace kv {
 
@@ -40,11 +39,6 @@ std::string FormatNamespaceName(std::string_view baseKvns, std::string_view comp
     }
     if (ppRank) { kvns += "_pp" + std::to_string(*ppRank); }
     return kvns;
-}
-
-std::uint32_t HashNamespace(std::string_view kvns)
-{
-    return XXH32(kvns.data(), kvns.size(), HASH_SEED_VALUE);
 }
 
 Status NamespaceRemapper::RemapGnsidAndOffset(ResolvedKVBuffer& entry) const

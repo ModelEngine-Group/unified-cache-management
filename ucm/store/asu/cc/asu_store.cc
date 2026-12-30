@@ -232,6 +232,9 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     transportConfig.providerType = config.transProviderType;
 
     if (!config.localIp.empty()) { transportConfig.attrs["localIp"] = config.localIp; }
+    if (!config.namespaceValueSizes.empty()) {
+        transportConfig.attrs["namespace_value_sizes"] = config.namespaceValueSizes;
+    }
     transportConfig.attrs["sc"] = config.sc ? "true" : "false";
 
     if (config.transProviderType == kv::TransProviderType::AICPU) {
@@ -610,6 +613,7 @@ private:
         inConfig.Get("asu_config_path", config.configPath);
         inConfig.Get("asu_client_id", config.clientId);
         inConfig.Get("unique_id", config.uniqueId);
+        inConfig.Get("namespace_value_sizes", config.namespaceValueSizes);
         inConfig.Get("asu_view_service_addrs", config.viewServiceAddrs);
         inConfig.GetNumbers("asu_ids", config.asuIds);
         inConfig.Get("asu_ips", config.asuIps);

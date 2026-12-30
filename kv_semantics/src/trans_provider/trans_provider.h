@@ -41,6 +41,7 @@ public:
         void* sendBuffer;
         void* flagBuffer;
         uint64_t len;
+        NodeId nodeId;
     };
 
     virtual std::vector<Status> Send(const std::vector<SendIoBatch>& ioBatches,

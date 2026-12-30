@@ -56,6 +56,7 @@ KVClient 通过 Provider 适配不同的通信后端。`FAKE` 使用本地文件
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 client.client_id=local-demo
 wait_timeout_ms=5000
+client.namespace_value_sizes=kv_test:4096
 client.hash_table.type=RING_HASH
 client.asu_shared_provider=0
 transport.asu_ids=1
@@ -271,7 +272,7 @@ return status.ok() ? cleanupStatus : status;
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `client.client_id` | 空 | 客户端标识 |
-| `client.namespace_value_sizes` | 空 | 逗号分隔的 `解析后namespace:正整数字节数`；重复名称或无效长度报错，提供可选 Query 长度元数据 |
+| `client.namespace_value_sizes` | 空 | 逗号分隔的 `解析后namespace:正整数字节数`；重复名称或无效长度报错，提供可选 Query 长度元数据。文件模式 FAKE 使用该配置判断写入是否完整。 |
 | `client.max_inflight_tasks` | 1024 | Client 提交队列容量 |
 | `wait_timeout_ms` | 100 ms | 默认任务等待和传输超时；关闭时等待剩余任务也使用此值 |
 | `client.use_batch_io_for_single_key` | true | 单条 Load/Store 仍走 batch 协议 |
@@ -360,7 +361,7 @@ asu_info.2=protocol=TCP,local.comm_id=10.0.0.12,port=19001
 
 | 字段 | 默认值或用途 |
 | --- | --- |
-| `fake_backend.path` | 默认 `./kv-test-fake-backend-store`，按 ASU ID 分目录 |
+| `fake_backend.path` | 默认 `./kv-test-fake-backend-store`，按 `asu-<nodeId>/ns-<gnsid>/` 分目录 |
 | `fake_backend.latency_us` | 默认 1000，模拟延迟，单位微秒 |
 | `fake_backend.worker_threads` | 默认 4，必须大于 0 |
 | `fake_backend.complete_immediately` | 默认 false；true 跳过文件 IO，读取和查询按 miss 处理 |

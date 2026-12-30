@@ -26,7 +26,6 @@ void PatchFakeBackendTransportConfig(kv::TransportConfig& config,
     config.providerType = kv::TransProviderType::FAKE;
     config.attrs.try_emplace("kernel_count", "1");
     config.attrs.try_emplace("quiet_count", "1");
-    config.attrs["kv_ns_id"] = std::to_string(config.nodeId);
     config.attrs.try_emplace("dtype", "0");
     config.attrs.try_emplace("dspec", "0");
     config.attrs.try_emplace("lr", "false");
