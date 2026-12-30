@@ -1,10 +1,54 @@
 {% extends "main.html" %}
 
 {% block content %}
-  {{ super() }}
-  <div style="margin: 20px 0;">
+  <style>
+    .ucm-kv-calculator-embed { margin: 1rem 0 0.5rem; }
+    .ucm-kv-calculator-frame {
+      width: 100%;
+      min-height: 520px;
+      border: 0;
+      display: block;
+      color-scheme: normal;
+    }
+    .ucm-calculator-notes {
+      margin-top: 1.5rem;
+      padding-top: 0.5rem;
+      border-top: 1px solid rgba(128, 128, 128, 0.2);
+    }
+    .ucm-calculator-notes > h1 {
+      display: none;
+    }
+  </style>
+  <h1>{{ page.title }}</h1>
+  <div class="ucm-kv-calculator-embed">
     <iframe src="{{ 'assets/kv_cache_calculator.html' | url }}"
-            style="width: 100%; height: 1200px; border: none;"
-            title="{{ page.title }}"></iframe>
+            class="ucm-kv-calculator-frame"
+            title="{{ page.title }}"
+            loading="eager"></iframe>
   </div>
+  <div class="ucm-calculator-notes">
+    {{ super() }}
+  </div>
+  <script>
+    (function () {
+      const iframe = document.querySelector('.ucm-kv-calculator-frame');
+      if (!iframe) return;
+      function setHeight(height) {
+        if (!Number.isFinite(height) || height <= 0) return;
+        iframe.style.height = Math.max(420, Math.ceil(height)) + 'px';
+      }
+      window.addEventListener('message', function (event) {
+        if (event.source !== iframe.contentWindow) return;
+        const data = event.data;
+        if (data && data.type === 'ucm-kv-calculator-height') setHeight(data.height);
+      });
+      iframe.addEventListener('load', function () {
+        try {
+          setHeight(iframe.contentDocument.documentElement.scrollHeight);
+        } catch (error) {
+          /* The child also posts its height after load. */
+        }
+      });
+    })();
+  </script>
 {% endblock %}
