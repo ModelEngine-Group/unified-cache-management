@@ -1,6 +1,6 @@
 # Design documents
 
-In-depth design records for implemented features: data structures, algorithms, failure semantics, and evolution plans. These pages explain why the feature is built the way it is; for usage and verification, see [Features](../features/index.md).
+In-depth design records for implemented features: data structures, algorithms, failure semantics, and evolution plans. These pages explain why the feature is built the way it is; for usage and verification, see [Features](../../user-guide/features/index.md).
 
 | Document | Covers |
 | --- | --- |

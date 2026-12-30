@@ -1,0 +1,671 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# Base: 3d99dbda991a969b5cced92dc2d02b54e27b63b7
+
+diff --git a/ucm/integration/vllm/hla_asu_connector.py b/ucm/integration/vllm/hla_asu_connector.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..55d5a98cfd9015fab7f54b12390f7ab173c1b8a6
+--- /dev/null
++++ b/ucm/integration/vllm/hla_asu_connector.py
+@@ -0,0 +1,344 @@
++# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
++"""Opt-in personal-branch GLM/ASU compact format. StoreV1 is unchanged."""
++
++import copy
++import math
++
++from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
++from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
++
++from ucm.integration.vllm.hla_asu_layout import (
++    CompactGroup,
++    CompactLayout,
++    CompactStoreRouter,
++)
++from ucm.integration.vllm.hla_connector import (
++    UCMHybridLinearAttentionConnector,
++    participates_in_prefix_caching,
++)
++from ucm.logger import init_logger
++from ucm.store.factory_v1 import UcmConnectorFactoryV1
++
++logger = init_logger(__name__)
++
++
++class _QueryView:
++    """Keep canonical group keys in rank consistency while querying wire keys."""
++
++    def __init__(self, layout, store, gids):
++        self.layout, self.store, self.gids = layout, store, gids
++
++    def lookup(self, keys):
++        gids = self.gids * len(keys) if len(self.gids) == 1 else self.gids
++        if len(gids) != len(keys):
++            raise ValueError("Compact ASU state lookup group count mismatch.")
++        expanded = [self.layout.keys(key, gid) for key, gid in zip(keys, gids)]
++        flags = self.store.lookup([key for group in expanded for key in group])
++        if len(flags) != sum(map(len, expanded)):
++            raise RuntimeError("Compact ASU returned an incomplete lookup result.")
++        result, offset = [], 0
++        for group in expanded:
++            result.append(all(flags[offset : offset + len(group)]))
++            offset += len(group)
++        return result
++
++    def lookup_on_prefix(self, keys):
++        flags = self.lookup(keys)
++        return next((i - 1 for i, hit in enumerate(flags) if not hit), len(flags) - 1)
++
++
++class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
++    _requires_worker_handshake = True
++
++    @staticmethod
++    def _consistency_manager_enabled(launch_config, is_mla):
++        # A checkpoint is reusable only after all rank-local layer writes succeed.
++        return True
++
++    def __init__(self, vllm_config, role, kv_cache_config):
++        parallel = vllm_config.parallel_config
++        if (
++            parallel.pipeline_parallel_size != 1
++            or getattr(parallel, "prefill_context_parallel_size", 1) != 1
++            or getattr(parallel, "decode_context_parallel_size", 1) != 1
++        ):
++            raise ValueError("hla_asu_compact does not support PP, PCP or DCP.")
++        self._defer_scheduler_store = True
++        self._compact_stores = {}
++        super().__init__(vllm_config, role, kv_cache_config)
++        self._trace_context = (
++            f"role={role} tp_rank={self.tp_rank} device={self.device_id}"
++        )
++        model_type = getattr(vllm_config.model_config.hf_text_config, "model_type", "")
++        if model_type not in ("glm5_next", "glm5_next_text"):
++            raise ValueError("hla_asu_compact supports only GLM-5.3-Flash.")
++        if self.launch_config.get("use_layerwise", True):
++            raise ValueError("hla_asu_compact requires use_layerwise: false.")
++        if len(self.connector_configs) != 1:
++            raise ValueError("hla_asu_compact requires exactly one connector config.")
++        base = self.connector_configs[0]
++        config = base["ucm_connector_config"]
++        if (
++            base["ucm_connector_name"] != "UcmPipelineStore"
++            or config.get("store_pipeline") != "ASU"
++        ):
++            raise ValueError("hla_asu_compact requires the direct ASU pipeline.")
++        if config.get("asu_config_path"):
++            raise ValueError(
++                "Configure compact ASU via inline settings, not asu_config_path."
++            )
++        namespaces = config.get("kv_ns_ids")
++        if (
++            not isinstance(namespaces, dict)
++            or set(namespaces) != {"attention", "state"}
++            or any(not isinstance(ns, str) or not ns for ns in namespaces.values())
++            or namespaces["attention"] == namespaces["state"]
++        ):
++            raise ValueError(
++                "kv_ns_ids must map attention and state to distinct nonempty strings."
++            )
++        # Ascend can rewrite attention specs on workers (e.g. FP8 pages).
++        # The scheduler's pre-rewrite spec is not the persistent wire format.
++        if role == KVConnectorRole.SCHEDULER:
++            return
++        self.compact_layout = self._make_compact_layout(kv_cache_config)
++
++    def get_handshake_metadata(self):
++        layout = self.compact_layout
++        return {
++            "hla_asu_compact": {
++                "format": layout.format_id.hex(),
++                "groups": {
++                    gid: (group.kind, group.names, group.sizes)
++                    for gid, group in layout.groups.items()
++                },
++            }
++        }
++
++    def set_xfer_handshake_metadata_pp_aware(self, metadata):
++        payloads = [value["hla_asu_compact"] for value in metadata.values()]
++        if not payloads or any(payload != payloads[0] for payload in payloads):
++            raise ValueError("Compact ASU requires identical worker wire formats.")
++        payload = payloads[0]
++        if self.store is not None:
++            if self.compact_layout.format_id.hex() != payload["format"]:
++                raise ValueError("Compact ASU worker wire format changed after setup.")
++            return
++        self.compact_layout = CompactLayout(
++            {
++                gid: CompactGroup(kind, names, sizes)
++                for gid, (kind, names, sizes) in payload["groups"].items()
++            }
++        )
++        self.compact_layout.format_id = bytes.fromhex(payload["format"])
++        self.store = self._create_store(None)
++
++    @staticmethod
++    def _make_compact_layout(cache_config):
++        groups, signatures, state_formats = {}, [], set()
++        for gid, group in enumerate(cache_config.kv_cache_groups):
++            spec = group.kv_cache_spec
++            if not participates_in_prefix_caching(spec):
++                continue
++            if getattr(group, "is_eagle_group", False):
++                raise ValueError(
++                    "Independent draft cache groups are not supported by compact ASU."
++                )
++            by_name = (
++                spec.kv_cache_specs
++                if isinstance(spec, UniformTypeKVCacheSpecs)
++                else None
++            )
++            names = tuple(sorted(group.layer_names))
++            sizes, kinds = [], set()
++            for name in names:
++                layer = by_name[name] if by_name is not None else spec
++                if isinstance(layer, MambaSpec):
++                    if layer.mamba_cache_mode != "align":
++                        raise ValueError("Compact ASU requires align-mode KDA states.")
++                    kinds.add("state")
++                    sizes.append(
++                        tuple(
++                            math.prod(shape) * dtype.itemsize
++                            for shape, dtype in zip(layer.shapes, layer.dtypes)
++                        )
++                    )
++                    signatures.append(
++                        (name, str(layer.shapes), tuple(map(str, layer.dtypes)))
++                    )
++                    state_formats.add(
++                        (
++                            tuple(tuple(shape) for shape in layer.shapes),
++                            tuple(map(str, layer.dtypes)),
++                        )
++                    )
++                else:
++                    kinds.add("attention")
++                    # Preserve each Attention page's format, including in-page scales.
++                    sizes.append((int(layer.page_size_bytes),))
++                    signatures.append(
++                        (
++                            name,
++                            type(layer).__name__,
++                            getattr(layer, "block_size", None),
++                            str(getattr(layer, "dtype", None)),
++                            getattr(layer, "head_size", None),
++                            getattr(layer, "num_kv_heads", None),
++                            getattr(layer, "scale_dim", None),
++                            str(getattr(layer, "scale_dtype", None)),
++                        )
++                    )
++            if len(kinds) != 1:
++                raise ValueError(
++                    "Compact ASU cannot mix attention and KDA in one group."
++                )
++            groups[gid] = CompactGroup(kinds.pop(), names, tuple(sizes))
++        if len(state_formats) != 1:
++            raise ValueError("Compact ASU requires identical KDA shapes and dtypes.")
++        return CompactLayout(groups, signatures)
++
++    def _create_store(self, kv_cache_layout, cpu_affinity_cores=None, **kwargs):
++        layout = self.compact_layout
++        stores = {}
++        base = self.connector_configs[0]
++        for kind in ("attention", "state"):
++            config = copy.deepcopy(base["ucm_connector_config"])
++            # ASU selects kv_ns_ids by the final suffix. Client settings, including
++            # the fake backend path, must agree across both Stores in this process.
++            config["unique_id"] = f"{self.unique_id}_hla_asu_compact_v1_{kind}"
++            config["device_id"] = (
++                self.device_id if self._role == KVConnectorRole.WORKER else -1
++            )
++            config.pop("tensor_size", None)
++            config["tensor_layout"] = "hma"
++            config["tensor_size_list"] = list(layout.sizes[kind])
++            config["shard_size"] = config["block_size"] = sum(layout.sizes[kind])
++            config["posix_gc_enable"] = False
++            if cpu_affinity_cores:
++                config["cpu_affinity_cores"] = list(cpu_affinity_cores)
++            if self._role == KVConnectorRole.WORKER:
++                regions = {}
++                for cache in self.kv_caches.values():
++                    for tensor in kv_cache_layout._iter_kv_tensors(cache):
++                        storage = tensor.untyped_storage()
++                        regions[int(storage.data_ptr())] = int(storage.nbytes())
++                config["gpu_kv_buffer_addrs"] = list(regions)
++                config["gpu_kv_buffer_sizes"] = list(regions.values())
++            else:
++                config.pop("gpu_kv_buffer_addrs", None)
++                config.pop("gpu_kv_buffer_sizes", None)
++            try:
++                stores[kind] = UcmConnectorFactoryV1.create_connector(
++                    base["ucm_connector_name"],
++                    config,
++                    base.get("ucm_connector_module_path"),
++                )
++            except Exception:
++                logger.exception(
++                    "[HLA_ASU] store.create.failed %s kind=%s nsid=%s",
++                    self._trace_context,
++                    kind,
++                    config["kv_ns_ids"][kind],
++                )
++                raise
++        self._compact_stores = stores
++        return CompactStoreRouter(layout, stores, self._trace_context)
++
++    def register_kv_caches(self, kv_caches):
++        super().register_kv_caches(kv_caches)
++        self.compact_layout.bind_memory(self.kv_caches, self.kv_cache_layout)
++        for gid, group in self.compact_layout.groups.items():
++            self.kv_cache_layout.direct_group_bytes[gid] = (
++                sum(self.compact_layout.sizes["attention"])
++                if group.kind == "attention"
++                else len(group.names) * sum(self.compact_layout.sizes["state"])
++            )
++
++    def _get_stores(self):
++        # Health reporting and lookup bypass operate on the underlying pipelines.
++        return list(self._compact_stores.values())
++
++    def _query_views(self):
++        manager = self.group_manager
++        attn_gid = manager.full_attn_groups[0].group_id
++        attn = _QueryView(
++            self.compact_layout, self._compact_stores["attention"], [attn_gid]
++        )
++        state = _QueryView(
++            self.compact_layout,
++            self._compact_stores["state"],
++            [group.group_id for group in manager.state_groups],
++        )
++        return attn, state
++
++    def _lookup_all_stages(self, num_computed_tokens, group_block_ids, request_id):
++        attn, state = self._query_views()
++        return self.group_manager.lookup_external_hit_tokens(
++            num_computed_tokens,
++            group_block_ids,
++            lambda keys: self._rank_consistency.lookup_on_prefix(attn, keys),
++            lambda keys: self._rank_consistency.lookup_all(state, keys),
++        )
++
++    def _lookup_all_stages_for_partial_block(
++        self,
++        request,
++        num_computed_tokens,
++        base_external_tokens,
++        recompute_tokens,
++        group_block_ids,
++    ):
++        attn, state = self._query_views()
++
++        def lookup_all(keys):
++            # Non-PP HLA probes one Attention key followed by one key per state
++            # group. Keep canonical keys for rank consistency in both lookups.
++            if len(keys) != 1 + len(state.gids):
++                raise ValueError("Unexpected compact ASU partial lookup group count.")
++            hits = self._rank_consistency.lookup_all(attn, keys[:1])
++            if not hits[0]:
++                return [False] * len(keys)
++            return hits + self._rank_consistency.lookup_all(state, keys[1:])
++
++        return self.group_manager.lookup_external_partial_hit(
++            request,
++            num_computed_tokens,
++            base_external_tokens,
++            group_block_ids,
++            lookup_all,
++            recompute_tokens=recompute_tokens,
++        )
++
++    def _prepare_load_plan(self, metadata):
++        super()._prepare_load_plan(metadata)
++        self.store.routes.clear()
++        for request_id, _, keys, blocks, groups in self.request_data:
++            self.store.bind(
++                keys,
++                blocks,
++                groups,
++                self.kv_cache_layout.extract_block_addrs(blocks, groups),
++            )
++
++    def _ensure_dump_plan(self):
++        new = self._dump_plan is None
++        plan = super()._ensure_dump_plan()
++        if new:
++            self.store.routes.clear()
++            self.store.bind(
++                plan[0],
++                plan[1],
++                plan[2],
++                self.kv_cache_layout.extract_block_addrs(plan[1], plan[2]),
++            )
++        return plan
++
++    def _prefetch_direct_hit_key_hotness(self, *args):
++        # Direct AsuStore::Prefetch is a no-op; do not route opaque group keys.
++        pass
++
++    def shutdown(self):
++        # Parent drains asynchronous IO before its source buffers can be released.
++        super().shutdown()
++        self.store = None
++        self._compact_stores.clear()
+diff --git a/ucm/integration/vllm/hla_asu_layout.py b/ucm/integration/vllm/hla_asu_layout.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4633bd2cf8c3879069b3a048abe23320d38b8319
+--- /dev/null
++++ b/ucm/integration/vllm/hla_asu_layout.py
+@@ -0,0 +1,243 @@
++# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
++"""Private ASU format: attention pages per group, recurrent states per layer."""
++
++import hashlib
++import json
++import logging
++import math
++from dataclasses import dataclass, field
++
++import numpy as np
++
++logger = logging.getLogger(__name__)
++
++
++@dataclass(frozen=True)
++class CompactGroup:
++    kind: str
++    names: tuple[str, ...]
++    # Each layer has one or more contiguous segments, in serialization order.
++    sizes: tuple[tuple[int, ...], ...]
++
++
++class CompactLayout:
++    def __init__(self, groups, signature=()):
++        self.groups = groups
++        attention = [g for g in groups.values() if g.kind == "attention"]
++        states = [g for g in groups.values() if g.kind == "state"]
++        if len(attention) != 1 or not states:
++            raise ValueError("Compact ASU requires one attention group and KDA groups.")
++        self.sizes = {
++            "attention": tuple(s for layer in attention[0].sizes for s in layer),
++            "state": states[0].sizes[0],
++        }
++        for sizes in self.sizes.values():
++            if not sizes or any(s <= 0 or s % 512 for s in sizes):
++                raise ValueError(
++                    "Compact ASU segments must be positive multiples of 512 bytes."
++                )
++        payload = [
++            signature,
++            [(gid, g.kind, g.names, g.sizes) for gid, g in sorted(groups.items())],
++        ]
++        self.format_id = hashlib.sha256(json.dumps(payload).encode()).digest()
++        self.segments = {}
++
++    def keys(self, key, gid):
++        group = self.groups[gid]
++        labels = group.names if group.kind == "state" else ("attention",)
++        return [
++            hashlib.sha256(
++                b"UCM_ASU_COMPACT_V1"
++                + self.format_id
++                + key
++                + str(gid).encode()
++                + b":"
++                + label.encode()
++            ).digest()[:16]
++            for label in labels
++        ]
++
++    def bind_memory(self, kv_caches, physical_layout):
++        """Keep physical strides; only the Store's destination offsets are compact."""
++        for gid, group in self.groups.items():
++            for name, sizes in zip(group.names, group.sizes):
++                if group.kind == "attention":
++                    anchors = physical_layout.layer_anchors[name]
++                    base = min(s.ptr for s in anchors)
++                    stride = anchors[0].block_stride
++                    if max(s.ptr + s.copy_size for s in anchors) > base + sizes[0]:
++                        raise ValueError(
++                            f"Attention page exceeds compact format: {name}"
++                        )
++                    self.segments[name] = [(base, stride)]
++                    continue
++                tensors = list(physical_layout._iter_kv_tensors(kv_caches[name]))
++                if len(tensors) != len(sizes):
++                    raise ValueError(f"KDA state component count mismatch: {name}")
++                segments = []
++                for tensor, size in zip(tensors, sizes):
++                    if math.prod(tensor.shape[1:]) * tensor.element_size() != size:
++                        raise ValueError(f"KDA state shape mismatch: {name}")
++                    expected = 1
++                    for stride, dim in sorted(
++                        (tensor.stride(i), tensor.shape[i])
++                        for i in range(1, tensor.dim())
++                        if tensor.shape[i] > 1
++                    ):
++                        if stride != expected:
++                            raise ValueError(
++                                f"KDA state is not a dense component: {name}"
++                            )
++                        expected *= dim
++                    stride = tensor.stride(0) * tensor.element_size()
++                    if stride < size:
++                        raise ValueError(f"Overlapping KDA states: {name}")
++                    segments.append((tensor.data_ptr(), stride))
++                self.segments[name] = segments
++
++    def addresses(self, gid, block):
++        group = self.groups[gid]
++        rows = [
++            [base + block * stride for base, stride in self.segments[name]]
++            for name in group.names
++        ]
++        if group.kind == "attention":
++            return [sum(rows, [])]
++        return rows
++
++
++@dataclass
++class CompactTask:
++    children: list = field(default_factory=list)
++    done: bool = False
++    error: Exception | None = None
++    trace_id: int = 0
++    operation: str = ""
++    kinds: list = field(default_factory=list)
++    details: dict = field(default_factory=dict)
++
++
++class CompactStoreRouter:
++    """Private Python facade, preserving HLA's original task/consistency lifecycle."""
++
++    supports_distributed_backend_load = True
++
++    def __init__(self, layout, stores, context=""):
++        self.layout, self.stores = layout, stores
++        self.routes = {}
++        self.context = context
++        self._sequence = 0
++
++    def bind(self, keys, blocks, groups, addresses):
++        # A checkpoint can target several physical slots in the same batch.
++        # Match the parent's address row rather than relying on request order:
++        # an earlier request may skip its state load after an attention error.
++        for key, block, gid, row in zip(keys, blocks, groups, addresses):
++            self.routes[key, tuple(row)] = (gid, block)
++
++    def _submit(
++        self,
++        operation,
++        keys,
++        indices,
++        addresses,
++        prerequisite_handle=0,
++        *,
++        distribute_backend_load=False,
++    ):
++        batches = {}
++        for key, row in zip(keys, addresses):
++            gid, block = self.routes[key, tuple(row)]
++            kind = self.layout.groups[gid].kind
++            out_keys, rows, sources = batches.setdefault(kind, ([], [], []))
++            out_keys.extend(self.layout.keys(key, gid))
++            rows.extend(self.layout.addresses(gid, block))
++            sources.append((gid, block))
++        self._sequence += 1
++        task = CompactTask(trace_id=self._sequence, operation=operation)
++        try:
++            for kind, (out_keys, rows, sources) in batches.items():
++                store = self.stores[kind]
++                options = {}
++                if operation == "load_data":
++                    options["distribute_backend_load"] = (
++                        distribute_backend_load and kind == "attention"
++                    )
++                task.details[kind] = (out_keys[0].hex(), sources[:4])
++                child = getattr(store, operation)(
++                    out_keys,
++                    [0] * len(out_keys),
++                    np.asarray(rows, dtype=np.uint64),
++                    prerequisite_handle=prerequisite_handle,
++                    **options,
++                )
++                task.children.append((store, child))
++                task.kinds.append(kind)
++        except Exception as error:
++            logger.exception(
++                "[HLA_ASU] io.submit.failed %s task=%d op=%s kind=%s details=%s",
++                self.context,
++                task.trace_id,
++                operation,
++                kind,
++                task.details.get(kind),
++            )
++            task.error = error
++            # A partial submission must drain before the parent may free its buffers.
++            self._drain(task)
++            raise
++        return task
++
++    def load_data(self, *args, **kwargs):
++        return self._submit("load_data", *args, **kwargs)
++
++    def dump_data(self, *args, **kwargs):
++        return self._submit("dump_data", *args, **kwargs)
++
++    def _drain(self, task):
++        if task.done:
++            return
++        for kind, (store, child) in zip(task.kinds, task.children):
++            try:
++                store.wait(child)
++            except Exception as error:
++                logger.exception(
++                    "[HLA_ASU] io.wait.failed %s task=%d op=%s kind=%s details=%s",
++                    self.context,
++                    task.trace_id,
++                    task.operation,
++                    kind,
++                    task.details.get(kind),
++                )
++                if task.error is None:
++                    task.error = error
++        task.done = True
++
++    def wait(self, task):
++        self._drain(task)
++        if task.error is not None:
++            raise task.error
++
++    def check(self, task):
++        if task.done:
++            return True
++        ready = True
++        for kind, (store, child) in zip(task.kinds, task.children):
++            try:
++                ready = store.check(child) and ready
++            except Exception as error:
++                logger.exception(
++                    "[HLA_ASU] io.check.failed %s task=%d op=%s kind=%s details=%s",
++                    self.context,
++                    task.trace_id,
++                    task.operation,
++                    kind,
++                    task.details.get(kind),
++                )
++                task.error = task.error or error
++        if task.error is not None:
++            self._drain(task)
++            # Report through wait(), so RankConsistencyManager consumes its context.
++            return True
++        return ready
+diff --git a/ucm/integration/vllm/ucm_connector.py b/ucm/integration/vllm/ucm_connector.py
+index f55fc66a58bb0ae51a6ddc5704739ddf588799af..6e5b0f6b20adb70f7d26f11f33529b7f9f5f0e1d 100644
+--- a/ucm/integration/vllm/ucm_connector.py
++++ b/ucm/integration/vllm/ucm_connector.py
+@@ -4284,6 +4284,10 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
+             else False
+         )
+ 
++        use_hla_asu = bool(self.launch_config and self.launch_config.get("hla_asu_compact"))
++        if use_hla_asu and use_lite:
++            raise ValueError("hla_asu_compact cannot be combined with lite mode.")
++
+         if use_lite:
+             self._validate_recompute(vllm_config, kv_cache_config)
+             from ucm.integration.vllm.hla_connector import (
+@@ -4313,6 +4317,8 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
+             else False
+         )
+         if use_inference_duration_monitor:
++            if use_hla_asu:
++                raise ValueError("hla_asu_compact cannot be combined with monitor mode.")
+             self._validate_recompute(vllm_config, kv_cache_config)
+             from ucm.integration.vllm.inference_duration_monitor_connector import (
+                 UCMInferenceDurationMonitorConnector,
+@@ -4382,7 +4388,15 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
+                 logger.warning(layerwise_fallback_log)
+                 use_hybrid_linear_attention_layerwise = False
+ 
+-        if is_fawa:
++        if use_hla_asu:
++            if not use_hybrid_linear_attention or use_ratio_rate:
++                raise ValueError("hla_asu_compact requires a real HLA connector.")
++            from ucm.integration.vllm.hla_asu_connector import (
++                UCMAsuHybridLinearAttentionConnector,
++            )
++
++            connector_cls = UCMAsuHybridLinearAttentionConnector
++        elif is_fawa:
+             connector_cls = UCMFAWAConnector
+         elif use_ratio_rate:
+             connector_cls = UCMMockConnector
+@@ -4408,6 +4422,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
+                 UCMFAWAConnector,
+                 UCMHybridLinearAttentionConnector,
+             )
++            or (use_hla_asu and not use_hybrid_linear_attention_layerwise)
+             or (connector_cls is UCMCPConnector and not use_layerwise),
+             request_level=getattr(connector_cls, "supports_failed_recving", False),
+         )
+@@ -4764,13 +4779,17 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
+ 
+     @_record_connector_interface_duration
+     def get_handshake_metadata(self) -> Optional[dict]:
+-        if getattr(self.connector, "_is_pp", False):
++        if getattr(self.connector, "_is_pp", False) or getattr(
++            self.connector, "_requires_worker_handshake", False
++        ):
+             return self.connector.get_handshake_metadata()
+         return None
+ 
+     @_record_connector_interface_duration
+     def set_xfer_handshake_metadata_pp_aware(self, metadata: dict) -> None:
+-        if getattr(self.connector, "_is_pp", False):
++        if getattr(self.connector, "_is_pp", False) or getattr(
++            self.connector, "_requires_worker_handshake", False
++        ):
+             return self.connector.set_xfer_handshake_metadata_pp_aware(metadata)
+         logger.info(
+             "UCMConnector ignores PP-disaggregated handshake metadata: %s",

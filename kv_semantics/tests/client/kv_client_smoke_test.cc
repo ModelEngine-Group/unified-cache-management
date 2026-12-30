@@ -67,7 +67,7 @@ public:
     Status RunQuery(BatchView<ResolvedCacheKey> keys, QueryResult& result)
     {
         result.exists.assign(keys.size, true);
-        result.prefixHitKeys = 0;
+        result.matchedKeyCount = 0;
         return Status::OK();
     }
 
@@ -133,6 +133,7 @@ KvClientConfig MakeClientConfig()
     first.nodeName = "asu-smoke-0";
     first.nodeId = 1001;
     first.providerType = TransProviderType::FAKE;
+    first.attrs["namespace_value_sizes"] = "cache:512";
     first.maxInflightTasks = 64;
     first.timeoutMs = 100;
 
@@ -140,6 +141,7 @@ KvClientConfig MakeClientConfig()
     second.nodeName = "asu-smoke-1";
     second.nodeId = 1002;
     second.providerType = TransProviderType::FAKE;
+    second.attrs["namespace_value_sizes"] = "cache:512";
     second.maxInflightTasks = 64;
     second.timeoutMs = 100;
 
@@ -184,7 +186,7 @@ Status QueryAndWait(KvClient& client, const std::vector<CacheKey>& keys, QueryRe
                     std::uint64_t timeoutMs)
 {
     TaskId taskId{kInvalidTaskId};
-    auto status = client.QueryAsync(keys, taskId);
+    auto status = client.QueryAsync("", keys, taskId);
     if (!status.ok()) { return status; }
 
     TaskResult taskResult;
@@ -211,13 +213,13 @@ TEST(KvClientSmokeTest, ClientAsyncTasksCompleteEndToEnd)
     auto entries = MakeEntries(payload);
 
     TaskId loadTaskId{kInvalidTaskId};
-    status = client->LoadAsync(entries, loadTaskId);
+    status = client->LoadAsync("", entries, loadTaskId);
     ASSERT_TRUE(status.ok()) << status.message;
     ASSERT_NE(loadTaskId, kInvalidTaskId);
     ExpectCompleted(*client, loadTaskId, entries.size());
 
     TaskId storeTaskId{kInvalidTaskId};
-    status = client->StoreAsync(entries, storeTaskId);
+    status = client->StoreAsync("", entries, storeTaskId);
     ASSERT_TRUE(status.ok()) << status.message;
     ASSERT_NE(storeTaskId, kInvalidTaskId);
     ExpectCompleted(*client, storeTaskId, entries.size());
@@ -230,7 +232,7 @@ TEST(KvClientSmokeTest, ClientAsyncTasksCompleteEndToEnd)
     ASSERT_EQ(queryResult.exists.size(), keys.size());
 
     TaskId deleteTaskId{kInvalidTaskId};
-    status = client->DeleteAsync(keys, deleteTaskId);
+    status = client->DeleteAsync("", keys, deleteTaskId);
     ASSERT_TRUE(status.ok()) << status.message;
     ASSERT_NE(deleteTaskId, kInvalidTaskId);
     ExpectCompleted(*client, deleteTaskId, keys.size());

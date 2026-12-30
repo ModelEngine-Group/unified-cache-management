@@ -23,16 +23,47 @@
  * */
 #include "key_resolver.h"
 #include <charconv>
+#include "parser_common.h"
 #define XXH_INLINE_ALL
 #include "xxhash.h"
 
-#define HASH_SEED_VALUE (5381)
-
 namespace kv {
 
-std::uint32_t HashNamespace(std::string_view kvns)
+std::string FormatNamespaceName(std::string_view baseKvns, std::string_view component,
+                                std::optional<std::uint32_t> ppRank)
 {
-    return XXH32(kvns.data(), kvns.size(), HASH_SEED_VALUE);
+    std::string kvns(baseKvns);
+    if (!component.empty()) {
+        kvns.push_back('_');
+        kvns.append(component);
+    }
+    if (ppRank) { kvns += "_pp" + std::to_string(*ppRank); }
+    return kvns;
+}
+
+Status NamespaceRemapper::RemapGnsidAndOffset(ResolvedKVBuffer& entry) const
+{
+    if (remapBySourceGnsid.empty()) { return Status::OK(); }
+    const auto it = remapBySourceGnsid.find(entry.key.gnsid);
+    if (it == remapBySourceGnsid.end()) { return Status::OK(); }
+    const auto& [targetGnsid, targetBaseOffset, sourceValueSize] = it->second;
+    // A valid slice in the next group must not mask an out-of-bounds source offset.
+    if (entry.offset > sourceValueSize ||
+        entry.buffer.region.size > sourceValueSize - entry.offset) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT, "buffer exceeds source namespace");
+    }
+    entry.key.gnsid = targetGnsid;
+    entry.offset += targetBaseOffset;
+    return Status::OK();
+}
+
+void NamespaceRemapper::RemapGnsids(std::vector<ResolvedCacheKey>& keys) const
+{
+    if (remapBySourceGnsid.empty()) { return; }
+    for (auto& key : keys) {
+        const auto it = remapBySourceGnsid.find(key.gnsid);
+        if (it != remapBySourceGnsid.end()) { key.gnsid = it->second.targetGnsid; }
+    }
 }
 
 namespace {
@@ -48,9 +79,6 @@ Status ParseRank(std::string_view value, std::uint32_t& rank)
 }
 
 class VllmKeyResolver final : public KeyResolver {
-public:
-    using KeyResolver::KeyResolver;
-
 private:
     Status ParseEngineKey(std::string_view input, ParsedKey& result) const override
     {
@@ -92,9 +120,6 @@ private:
 };
 
 class SglangKeyResolver final : public KeyResolver {
-public:
-    using KeyResolver::KeyResolver;
-
 private:
     Status ParseEngineKey(std::string_view input, ParsedKey& result) const override
     {
@@ -134,9 +159,6 @@ private:
 };
 
 class GenericKeyResolver final : public KeyResolver {
-public:
-    using KeyResolver::KeyResolver;
-
 private:
     Status ParseEngineKey(std::string_view input, ParsedKey& result) const override
     {
@@ -153,14 +175,14 @@ Status KeyResolver::Resolve(const CacheKey& input, std::string_view baseKvns,
     ResolvedCacheKey resolvedKey;
     if (const auto* bytes = input.TryGetBinaryKey()) {
         resolvedKey.keyBytes = *bytes;
-        resolvedKey.gnsid = baseKvns.empty() ? configuredNamespaceId_ : HashNamespace(baseKvns);
+        resolvedKey.gnsid = HashNamespace(baseKvns);
     } else {
         ParsedKey parsed;
         auto status = ParseEngineKey(*input.TryGetStringKey(), parsed);
         if (!status.ok()) { return status; }
-        std::string kvns(baseKvns);
-        if (parsed.component) { kvns += "_" + *parsed.component; }
-        if (parsed.ppRank) { kvns += "_pp" + std::to_string(*parsed.ppRank); }
+        const std::string_view component =
+            parsed.component ? std::string_view(*parsed.component) : std::string_view{};
+        const auto kvns = FormatNamespaceName(baseKvns, component, parsed.ppRank);
         auto hash = XXH64(parsed.identity.data(), parsed.identity.size(), HASH_SEED_VALUE);
         for (auto& byte : resolvedKey.keyBytes) {
             byte = static_cast<std::byte>(hash & 0xff);
@@ -172,15 +194,12 @@ Status KeyResolver::Resolve(const CacheKey& input, std::string_view baseKvns,
     return Status::OK();
 }
 
-std::unique_ptr<KeyResolver> CreateDefaultKeyResolver(const KeyResolutionConfig& config,
-                                                      std::uint32_t configuredNamespaceId)
+std::unique_ptr<KeyResolver> CreateDefaultKeyResolver(const KeyResolutionConfig& config)
 {
     switch (config.engine) {
-        case InferenceEngine::VLLM_ASCEND:
-            return std::make_unique<VllmKeyResolver>(configuredNamespaceId);
-        case InferenceEngine::SGLANG:
-            return std::make_unique<SglangKeyResolver>(configuredNamespaceId);
-        default: return std::make_unique<GenericKeyResolver>(configuredNamespaceId);
+        case InferenceEngine::VLLM_ASCEND: return std::make_unique<VllmKeyResolver>();
+        case InferenceEngine::SGLANG: return std::make_unique<SglangKeyResolver>();
+        default: return std::make_unique<GenericKeyResolver>();
     }
 }
 

@@ -20,6 +20,8 @@ def connector(cls=UCMFAWAConnector):
     obj = object.__new__(cls)
     obj._bypassed_layers = set()
     obj.use_layerwise = False
+    # These tests exercise the request-async load/recompute paths.
+    obj.use_prefetch = True
     obj.block_size = 16
     obj._load_failed_req_ids = set()
     obj.requests_meta = {"req": object()}
@@ -207,7 +209,7 @@ def test_hla_recompute_checks_final_connector(monkeypatch, mode, protocol, allow
     from ucm.integration.vllm import hla_connector as hla
     from ucm.integration.vllm import ucm_connector as ucm
 
-    config = {"use_layerwise": True}
+    config = {"use_layerwise": True, "use_prefetch": True}
     if mode == "mock":
         config["hit_ratio"] = 0.5
     cfg = test_ucm_connector_metrics._vllm_config(launch_config=config)
@@ -306,6 +308,7 @@ def test_recompute_requires_async_connector(
     cfg = test_ucm_connector_metrics._vllm_config(
         launch_config={
             "use_layerwise": layerwise,
+            "use_prefetch": True,
             "use_lite": mode == "lite",
             "use_inference_duration_monitor": mode == "monitor",
         }

@@ -117,9 +117,10 @@ Status SpaceLayout::CommitFile(const std::string& backend, const Detail::BlockId
     auto s = Status::OK();
     if (success) {
         const auto& archived = ArchivedFilePath(backend, blockId);
-        s = PosixFile{activated}.Rename(archived);
+        s = PosixFile{activated}.Link(archived);
+        if (s == Status::DuplicateKey()) { s = Status::OK(); }
     }
-    if (!success || s.Failure()) { PosixFile{activated}.Remove(); }
+    PosixFile{activated}.Remove();
     return s;
 }
 

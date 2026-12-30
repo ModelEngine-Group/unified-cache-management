@@ -16,7 +16,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, Iterable, List, Optional
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -82,6 +82,7 @@ def hla():
         "is_mamba_align_kv_cache_spec",
         "participates_in_prefix_caching",
         "extend_non_null",
+        "_detect_engine_keeps_decode_mamba_state",
         "kv_cache_layout_name",
         "is_cuda_blhnc_layout",
         "uses_packed_hla_layout",
@@ -129,16 +130,27 @@ def hla():
             "_finalize_glm53_ascend_columns",
             "_finalize_layout_arrays",
             "_extract_group_addrs",
+            "_bind_ple_stage",
+            "pack_ple_blocks",
         },
         "UCMHybridLinearAttentionConnector": {
+            "_supports_decode_offload",
             "_scope_blocks",
             "_scope_blocks_pcp",
+            "_pcp_scope_state_ids",
             "_scope_blocks_tp",
             "_scope_blocks_dcp",
             "_setup_cp_scoping",
             "_setup_stage_scoping",
+            "_split_hla_dump_keys",
+            "_hla_fa_keys_are_shared",
+            "_hla_stage_dump_keys",
+            "_refresh_hla_state_group_ids",
+            "_expand_dump_keys_for_all_ranks",
             "_make_other_rank_hashers",
             "_append_mamba_align_state_block",
+            "_on_missing_load_fallback",
+            "get_block_size",
             "_append_partial_tail_attention_dump",
             "_reconcile_retained_hbm_partial_hit",
             "_lookup_all_stages",
@@ -152,8 +164,13 @@ def hla():
             "start_load_kv",
             "_start_load_kv_async",
             "_poll_pending_hla_loads",
+            "handle_preemptions",
             "get_finished",
             "get_transfer_results",
+            "_ensure_dump_plan",
+            "_submit_direct_dump_plan",
+            "_flush_finished_req_dumps",
+            "wait_for_save",
             "request_finished_all_groups",
             "shutdown",
             "_mark_load_failed",
@@ -167,11 +184,16 @@ def hla():
             "_wait_window_load",
             "_wait_layer_load_pair",
             "_wait_ple_on_same_layer",
+            "_acquire_dump_event_handle",
+            "_track_dump_event_ref",
             "_submit_layer_dump",
+            "_submit_unowned_slot_dumps",
+            "_submit_commit_dump",
             "_drain_unwaited_loads",
             "wait_for_layer_load",
             "save_kv_layer",
             "_plan_row_saves",
+            "_flush_finished_req_dumps",
             "wait_for_save",
             "start_load_kv",
             "_submit_request_load_tasks_for_row",
@@ -218,6 +240,8 @@ def hla():
         "KVCacheSegment",
         "RequestMeta",
         "RequestDispatchMeta",
+        "DumpBatchTask",
+        "DumpBatch",
         "PendingLoadTask",
         "UCMConnectorMetadata",
         "UCMWorkerMetadata",
@@ -226,6 +250,8 @@ def hla():
         "_get_store_io_sizes",
         "_get_store_gc_block_size",
         "_record_counter",
+        "_finished_decode_offload_tokens",
+        "_iter_cached_reqs",
     }
     connector_tree = ast.parse(connector_path.read_text(encoding="utf-8-sig"))
     base_nodes = [
@@ -235,7 +261,7 @@ def hla():
         and node.name in connector_names
     ]
     for node in base_nodes:
-        if node.name == "UCMConnectorMetadata":
+        if node.name in ("UCMConnectorMetadata", "UCMWorkerMetadata"):
             node.bases = []
     direct_class = next(
         node
@@ -245,11 +271,38 @@ def hla():
     direct_methods = {
         "_skip_failed_load",
         "_clear_load_failure",
+        "_record_meta_preemptions",
+        "_retire_finished_req_id",
+        "_queue_final_dump_dispatch",
+        "_should_defer_decode_dump",
+        "_update_decode_dump_cooldown",
         "_poll_load_task",
         "_acquire_async_load_event",
         "_release_async_load_event",
         "_release_bound_async_load_event",
+        "bind_gpu_block_pool",
+        "has_pending_push_work",
+        "has_pending_block_frees",
+        "_pin_dump_blocks",
+        "update_connector_output",
+        "_mask_failed_dump_keys",
+        "_begin_step_dump_keys",
+        "_prepare_step_dump_keys",
+        "_commit_step_dump_keys",
+        "_dispatch_dump_keys",
+        "_dispatch_has_load",
+        "_should_record_step_dump_keys",
+        "_record_step_dump_keys",
+        "_step_dump_key_maps_for_mask",
+        "_retire_step_dump_keys",
+        "_get_stores",
         "build_connector_worker_meta",
+        "_register_dump_batch",
+        "_reap_dump_batches",
+        "_release_dump_event_handle",
+        "_handle_pinned_preemptions",
+        "_collect_finished_dump_reqs",
+        "request_finished",
     }
     base_nodes.extend(
         node
@@ -266,7 +319,9 @@ def hla():
         "defaultdict": defaultdict,
         "dataclass": dataclass,
         "field": field,
+        "Any": Any,
         "Callable": Callable,
+        "Iterable": Iterable,
         "List": List,
         "Optional": Optional,
         # Stand-in for the engine's transfer-results type so the async
@@ -289,7 +344,9 @@ def hla():
         # reach for at call time.
         "RequestHasher": _FakeMetaHasher,
         "KVConnectorWorkerMetadata": object,
-        "RequestStatus": SimpleNamespace(PREEMPTED="PREEMPTED"),
+        "RequestStatus": SimpleNamespace(
+            PREEMPTED="PREEMPTED", FINISHED_ABORTED="FINISHED_ABORTED"
+        ),
         # build_connector_worker_meta stamps the reporting stage on the meta.
         "get_pp_group": lambda: SimpleNamespace(rank_in_group=0),
         "export_kv_cache_metadata": MagicMock(),
@@ -310,9 +367,42 @@ def hla():
     exec(compile(module, str(HLA_PATH), "exec"), namespace)
     for name in direct_methods:
         setattr(namespace["UCMHybridLinearAttentionConnector"], name, namespace[name])
+        setattr(
+            namespace["UCMHybridLinearAttentionLayerWiseConnector"],
+            name,
+            namespace[name],
+        )
     namespace["UCMHybridLinearAttentionLayerWiseConnector"]._mark_load_failed = (
         namespace["UCMHybridLinearAttentionConnector"]._mark_load_failed
     )
+    namespace["UCMHybridLinearAttentionLayerWiseConnector"]._supports_decode_offload = (
+        classmethod(
+            namespace[
+                "UCMHybridLinearAttentionConnector"
+            ]._supports_decode_offload.__func__
+        )
+    )
+    namespace["UCMHybridLinearAttentionConnector"].use_decode_offload = False
+    namespace["UCMHybridLinearAttentionLayerWiseConnector"].handle_preemptions = (
+        namespace["UCMHybridLinearAttentionConnector"].handle_preemptions
+    )
+    namespace["UCMHybridLinearAttentionLayerWiseConnector"]._ensure_dump_plan = (
+        namespace["UCMHybridLinearAttentionConnector"]._ensure_dump_plan
+    )
+    namespace["UCMHybridLinearAttentionLayerWiseConnector"]._submit_direct_dump_plan = (
+        namespace["UCMHybridLinearAttentionConnector"]._submit_direct_dump_plan
+    )
+    namespace["UCMHybridLinearAttentionLayerWiseConnector"].get_finished = namespace[
+        "UCMHybridLinearAttentionConnector"
+    ].get_finished
+    namespace["UCMHybridLinearAttentionLayerWiseConnector"].shutdown = namespace[
+        "UCMHybridLinearAttentionConnector"
+    ].shutdown
+    namespace[
+        "UCMHybridLinearAttentionLayerWiseConnector"
+    ].request_finished_all_groups = namespace[
+        "UCMHybridLinearAttentionConnector"
+    ].request_finished_all_groups
     return SimpleNamespace(**namespace)
 
 
@@ -336,17 +426,23 @@ def direct_load_connector(hla):
     connector._prepare_load_plan = lambda _: None
     connector.request_data = [("req", unscoped, scoped, blocks, groups)]
     connector.is_mla = True
+    connector._state_group_ids = {1}
     connector.dcp_world_size = 1
     connector.need_load = True
     connector.layer_order = ["mla", "state"]
     connector.store = object()
     connector._failure_req_ids = set()
     connector._invalid_block_ids = set()
-    connector._connector_worker_meta = SimpleNamespace(mark_failed=MagicMock())
+    connector._connector_worker_meta = SimpleNamespace(
+        mark_failed=MagicMock(), completed_dump_batches={}
+    )
     connector._load_bytes_total = 0
     connector._pending_hla_loads = {}
     connector._failed_hla_loads = set()
     connector._finished_async_load_req_ids = set()
+    connector._async_dump_req_ids = set()
+    connector._dump_batches = []
+    connector._finished_dumping_req_ids = set()
     connector._async_load_timeout_s = 30
     connector._kv_cache_config = None
     connector.device = SimpleNamespace(synchronize=MagicMock())
@@ -1279,12 +1375,23 @@ def state_connector(hla):
             ),
         ],
         compute_mamba_align_state_hash=MagicMock(return_value=b"checkpoint"),
+        primary_hash_available=lambda seq_len, ids: (
+            seq_len > 0 and seq_len % 4 == 0 and 0 <= seq_len // 4 - 1 < len(ids[0])
+        ),
     )
     connector._pending_async_load_dispatches = {}
     connector._async_load_req_ids = set()
+    connector._async_dump_req_ids = set()
     connector._pending_hla_loads = {}
     connector._failed_hla_loads = set()
     connector._finished_async_load_req_ids = set()
+    connector.enable_pin_blocks = True
+    connector._gpu_block_pool = None
+    connector._next_dump_batch_id = 0
+    connector._pinned_dump_batches = {}
+    connector._num_workers = 1
+    # These tests exercise the request-async load dispatch path.
+    connector.use_prefetch = True
     return connector
 
 
@@ -1342,7 +1449,7 @@ def test_state_restore_without_checkpoint_slot_appends_nothing(
         state_connector.group_manager.compute_mamba_align_state_hash.return_value = None
     req_meta = hla.HLARequestMeta(
         group_vllm_block_ids=[[], tables[failure]],
-        group_ucm_block_ids=[[], []],
+        group_ucm_block_ids=[[b"a", b"b"], []],
     )
     keys, blocks, groups = [b"existing"], [7], [0]
     state_connector._append_mamba_align_state_block(
@@ -1350,6 +1457,22 @@ def test_state_restore_without_checkpoint_slot_appends_nothing(
     )
     assert (keys, blocks, groups) == ([b"existing"], [7], [0])
     assert hla.logger.error.called
+
+
+def test_state_restore_without_primary_hash_is_silent(hla, state_connector):
+    # A boundary in the request's lookahead tail has no primary hash yet and
+    # no reproducible key, so it is skipped without an error.
+    state_connector.group_manager.compute_mamba_align_state_hash.return_value = None
+    req_meta = hla.HLARequestMeta(
+        group_vllm_block_ids=[[], [21, 22, 23]],
+        group_ucm_block_ids=[[], []],
+    )
+    keys, blocks, groups = [b"existing"], [7], [0]
+    state_connector._append_mamba_align_state_block(
+        keys, blocks, groups, req_meta, "req", 1, 8, "load", 1
+    )
+    assert (keys, blocks, groups) == ([b"existing"], [7], [0])
+    assert not hla.logger.error.called
 
 
 def test_state_restore_tolerates_missing_running_slot(hla, state_connector):
@@ -1521,6 +1644,37 @@ def test_dump_uses_exact_engine_checkpoint_block(
     assert dispatch.dump_block_ids == ([b"fa0", b"checkpoint"], [11, 99])
     assert dispatch.dump_group_ids == [0, 1]
     assert dispatch.dump_full_attn_count == 1
+
+
+def test_step_end_dump_does_not_swallow_smaller_engine_offer(hla, state_connector):
+    # The step ends on the prompt's last LCM boundary while the engine only
+    # offers the smaller internal checkpoint. The per-step dump must not
+    # raise the watermark that suppresses the engine's offer.
+    state_connector.group_manager.compute_mamba_align_state_hash = MagicMock(
+        side_effect=lambda group, seq_len, ids: b"state-%d" % seq_len
+    )
+    req_meta = _restore_request_meta(hla)
+    req_meta.token_processed = 0
+    state_connector.requests_meta = {"req": req_meta}
+    state_connector._async_load_req_ids.add("req")
+    output = SimpleNamespace(
+        scheduled_new_reqs=[
+            SimpleNamespace(req_id="req", block_ids=([11, 12], [21, 22, 23]))
+        ],
+        scheduled_cached_reqs=[],
+        num_scheduled_tokens={"req": 8},
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        kv_connector_block_state=SimpleNamespace(
+            boundary_state_offloads={"req": [(1, 99, 4)]}
+        ),
+    )
+    dispatch = state_connector.build_connector_meta(output).request_meta["req"]
+    assert dispatch.dump_block_ids == (
+        [b"fa0", b"fa1", b"state-8", b"state-4"],
+        [11, 12, 22, 99],
+    )
+    assert dispatch.dump_group_ids == [0, 0, 1, 1]
 
 
 def test_cuda_blhnc_store_aligns_io_without_padding_copy_lengths(hla):
@@ -1806,7 +1960,8 @@ def test_checkpoint_windows_are_empty_for_a_linear_only_stage(hla):
     assert connector._checkpoint_to_window == {}
 
 
-def test_flash_next_layer_order_keeps_ple_before_checkpoint_and_mtp_last(hla):
+@pytest.mark.parametrize("marker", ["legacy", "context", "dspark", "spec"])
+def test_flash_next_layer_order_keeps_ple_before_checkpoint_and_mtp_last(hla, marker):
     connector = hla.UCMHybridLinearAttentionLayerWiseConnector()
     names = ["full3", "linear2", "ple2", "mtp_full"]
     layout = SimpleNamespace(
@@ -1823,7 +1978,18 @@ def test_flash_next_layer_order_keeps_ple_before_checkpoint_and_mtp_last(hla):
         layer_name_to_slot={name: 0 for name in names},
     )
     mtp_group = group(FullAttentionSpec(), "mtp_full")
-    mtp_group.is_eagle_group = True
+    if marker == "legacy":
+        mtp_group.is_eagle_group = True
+    elif marker == "context":
+        connector._vllm_config = SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                static_forward_context={
+                    "mtp_full": SimpleNamespace(is_draft_layer=True)
+                }
+            )
+        )
+    elif marker == "spec":
+        mtp_group.kv_cache_spec.is_draft = True
     connector._kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
             group(MambaSpec(mamba_cache_mode="align"), "linear2", "ple2"),
@@ -1831,6 +1997,8 @@ def test_flash_next_layer_order_keeps_ple_before_checkpoint_and_mtp_last(hla):
             mtp_group,
         ]
     )
+    if marker == "dspark":
+        connector._kv_cache_config.dspark_draft_only_group_ids = (2,)
 
     def register_common(_kv_caches):
         connector.layer_to_group = {
@@ -1898,7 +2066,8 @@ def test_flash_next_layer_order_keeps_target_layers_when_stage_owns_no_draft(hla
     assert connector.layer_order == ["full1", "linear2", "ple2", "mtp_full"]
 
 
-def test_flash_next_layer_order_keeps_target_layers_in_a_mixed_mtp_group(hla):
+@pytest.mark.parametrize("legacy", [True, False])
+def test_flash_next_layer_order_keeps_target_layers_in_a_mixed_mtp_group(hla, legacy):
     connector = hla.UCMHybridLinearAttentionLayerWiseConnector()
     linear_names = [
         "linear0",
@@ -1932,7 +2101,8 @@ def test_flash_next_layer_order_keeps_target_layers_in_a_mixed_mtp_group(hla):
     )
     # The eagle flag covers the target attention layers too.
     mixed_group = group(FullAttentionSpec(), "full3", "full7", "mtp_full", "mtp_index")
-    mixed_group.is_eagle_group = True
+    if legacy:
+        mixed_group.is_eagle_group = True
     connector._kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
             *[
@@ -2146,19 +2316,24 @@ def test_wait_for_save_submits_tail_without_checkpoint(hla):
     connector._submitted_group_slots = set()
     connector._waited_group_slots = set()
     connector._dump_tasks = []
+    connector._async_dump_req_ids = set()
+    connector._dump_batches = []
+    connector._finished_dumping_req_ids = set()
     connector.is_save = False
     connector._ensure_dump_plan = MagicMock()
     dumped = []
     connector._submit_layer_dump = lambda name: dumped.append(name)
     connector._submit_unowned_slot_dumps = MagicMock()
     connector._submit_commit_dump = MagicMock()
-    connector._wait_dump_tasks = MagicMock()
+    connector._reap_dump_batches = MagicMock()
+    connector._register_dump_batch = MagicMock()
     connector._record_load_bytes = MagicMock()
 
     connector.wait_for_save()
 
     assert dumped == ["tail0", "tail1"]
-    connector._wait_dump_tasks.assert_called_once_with()
+    connector._reap_dump_batches.assert_called_once_with()
+    connector._register_dump_batch.assert_called_once_with((), [], None)
 
 
 def test_checkpoint_save_batches_window_and_defers_commit_layers(hla):
@@ -2192,18 +2367,28 @@ def test_checkpoint_save_batches_window_and_defers_commit_layers(hla):
 
 
 # ---------------------------------------------------------------------------
-# Pure-PCP scoping: _scope_blocks dump grid and replica dedup.
+# Pure-PCP scoping: _scope_blocks dump grid and state namespaces.
 #
-# PCP policy (see UCMHybridLinearAttentionConnector._scope_blocks_pcp): no
-# hash changes; replicated content spreads across the PCP axis (MLA slice
-# grid widens to tp_size x pcp_world_size, each TP position's KDA / non-MLA
-# shard dump spreads across its PCP ranks), except TP=1 where every PCP
-# rank stores its full KDA section under a pcp_rank namespace; loads are
-# never sliced except for that TP=1 namespace.
+# PCP policy (see UCMHybridLinearAttentionConnector._scope_blocks_pcp):
+# replicated full attention spreads across the PCP axis on dump (MLA slice
+# grid widens to tp_size x pcp_world_size, each TP position's non-MLA shard
+# spreads across its PCP ranks) and is never sliced on load. State is not
+# replicated: every rank stores its FULL section under its own (tp, pcp)
+# namespace on dump and load alike -- the TP key (the scheduler's own ids at
+# TP=1) with the pcp shard hasher on top for pcp ranks above 0. The policy
+# does not depend on tp_size.
 # ---------------------------------------------------------------------------
 
 
-def _cp_scope_connector(hla, tp_rank, tp_size, pcp_rank, pcp_world_size, is_mla=True):
+def _cp_scope_connector(
+    hla,
+    tp_rank,
+    tp_size,
+    pcp_rank,
+    pcp_world_size,
+    is_mla=True,
+    state_group_ids=(1,),
+):
     connector = hla.UCMHybridLinearAttentionConnector()
     connector.tp_rank = tp_rank
     connector.tp_size = tp_size
@@ -2211,7 +2396,9 @@ def _cp_scope_connector(hla, tp_rank, tp_size, pcp_rank, pcp_world_size, is_mla=
     connector.pcp_rank = pcp_rank
     connector.pcp_world_size = pcp_world_size
     connector._stage_hasher = None
+    connector._state_group_ids = set(state_group_ids)
     connector.request_hasher = lambda key: b"rk:" + key
+    connector._pcp_shard_hasher = lambda key, p=pcp_rank: b"pcp%d:" % p + key
     return connector
 
 
@@ -2240,12 +2427,14 @@ def test_scope_blocks_pcp_dump_slices_partition_the_grid(hla):
     assert seen == mla_ids
 
 
-def test_scope_blocks_pcp_spreads_kda_across_pcp_ranks(hla):
-    """KDA shards spread across a TP position's PCP ranks; union = one copy."""
+def test_scope_blocks_pcp_keeps_kda_whole_per_tp_pcp_namespace(hla):
+    """TP>1+PCP: KDA is sharded over the TP x PCP grid, so every rank dumps
+    and loads its FULL section under its own namespace -- pcp rank 0 keeps
+    the TP key, the other pcp ranks hash on top of it; nothing is sliced."""
     ucm, vllm, groups, n = _cp_scope_ids()
+    kda_raw = ucm[n:]
     for tp_rank in (0, 1):
         seen_scoped = set()
-        seen_context = set()
         for pcp_rank in (0, 1):
             connector = _cp_scope_connector(hla, tp_rank, 4, pcp_rank, 2)
             context, scoped, scoped_vllm, scoped_groups = connector._scope_blocks(
@@ -2254,23 +2443,27 @@ def test_scope_blocks_pcp_spreads_kda_across_pcp_ranks(hla):
             grid = 4 * 2
             g = pcp_rank * 4 + tp_rank
             mla_len = n * (g + 1) // grid - n * g // grid
-            kda_raw = ucm[n:]
-            start = len(kda_raw) * pcp_rank // 2
-            end = len(kda_raw) * (pcp_rank + 1) // 2
-            expected_raw = kda_raw[start:end]
-            assert context[mla_len:] == expected_raw
-            if tp_rank == 0:
-                assert scoped[mla_len:] == expected_raw
-            else:
-                assert scoped[mla_len:] == [b"rk:" + key for key in expected_raw]
-            assert scoped_vllm[mla_len:] == vllm[n:][start:end]
-            assert scoped_groups[mla_len:] == groups[n:][start:end]
+            tp_scoped = kda_raw if tp_rank == 0 else [b"rk:" + key for key in kda_raw]
+            expected = (
+                tp_scoped
+                if pcp_rank == 0
+                else [b"pcp%d:" % pcp_rank + key for key in tp_scoped]
+            )
+            assert context[mla_len:] == kda_raw
+            assert scoped[mla_len:] == expected
+            assert scoped_vllm[mla_len:] == vllm[n:]
+            assert scoped_groups[mla_len:] == groups[n:]
             seen_scoped.update(scoped[mla_len:])
-            seen_context.update(context[mla_len:])
-        if tp_rank == 0:
-            assert seen_context == set(ucm[n:])
-        else:
-            assert seen_scoped == {b"rk:" + key for key in ucm[n:]}
+            # Load scopes identically: full MLA set + this rank's section.
+            _, scoped_load, scoped_vllm_load, scoped_groups_load = (
+                connector._scope_blocks(ucm, vllm, groups, n, False)
+            )
+            assert scoped_load[:n] == ucm[:n]
+            assert scoped_load[n:] == expected
+            assert scoped_vllm_load == vllm
+            assert scoped_groups_load == groups
+        # The two PCP ranks never share a state key.
+        assert len(seen_scoped) == 2 * len(kda_raw)
 
 
 def test_scope_blocks_pcp_loads_are_never_sliced(hla):
@@ -2282,7 +2475,12 @@ def test_scope_blocks_pcp_loads_are_never_sliced(hla):
             ucm, vllm, groups, n, False
         )
         assert scoped[:n] == ucm[:n]
-        assert scoped[n:] == [b"rk:" + key for key in ucm[n:]]
+        tp_scoped = [b"rk:" + key for key in ucm[n:]]
+        assert scoped[n:] == (
+            tp_scoped
+            if pcp_rank == 0
+            else [b"pcp%d:" % pcp_rank + key for key in tp_scoped]
+        )
         assert scoped_vllm == vllm
         assert scoped_groups == groups
 
@@ -2317,6 +2515,54 @@ def test_scope_blocks_non_mla_pcp_spreads_dump_across_pcp_ranks(hla):
         connector = _cp_scope_connector(hla, 1, 4, pcp_rank, 2, is_mla=False)
         _, scoped_load, _, _ = connector._scope_blocks(ucm, vllm, groups, 0, False)
         assert scoped_load == [b"rk:" + key for key in ucm]
+
+
+def test_scope_blocks_non_mla_tp_gt_1_pcp_keeps_state_whole_per_rank(hla):
+    """TP>1+PCP non-MLA: GQA is per-TP and PCP-replicated, so the dump spreads
+    it across the PCP ranks; GDN state is sharded over the TP x PCP grid, so
+    each rank keeps its full section under its own namespace, dump and load."""
+    ucm = [b"a", b"b", b"s0", b"s1"]
+    vllm = [10, 11, 20, 21]
+    groups = [0, 0, 1, 1]
+    for tp_rank in (0, 1):
+        for pcp_rank in (0, 1):
+            connector = _cp_scope_connector(hla, tp_rank, 2, pcp_rank, 2, is_mla=False)
+            tp_scoped = ucm if tp_rank == 0 else [b"rk:" + key for key in ucm]
+            state = tp_scoped[2:]
+            if pcp_rank:
+                state = [b"pcp%d:" % pcp_rank + key for key in state]
+            context, scoped, scoped_vllm, scoped_groups = connector._scope_blocks(
+                ucm, vllm, groups, 0, True
+            )
+            assert context == ucm[pcp_rank : pcp_rank + 1] + ucm[2:]
+            assert scoped == tp_scoped[pcp_rank : pcp_rank + 1] + state
+            assert scoped_vllm == vllm[pcp_rank : pcp_rank + 1] + vllm[2:]
+            assert scoped_groups == [0, 1, 1]
+            _, scoped_load, scoped_vllm_load, scoped_groups_load = (
+                connector._scope_blocks(ucm, vllm, groups, 0, False)
+            )
+            assert scoped_load == tp_scoped[:2] + state
+            assert scoped_vllm_load == vllm
+            assert scoped_groups_load == groups
+
+
+def test_scope_blocks_non_mla_pcp_requires_one_group_id_per_block(hla):
+    """The state split reads the group ids, so they must pair with the ids."""
+    for tp_rank, tp_size in ((0, 1), (1, 2)):
+        connector = _cp_scope_connector(hla, tp_rank, tp_size, 1, 2, is_mla=False)
+        with pytest.raises(RuntimeError):
+            connector._scope_blocks([b"a", b"b"], [1, 2], [0], 0, True)
+
+
+def test_scope_blocks_pcp_requires_the_pcp_shard_hasher(hla):
+    """A pcp rank above 0 cannot derive its state keys without the hasher."""
+    ucm, vllm, groups, n = _cp_scope_ids()
+    for tp_rank, tp_size in ((0, 1), (1, 4)):
+        connector = _cp_scope_connector(hla, tp_rank, tp_size, 1, 2)
+        connector._pcp_shard_hasher = None
+        for is_dump in (True, False):
+            with pytest.raises(RuntimeError):
+                connector._scope_blocks(ucm, vllm, groups, n, is_dump)
 
 
 def test_scope_blocks_tp1_pcp_kda_full_section_per_rank_namespace(hla):
@@ -2519,25 +2765,32 @@ def test_setup_cp_scoping_scheduler_tp1_rebuilds_hasher_with_suffix(hla, monkeyp
     assert connector._pcp_shard_hasher is None
 
 
-def test_setup_cp_scoping_scheduler_never_touches_the_pcp_group(hla):
+def test_setup_cp_scoping_scheduler_never_touches_the_pcp_group(hla, monkeypatch):
     """The scheduler process does not initialize the PCP group under the
     multiprocess executor: the pcp size must come from parallel_config.
-    TP>1 needs no hasher rebuild at all."""
+    TP>1 rebuilds its chain with the pcp namespace just like TP=1."""
+    _patch_hasher_modules(monkeypatch)
     connector = _cp_setup_connector(hla, hla.KVConnectorRole.SCHEDULER, tp_size=8)
     connector._setup_cp_scoping(_cp_vllm_config(tp=8, pcp=2))
     assert connector.pcp_world_size == 2
     assert connector.pcp_rank == 0
     assert connector._pcp_shard_hasher is None
+    assert connector.request_hasher.meta_bytes == b"meta:0:pcp=2"
+    assert connector._seed == b"seed:meta:0:pcp=2"
+    assert [h.meta_bytes for h in connector._pcp_shard_hashers] == [b"meta:1:pcp=2"]
 
 
-def test_setup_cp_scoping_accepts_pcp_with_dcp(hla):
+def test_setup_cp_scoping_accepts_pcp_with_dcp(hla, monkeypatch):
     """PCP and DCP together are allowed; the scoping owns the replicas."""
+    _patch_hasher_modules(monkeypatch)
     connector = _cp_setup_connector(hla, hla.KVConnectorRole.SCHEDULER, tp_size=4)
     connector._setup_cp_scoping(_cp_vllm_config(tp=4, pcp=2, dcp=2))
     assert connector.pcp_world_size == 2
     assert connector.dcp_world_size == 2
     assert connector.dcp_rank == 0
     assert connector._dcp_shard_hasher is None
+    assert connector.request_hasher.meta_bytes == b"meta:0:pcp=2"
+    assert [h.meta_bytes for h in connector._pcp_shard_hashers] == [b"meta:1:pcp=2"]
 
 
 def test_setup_cp_scoping_pcp1_scheduler_is_a_noop(hla):
@@ -2546,6 +2799,41 @@ def test_setup_cp_scoping_pcp1_scheduler_is_a_noop(hla):
     assert connector.pcp_world_size == 1
     assert connector.pcp_rank == 0
     assert connector._pcp_shard_hasher is None
+
+
+def test_setup_cp_scoping_worker_tp_gt_1_derives_pcp_shard_hasher(hla, monkeypatch):
+    """TP>1+PCP: state is sharded over the TP x PCP grid, so a worker derives
+    its own pcp namespace on top of its TP key."""
+    _patch_hasher_modules(monkeypatch)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.distributed",
+        SimpleNamespace(get_pcp_group=lambda: SimpleNamespace(rank_in_group=1)),
+    )
+    connector = _cp_setup_connector(
+        hla, hla.KVConnectorRole.WORKER, tp_rank=1, tp_size=4
+    )
+    connector.request_hasher = rank_hasher = object()
+    connector._setup_cp_scoping(_cp_vllm_config(tp=4, pcp=2))
+    assert connector.pcp_rank == 1
+    assert connector._pcp_shard_hasher.meta_bytes == b"meta:1:pcp=2"
+    assert connector._pcp_shard_hashers == []
+    assert connector.request_hasher is rank_hasher
+
+
+def test_setup_cp_scoping_scheduler_tp_gt_1_keeps_one_hasher_per_pcp_shard(
+    hla, monkeypatch
+):
+    """At TP>1 the scheduler keeps one hasher per pcp shard for the heat
+    refresh, next to its own pcp-namespaced chain."""
+    _patch_hasher_modules(monkeypatch)
+    connector = _cp_setup_connector(hla, hla.KVConnectorRole.SCHEDULER, tp_size=4)
+    connector._setup_cp_scoping(_cp_vllm_config(tp=4, pcp=3))
+    assert connector.request_hasher.meta_bytes == b"meta:0:pcp=3"
+    assert [h.meta_bytes for h in connector._pcp_shard_hashers] == [
+        b"meta:1:pcp=3",
+        b"meta:2:pcp=3",
+    ]
 
 
 def test_make_other_rank_hashers_covers_pcp_shards_at_tp1(hla, monkeypatch):
@@ -2764,20 +3052,23 @@ def test_scope_blocks_pcp_dcp_mla_dump_spreads_over_tp_replicas(hla):
             assert scoped[: end - start] == expected
             assert scoped_vllm[: end - start] == vllm[start:end]
             assert scoped_groups[: end - start] == groups[start:end]
-            # State is not dcp-sharded: it still spreads over the PCP ranks.
-            state_slice = state[dcp_rank : dcp_rank + 1]
-            if tp_rank:
-                state_slice = [b"rk:" + key for key in state_slice]
-            assert scoped[end - start :] == state_slice
+            # State is neither dcp-sharded nor pcp-replicated: every rank
+            # writes its whole section under its own (tp, pcp) namespace.
+            expected_state = state if tp_rank == 0 else [b"rk:" + key for key in state]
+            if dcp_rank:
+                expected_state = [b"pcp%d:" % dcp_rank + key for key in expected_state]
+            assert scoped[end - start :] == expected_state
+            assert scoped_vllm[end - start :] == vllm[n:]
+            assert scoped_groups[end - start :] == groups[n:]
             seen.extend(scoped[: end - start])
         assert seen == (
             ucm[:n] if dcp_rank == 0 else [b"dcp%d:" % dcp_rank + k for k in ucm[:n]]
         )
 
 
-def test_scope_blocks_pcp_dcp_non_mla_dumps_only_state_over_pcp(hla):
-    """Non-MLA + DCP: every (TP, dcp) full-attention key has one writer, so
-    only the state entries spread over the PCP ranks."""
+def test_scope_blocks_pcp_dcp_non_mla_keeps_state_per_pcp_namespace(hla):
+    """Non-MLA + DCP: every (TP, dcp) full-attention key has one writer; the
+    state entries keep a full section per (tp, pcp) namespace."""
     ucm = [b"a", b"b", b"s0", b"s1"]
     vllm = [1, 2, 3, 4]
     groups = [0, 0, 1, 1]
@@ -2790,13 +3081,15 @@ def test_scope_blocks_pcp_dcp_non_mla_dumps_only_state_over_pcp(hla):
                 ucm, vllm, groups, 0, True
             )
             fa = ucm[:2] if pcp_rank == 0 else [b"dcp1:" + k for k in ucm[:2]]
-            state = ucm[2:][pcp_rank : pcp_rank + 1]
+            state = list(ucm[2:])
             if tp_rank:
                 fa = [b"rk:" + key for key in fa]
                 state = [b"rk:" + key for key in state]
+            if pcp_rank:
+                state = [b"pcp%d:" % pcp_rank + key for key in state]
             assert scoped == fa + state
-            assert scoped_vllm == vllm[:2] + vllm[2:][pcp_rank : pcp_rank + 1]
-            assert scoped_groups == [0, 0, 1]
+            assert scoped_vllm == vllm
+            assert scoped_groups == groups
 
 
 def test_scope_blocks_pcp_dcp_tp1_keeps_full_attention_whole(hla):
@@ -2833,10 +3126,10 @@ def test_scope_blocks_pcp_dcp_full_grid_has_no_replicas(hla):
                 if dcp_rank == 0
                 else [b"dcp%d:" % dcp_rank + k for k in ucm[:n]]
             )
-            state_slice = state[pcp_rank : pcp_rank + 1]
-            if tp_rank:
-                state_slice = [b"rk:" + key for key in state_slice]
-            assert scoped == expected_fa + state_slice
+            expected_state = state if tp_rank == 0 else [b"rk:" + key for key in state]
+            if pcp_rank:
+                expected_state = [b"pcp%d:" % pcp_rank + key for key in expected_state]
+            assert scoped == expected_fa + expected_state
 
 
 def test_block_size_from_kv_cache_spec_scales_only_sharded_specs(hla):
@@ -2993,6 +3286,84 @@ def test_stage_scoping_scheduler_keeps_tp_rank_hashers(hla, monkeypatch, dcp, is
     assert seen == [(4, 1), (4, 2), (4, 3)]
 
 
+def _pcp_worker_state_key(hla, monkeypatch, config, tp_rank, pcp_rank, block):
+    """State key a worker derives for a block, through the real setup code.
+
+    The worker's TP rank hasher is the one the base connector builds: the
+    rank meta without the pcp namespace.
+    """
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.distributed",
+        SimpleNamespace(get_pcp_group=lambda: SimpleNamespace(rank_in_group=pcp_rank)),
+    )
+    worker = _cp_setup_connector(
+        hla, hla.KVConnectorRole.WORKER, tp_rank=tp_rank, tp_size=2
+    )
+    worker.request_hasher = _FakeMetaHasher(f"meta:{tp_rank}")
+    worker.pp_size = 2
+    worker.pp_rank = 1
+    worker._is_pp = True
+    worker._setup_cp_scoping(config)
+    worker._setup_stage_scoping(config)
+    stage_id = worker._stage_hasher(block)
+    tp_key = stage_id if tp_rank == 0 else worker.request_hasher(stage_id)
+    return worker._pcp_scope_state_ids([tp_key])[0]
+
+
+def test_stage_scoping_scheduler_chains_pcp_shards_onto_every_rank(hla, monkeypatch):
+    """TP>1+PCP+PP: a worker's state key is pcp(tp(stage(block))) and the heat
+    refresh derives every tp shard, every pcp shard and their combinations
+    on each PP stage, each one equal to what that worker writes."""
+    _patch_hasher_modules(monkeypatch)
+    config = _cp_vllm_config(tp=2, pcp=2)
+    config.model_config.hf_text_config = SimpleNamespace(num_hidden_layers=4)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.distributed.utils",
+        SimpleNamespace(
+            get_pp_indices=lambda layers, rank, size: (0, 2) if rank == 0 else (2, 4)
+        ),
+    )
+    connector = _cp_setup_connector(hla, hla.KVConnectorRole.SCHEDULER, tp_size=2)
+    connector.pp_size = 2
+    connector._is_pp = True
+    connector.request_hasher = _FakeMetaHasher("meta:0")
+    connector._seed = connector.request_hasher.seed
+    connector._setup_cp_scoping(config)
+    connector._setup_stage_scoping(config)
+    block = b"blk"
+    tp1 = _FakeMetaHasher("meta:1")
+    pcp1 = _FakeMetaHasher("meta:1:pcp=2")
+    stage1 = _FakeMetaHasher("meta:0:pp=1/2:l2-2")
+    # The chain carries the pcp namespace, so no key matches a non-PCP run's.
+    assert connector.request_hasher.meta_bytes == b"meta:0:pcp=2:pp=0/2:l0-2"
+    assert [hasher(block) for hasher in connector._other_rank_hashers] == [
+        tp1(block),
+        pcp1(block),
+        pcp1(tp1(block)),
+        stage1(block),
+        tp1(stage1(block)),
+        pcp1(stage1(block)),
+        pcp1(tp1(stage1(block))),
+    ]
+    # Each stage-1 worker writes one of those derived keys, and no two ranks
+    # share one: the pcp shard hasher and the TP rank hasher must not collapse
+    # onto the same namespace.
+    worker_keys = {
+        (tp_rank, pcp_rank): _pcp_worker_state_key(
+            hla, monkeypatch, config, tp_rank, pcp_rank, block
+        )
+        for tp_rank in (0, 1)
+        for pcp_rank in (0, 1)
+    }
+    assert worker_keys[(0, 0)] == stage1(block)
+    assert worker_keys[(1, 0)] == tp1(stage1(block))
+    assert worker_keys[(0, 1)] == pcp1(stage1(block))
+    assert worker_keys[(1, 1)] == pcp1(tp1(stage1(block)))
+    assert len(set(worker_keys.values())) == 4
+
+
 def _hotness_setup(hla, available_for, is_mla=True, pp_size=1, stage_hashers=None):
     """Scheduler stub whose hotness update is captured instead of performed.
 
@@ -3031,6 +3402,7 @@ def _hotness_setup(hla, available_for, is_mla=True, pp_size=1, stage_hashers=Non
     connector.is_mla = is_mla
     connector.tp_size = 2
     connector.use_layerwise = False
+    connector.supports_failed_recving = True
     connector.dcp_world_size = 2
     connector.requests_meta = {}
     hotness = MagicMock()
@@ -3578,6 +3950,31 @@ def test_cuda_blhnc_rejects_overlapping_group_ranges(cuda_blhnc_layout):
         layout._build_layout(tensors)
 
 
+class _FakeHLABlock:
+    def __init__(self, block_id: int):
+        self.block_id = block_id
+        self.ref_cnt = 1
+        self.is_null = block_id == 0
+
+
+class _FakeHLABlockPool:
+    def __init__(self, num_blocks: int = 32):
+        self.blocks = [_FakeHLABlock(i) for i in range(num_blocks)]
+        self.null_block = self.blocks[0]
+        self.touch_calls = []
+        self.free_calls = []
+
+    def touch(self, blocks):
+        self.touch_calls.append([b.block_id for b in blocks])
+        for block in blocks:
+            block.ref_cnt += 1
+
+    def free_blocks(self, blocks):
+        self.free_calls.append([b.block_id for b in blocks])
+        for block in blocks:
+            block.ref_cnt -= 1
+
+
 def _partial_manager(hla):
     hasher = runpy.run_path(ROOT / "ucm/integration/vllm/request_hasher.py")[
         "RequestHasher"
@@ -3848,6 +4245,8 @@ def test_get_num_new_matched_tokens_partial_is_opt_in(hla, partial_enabled):
     connector.is_mla = True
     connector.tp_size = 1
     connector.use_layerwise = False
+    connector.supports_failed_recving = True
+    connector.use_prefetch = True
     connector._prefetch_direct_hit_key_hotness = MagicMock()
     connector.dcp_world_size = 1
     connector.pp_size = 1
@@ -3898,6 +4297,7 @@ def _lookup_connector(hla, manager, available):
     connector.is_mla = True
     connector.tp_size = 1
     connector.use_layerwise = False
+    connector.supports_failed_recving = True
     connector._prefetch_direct_hit_key_hotness = MagicMock()
     connector.dcp_world_size = 1
     connector.pp_size = 1
@@ -4122,6 +4522,7 @@ def test_retained_hbm_partial_hit_uses_engine_dump_boundary(hla, state_connector
     connector._async_load_req_ids = set()
     connector._pending_async_load_dispatches = {}
     connector.use_layerwise = False
+    connector.supports_failed_recving = True
     blocks = SimpleNamespace(get_block_ids=lambda: req_meta.group_vllm_block_ids)
 
     # The engine keeps its local 6-token hit and cancels the external load.
@@ -4477,3 +4878,1348 @@ def test_partial_multimodal_hash_rejects_changed_image(hla):
 
     assert external == 8
     assert selected == {}
+
+
+class _InMemoryHLAStore:
+    def __init__(self):
+        self.keys: set[bytes] = set()
+        self.dumps: list[list[bytes]] = []
+
+    def lookup(self, block_ids: list[bytes]) -> list[bool]:
+        return [b in self.keys for b in block_ids]
+
+    def lookup_on_prefix(self, block_ids: list[bytes], start_index: int = 0) -> int:
+        idx = -1
+        for i in range(start_index, len(block_ids)):
+            if block_ids[i] in self.keys:
+                idx = i
+            else:
+                break
+        return idx
+
+    def record_dump(self, block_ids: list[bytes]) -> None:
+        if block_ids:
+            self.dumps.append(list(block_ids))
+            self.keys.update(block_ids)
+
+
+def _make_decode_state_connector(
+    hla,
+    store,
+    *,
+    block_size: int,
+    use_decode_offload: bool = True,
+    engine_keeps_decode_state: bool = False,
+    num_hash_lookahead_tokens: int = 0,
+    recompute_tokens: int = 1,
+):
+    kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            group(FullAttentionSpec(block_size=block_size), "fa"),
+            group(MambaSpec(block_size=block_size, mamba_cache_mode="align"), "mamba"),
+        ],
+        kv_cache_tensors=[],
+        hash_block_size=block_size,
+    )
+    hasher = runpy.run_path(ROOT / "ucm/integration/vllm/request_hasher.py")[
+        "RequestHasher"
+    ]("hla-decode-state-test")
+    hasher.num_hash_lookahead_tokens = num_hash_lookahead_tokens
+    manager = hla.KVCacheGroupManager(
+        kv_cache_config, _cp_vllm_config(), hasher, b"base-seed"
+    )
+    conn = hla.UCMHybridLinearAttentionConnector()
+    conn.group_manager = manager
+    conn.block_size = block_size
+    conn.hash_block_size = block_size
+    conn.persist_token_threshold = 0
+    conn.enable_record_traces = False
+    conn.is_mla = True
+    conn.tp_size = 1
+    conn.tp_rank = 0
+    conn.pp_size = 1
+    conn.pp_rank = 0
+    conn.dcp_world_size = 1
+    conn.dcp_rank = 0
+    conn.pcp_world_size = 1
+    conn.pcp_rank = 0
+    conn._is_pp = False
+    conn._stage_hasher = None
+    conn._stage_hashers = {}
+    conn._dcp_shard_hasher = None
+    conn._is_kv_consumer = False
+    conn.use_decode_offload = use_decode_offload
+    conn._engine_keeps_decode_state = engine_keeps_decode_state
+    conn.decode_dump_step_interval = 8
+    conn._decode_dump_cooldown = 0
+    conn.use_prefetch = False
+    conn.use_layerwise = False
+    conn.requests_meta = {}
+    conn._async_load_req_ids = set()
+    conn._pending_async_load_dispatches = {}
+    conn._pending_final_dump_dispatches = {}
+    conn._async_dump_req_ids = set()
+    conn._delay_free_req_ids = set()
+    conn._load_failed_req_ids = set()
+    conn._stage_id_cache = {}
+    conn._resumed_req_ids = set()
+    conn._use_boundary_state_offloads = False
+    conn.store = store
+    conn.request_hasher = hasher
+    conn._rank_consistency = SimpleNamespace(
+        lookup=lambda s, ids: s.lookup(ids),
+        lookup_on_prefix=lambda s, ids: s.lookup_on_prefix(ids),
+        lookup_on_reverse=lambda s, ids: s.lookup(ids),
+        lookup_all=lambda s, ids: s.lookup(ids),
+    )
+    conn._get_full_hit_recompute_tokens = lambda: recompute_tokens
+    conn._prefetch_direct_hit_key_hotness = lambda *a, **kw: None
+    conn._update_hit_key_hotness = lambda *a, **kw: None
+    conn._skip_failed_load = lambda req_id: False
+    conn._clear_load_failure = lambda req_id: None
+    conn._record_meta_preemptions = lambda out: (set(), set())
+    conn._should_defer_decode_dump = lambda pending_final: (
+        conn.use_decode_offload
+        and conn.decode_dump_step_interval > 1
+        and conn._decode_dump_cooldown > 0
+        and not pending_final
+    )
+    conn._update_decode_dump_cooldown = lambda deferred, emitted: None
+    conn.pinned_calls: list[list[int]] = []
+    conn._pin_dump_blocks = lambda block_ids: (
+        conn.pinned_calls.append(list(block_ids)) or len(conn.pinned_calls)
+    )
+    conn._queue_final_dump_dispatch = lambda req_id, dispatch=None: (
+        (
+            conn._pending_final_dump_dispatches.__setitem__(req_id, dispatch)
+            if dispatch is not None
+            else None
+        ),
+        conn._delay_free_req_ids.add(req_id),
+    )
+    conn._retire_finished_req_id = lambda req_id, resumed: conn.requests_meta.pop(
+        req_id, None
+    )
+    conn._reconcile_retained_hbm_partial_hit = lambda *a, **kw: None
+    return conn
+
+
+def _run_hla_decode_lifecycle(
+    hla,
+    *,
+    block_size: int,
+    prompt_len: int,
+    output_len: int,
+    use_boundary_offloads: bool,
+    engine_keeps_decode_state: bool,
+    async_sched: bool = False,
+    step_tokens: int = 1,
+    use_decode_offload: bool = True,
+    zero_live_mamba_on_decode: bool = False,
+    zero_final_mamba: bool = False,
+    num_hash_lookahead_tokens: int = 0,
+    recompute_tokens: int = 1,
+    retire_non_kept_mamba_blocks: bool = False,
+):
+    store = _InMemoryHLAStore()
+    conn = _make_decode_state_connector(
+        hla,
+        store,
+        block_size=block_size,
+        use_decode_offload=use_decode_offload,
+        engine_keeps_decode_state=engine_keeps_decode_state,
+        num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        recompute_tokens=recompute_tokens,
+    )
+    prompt_tokens = list(range(1, prompt_len + 1))
+    gen_tokens = list(range(100001, 100001 + output_len))
+    req1 = SimpleNamespace(
+        request_id="req1",
+        all_token_ids=list(prompt_tokens),
+        num_tokens=prompt_len,
+        num_prompt_tokens=prompt_len,
+        max_tokens=output_len,
+        num_computed_tokens=0,
+        num_output_placeholders=0,
+        status=SimpleNamespace(name="RUNNING"),
+        mm_features=[],
+        lora_request=None,
+        cache_salt=None,
+        prompt_embeds=None,
+    )
+    assert conn.get_num_new_matched_tokens(req1, 0) == (0, False)
+    num_prefill_blocks = (prompt_len + block_size - 1) // block_size
+    fa_blocks = list(range(1, num_prefill_blocks + 1))
+    mamba_blocks = [0] * (num_prefill_blocks - 1) + [1000 + num_prefill_blocks]
+    prefill_cp_pos = ((prompt_len - 1) // block_size) * block_size
+    prefill_offloads = {}
+    if prefill_cp_pos > 0:
+        cp_idx = prefill_cp_pos // block_size - 1
+        mamba_blocks[cp_idx] = 1000 + cp_idx + 1
+        if use_boundary_offloads:
+            prefill_offloads["req1"] = [(1, mamba_blocks[cp_idx], prefill_cp_pos)]
+    conn.update_state_after_alloc(
+        req1, SimpleNamespace(get_block_ids=lambda: (fa_blocks, mamba_blocks)), 0
+    )
+
+    block_state_0 = (
+        SimpleNamespace(
+            boundary_state_offloads=prefill_offloads,
+            resolve_block_ids=lambda rid: (list(fa_blocks), list(mamba_blocks)),
+        )
+        if use_boundary_offloads
+        else None
+    )
+    meta0 = conn.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(
+                    req_id="req1",
+                    block_ids=(fa_blocks, mamba_blocks),
+                    num_computed_tokens=0,
+                )
+            ],
+            scheduled_cached_reqs=[],
+            num_scheduled_tokens={"req1": prompt_len},
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+            kv_connector_block_state=block_state_0,
+        )
+    )
+    if "req1" in meta0.request_meta:
+        store.record_dump(meta0.request_meta["req1"].dump_block_ids[0])
+
+    req1.num_computed_tokens = prompt_len
+    req1.all_token_ids.append(gen_tokens[0])
+    req1.num_tokens = len(req1.all_token_ids)
+    next_fa_id = 500
+    next_mamba_id = 2000
+    decode_state_dumps = 0
+    emitted_gen = 1
+
+    while emitted_gen < output_len:
+        computed_before = req1.num_computed_tokens
+        sched_n = min(step_tokens, output_len - emitted_gen)
+        computed_after = computed_before + sched_n
+        new_fa = []
+        new_mamba = []
+        while len(fa_blocks) * block_size < computed_after:
+            next_fa_id += 1
+            fa_blocks.append(next_fa_id)
+            new_fa.append(next_fa_id)
+            next_mamba_id += 1
+            mamba_blocks.append(next_mamba_id)
+            new_mamba.append(next_mamba_id)
+        if async_sched:
+            req1.num_output_placeholders = 1
+        if zero_live_mamba_on_decode:
+            live_mamba = [
+                0 if i >= num_prefill_blocks else b for i, b in enumerate(mamba_blocks)
+            ]
+        elif retire_non_kept_mamba_blocks:
+            cur_idx = (computed_before - 1) // block_size
+            kept_decode_idx = (
+                (computed_before // block_size) - 1 if engine_keeps_decode_state else -1
+            )
+            live_mamba = [
+                (
+                    b
+                    if i >= cur_idx
+                    or (i == kept_decode_idx and i >= prompt_len // block_size)
+                    else 0
+                )
+                for i, b in enumerate(mamba_blocks)
+            ]
+        else:
+            live_mamba = list(mamba_blocks)
+        block_state_s = (
+            SimpleNamespace(
+                boundary_state_offloads={},
+                resolve_block_ids=lambda rid, lm=live_mamba: (
+                    list(fa_blocks),
+                    list(lm),
+                ),
+            )
+            if use_boundary_offloads
+            else None
+        )
+        meta_s = conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=[
+                    SimpleNamespace(
+                        req_id="req1",
+                        new_block_ids=(new_fa, new_mamba),
+                        resumed_from_preemption=False,
+                        num_computed_tokens=computed_before,
+                    )
+                ],
+                num_scheduled_tokens={"req1": sched_n},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+                kv_connector_block_state=block_state_s,
+            )
+        )
+        if "req1" in meta_s.request_meta:
+            dispatch = meta_s.request_meta["req1"]
+            decode_state_dumps += sum(1 for gid in dispatch.dump_group_ids if gid == 1)
+            store.record_dump(dispatch.dump_block_ids[0])
+        req1.num_computed_tokens = computed_after
+        for k in range(sched_n):
+            req1.all_token_ids.append(gen_tokens[emitted_gen + k])
+        emitted_gen += sched_n
+        req1.num_tokens = len(req1.all_token_ids)
+        req1.num_output_placeholders = 0
+
+    req1.status = SimpleNamespace(name="FINISHED_LENGTH_CAPPED")
+    final_mamba = [0] * len(mamba_blocks) if zero_final_mamba else list(mamba_blocks)
+    delay_free, _ = conn.request_finished_all_groups(req1, (fa_blocks, final_mamba))
+    decode_pins_before_finish = len(conn.pinned_calls)
+    meta_fin = conn.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=[],
+            num_scheduled_tokens={},
+            finished_req_ids={"req1"},
+            preempted_req_ids=set(),
+            kv_connector_block_state=(
+                SimpleNamespace(boundary_state_offloads={}, resolve_block_ids=None)
+                if use_boundary_offloads
+                else None
+            ),
+        )
+    )
+    final_state_dumps = 0
+    if "req1" in meta_fin.request_meta:
+        dispatch = meta_fin.request_meta["req1"]
+        final_state_dumps = sum(1 for gid in dispatch.dump_group_ids if gid == 1)
+        store.record_dump(dispatch.dump_block_ids[0])
+
+    # Simulate cleared HBM: lookup full prompt + output from empty local HBM.
+    req2_tokens = prompt_tokens + gen_tokens
+    req2 = SimpleNamespace(
+        request_id="req2",
+        all_token_ids=req2_tokens,
+        num_tokens=len(req2_tokens),
+        num_prompt_tokens=len(req2_tokens),
+        max_tokens=16,
+        num_computed_tokens=0,
+        status=SimpleNamespace(name="WAITING"),
+        mm_features=[],
+        lora_request=None,
+        cache_salt=None,
+        prompt_embeds=None,
+    )
+    hit_tokens, _ = conn.get_num_new_matched_tokens(req2, 0)
+    return SimpleNamespace(
+        hit_blocks=hit_tokens // block_size,
+        delay_free=delay_free,
+        decode_state_dumps=decode_state_dumps,
+        final_state_dumps=final_state_dumps,
+        decode_pins_before_finish=decode_pins_before_finish,
+        store_keys=len(store.keys),
+    )
+
+
+@pytest.mark.parametrize(
+    "block_size,prompt_len,output_len,expected_decode_dumps,expected_hits",
+    [
+        (1024, 1024, 10240, 9, 10),
+        (1024, 8192, 2048, 1, 9),
+        (640, 640, 2048, 3, 4),
+    ],
+)
+def test_v035_dumps_each_crossed_decode_mamba_boundary(
+    hla, block_size, prompt_len, output_len, expected_decode_dumps, expected_hits
+):
+    res = _run_hla_decode_lifecycle(
+        hla,
+        block_size=block_size,
+        prompt_len=prompt_len,
+        output_len=output_len,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=True,
+    )
+    assert res.decode_state_dumps == expected_decode_dumps
+    assert res.final_state_dumps == 0
+    assert res.hit_blocks == expected_hits
+
+
+def test_v035_skips_null_final_mamba_block(hla):
+    res = _run_hla_decode_lifecycle(
+        hla,
+        block_size=640,
+        prompt_len=640,
+        output_len=642,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=True,
+        step_tokens=3,
+    )
+    assert res.decode_state_dumps == 0
+    assert res.final_state_dumps == 1
+    assert res.delay_free is True
+    assert res.hit_blocks == 2
+
+    res_zero = _run_hla_decode_lifecycle(
+        hla,
+        block_size=640,
+        prompt_len=640,
+        output_len=642,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=True,
+        step_tokens=3,
+        zero_final_mamba=True,
+    )
+    assert res_zero.decode_state_dumps == 0
+    assert res_zero.final_state_dumps == 0
+    # Prompt boundary dumped at prefill; zeroed decode/final state is skipped.
+    assert res_zero.hit_blocks == 1
+
+
+def test_v035_decode_offload_boundary_plus_one_hits_previous_block(hla):
+    res = _run_hla_decode_lifecycle(
+        hla,
+        block_size=1024,
+        prompt_len=1024,
+        output_len=3073,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=True,
+        recompute_tokens=2,
+    )
+    assert res.decode_state_dumps == 3
+    assert res.final_state_dumps == 0
+    assert res.hit_blocks == 3
+
+
+def test_v035_decode_offload_mtp_lookahead_dumps_after_lookahead_lag(hla):
+    res = _run_hla_decode_lifecycle(
+        hla,
+        block_size=640,
+        prompt_len=640,
+        output_len=1921,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=True,
+        step_tokens=2,
+        num_hash_lookahead_tokens=5,
+        recompute_tokens=7,
+        retire_non_kept_mamba_blocks=True,
+    )
+    assert res.decode_state_dumps == 2
+    assert res.final_state_dumps == 0
+    assert res.hit_blocks == 3
+
+
+@pytest.mark.parametrize(
+    "use_boundary_state_offloads,engine_keeps_decode,is_decode,expected_pending",
+    [
+        (False, True, True, 0),
+        (True, False, True, 0),
+        (True, True, False, 0),
+        (True, True, True, 8),
+    ],
+)
+def test_lookahead_pending_boundary_clears_when_not_engine_kept(
+    hla,
+    state_connector,
+    use_boundary_state_offloads,
+    engine_keeps_decode,
+    is_decode,
+    expected_pending,
+):
+    connector = _prepare_decode_offload_state_connector(hla, state_connector)
+    connector._engine_keeps_decode_state = engine_keeps_decode
+    connector.group_manager.request_hasher = SimpleNamespace(
+        num_hash_lookahead_tokens=5
+    )
+    req_meta = hla.HLARequestMeta(
+        num_token_ids=4 if is_decode else 8,
+        token_processed=9,
+        pending_state_boundary=8,
+        group_ucm_block_ids=[[b"fa0"], []],
+        group_vllm_block_ids=[[11, 12, 13], [21, 22, 23]],
+        request=SimpleNamespace(
+            request_id="req", all_token_ids=list(range(10)), num_computed_tokens=9
+        ),
+    )
+
+    connector._generate_hla_dispatch_meta(
+        req_meta,
+        1,
+        ([], []),
+        need_load=False,
+        request_id="req",
+        use_boundary_state_offloads=use_boundary_state_offloads,
+        computed_tokens=9,
+    )
+
+    assert req_meta.pending_state_boundary == expected_pending
+
+
+def test_decode_cooldown_refreshes_hashes_when_boundary_offloads_present(hla):
+    store = _InMemoryHLAStore()
+    conn = _make_decode_state_connector(
+        hla,
+        store,
+        block_size=640,
+        use_decode_offload=True,
+        engine_keeps_decode_state=True,
+    )
+    conn._decode_dump_cooldown = 4
+    tokens = list(range(1, 1283))
+    req = SimpleNamespace(
+        request_id="req1",
+        all_token_ids=tokens,
+        num_tokens=len(tokens),
+        num_prompt_tokens=640,
+        max_tokens=1024,
+        num_computed_tokens=1281,
+        num_output_placeholders=0,
+        status=SimpleNamespace(name="RUNNING"),
+        mm_features=[],
+        lora_request=None,
+        cache_salt=None,
+        prompt_embeds=None,
+    )
+    fa_hashes = conn.group_manager.compute_block_hashes(
+        conn.group_manager.groups_by_id[0], req
+    )
+    assert len(fa_hashes) == 2
+    req_meta = hla.HLARequestMeta(
+        num_token_ids=640,
+        token_processed=1281,
+        group_next_dump_block=[1, 0],
+        group_ucm_block_ids=[[fa_hashes[0]], []],
+        group_vllm_block_ids=[[11, 12, 13], [21, 22, 23]],
+        request=req,
+    )
+    conn.requests_meta = {"req1": req_meta}
+    expected_state_key = conn.group_manager.compute_mamba_align_state_hash(
+        conn.group_manager.groups_by_id[1], 1280, [fa_hashes, []]
+    )
+
+    meta = conn.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=[
+                SimpleNamespace(
+                    req_id="req1",
+                    new_block_ids=([], []),
+                    resumed_from_preemption=False,
+                    num_computed_tokens=1281,
+                )
+            ],
+            num_scheduled_tokens={"req1": 1},
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+            kv_connector_block_state=SimpleNamespace(
+                boundary_state_offloads={"req1": [(1, 99, 1280)]},
+                resolve_block_ids=lambda _rid: ([11, 12, 13], [21, 22, 23]),
+            ),
+        )
+    )
+
+    assert len(req_meta.group_ucm_block_ids[0]) == 2
+    dispatch = meta.request_meta["req1"]
+    assert (expected_state_key, 99) in list(zip(*dispatch.dump_block_ids))
+
+
+def _prepare_decode_offload_state_connector(hla, state_connector):
+    state_connector.use_decode_offload = True
+    state_connector._engine_keeps_decode_state = True
+    state_connector.is_mla = False
+    state_connector.group_manager.full_attn_groups = [
+        state_connector.group_manager.groups_by_id[0]
+    ]
+    state_connector.group_manager.state_groups = [
+        state_connector.group_manager.groups_by_id[1]
+    ]
+    state_connector.group_manager.compute_mamba_align_state_hash = MagicMock(
+        side_effect=lambda _g, seq_len, _ids: f"state-{seq_len}".encode()
+    )
+    state_connector.group_manager.compute_all_group_block_ids = MagicMock(
+        return_value=[[], []]
+    )
+    state_connector._should_defer_decode_dump = lambda _pending: False
+    state_connector._update_decode_dump_cooldown = lambda _deferred, _emitted: None
+    state_connector._reconcile_retained_hbm_partial_hit = lambda *a, **kw: None
+    return state_connector
+
+
+def test_decode_offload_prefill_step_end_and_engine_offer_priority(
+    hla, state_connector
+):
+    connector = _prepare_decode_offload_state_connector(hla, state_connector)
+    req_meta = hla.HLARequestMeta(
+        num_token_ids=12,
+        token_processed=0,
+        group_ucm_block_ids=[[b"fa0", b"fa1", b"fa2"], []],
+        group_vllm_block_ids=[[11, 12, 13], [21, 22, 23]],
+        request=SimpleNamespace(
+            request_id="req", all_token_ids=list(range(12)), num_computed_tokens=0
+        ),
+    )
+    connector.requests_meta = {"req": req_meta}
+
+    meta1 = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(
+                    req_id="req",
+                    block_ids=([11, 12, 13], [21, 22, 23]),
+                    num_computed_tokens=0,
+                )
+            ],
+            scheduled_cached_reqs=[],
+            num_scheduled_tokens={"req": 4},
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+            kv_connector_block_state=SimpleNamespace(
+                boundary_state_offloads={}, resolve_block_ids=None
+            ),
+        )
+    )
+    d1 = meta1.request_meta["req"]
+    assert d1.dump_block_ids == ([b"fa0", b"state-4"], [11, 21])
+    assert d1.dump_group_ids == [0, 1]
+
+    req_meta.request.num_computed_tokens = 4
+    meta2 = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=[
+                SimpleNamespace(
+                    req_id="req",
+                    new_block_ids=([], []),
+                    resumed_from_preemption=False,
+                    num_computed_tokens=4,
+                )
+            ],
+            num_scheduled_tokens={"req": 4},
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+            kv_connector_block_state=SimpleNamespace(
+                boundary_state_offloads={"req": [(1, 99, 8)]},
+                resolve_block_ids=lambda _rid: ([11, 12, 13], [21, 22, 23]),
+            ),
+        )
+    )
+    d2 = meta2.request_meta["req"]
+    assert d2.dump_block_ids == ([b"fa1", b"state-8"], [12, 99])
+    assert d2.dump_group_ids == [0, 1]
+
+    req_meta.request.num_computed_tokens = 8
+    meta3 = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=[
+                SimpleNamespace(
+                    req_id="req",
+                    new_block_ids=([], []),
+                    resumed_from_preemption=False,
+                    num_computed_tokens=8,
+                )
+            ],
+            num_scheduled_tokens={"req": 4},
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+            kv_connector_block_state=SimpleNamespace(
+                boundary_state_offloads={"req": [(1, 0, 12)]},
+                resolve_block_ids=lambda _rid: ([11, 12, 13], [21, 22, 23]),
+            ),
+        )
+    )
+    d3 = meta3.request_meta["req"]
+    assert d3.dump_block_ids == ([b"fa2", b"state-12"], [13, 23])
+    assert d3.dump_group_ids == [0, 1]
+
+
+def test_decode_offload_same_step_step_end_does_not_drop_smaller_engine_offer(
+    hla, state_connector
+):
+    connector = _prepare_decode_offload_state_connector(hla, state_connector)
+    req_meta = hla.HLARequestMeta(
+        num_token_ids=8,
+        token_processed=0,
+        group_ucm_block_ids=[[b"fa0", b"fa1"], []],
+        group_vllm_block_ids=[[11, 12], [21, 22]],
+        request=SimpleNamespace(
+            request_id="req", all_token_ids=list(range(8)), num_computed_tokens=0
+        ),
+    )
+    connector.requests_meta = {"req": req_meta}
+
+    meta = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(
+                    req_id="req",
+                    block_ids=([11, 12], [21, 22]),
+                    num_computed_tokens=0,
+                )
+            ],
+            scheduled_cached_reqs=[],
+            num_scheduled_tokens={"req": 8},
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+            kv_connector_block_state=SimpleNamespace(
+                boundary_state_offloads={"req": [(1, 99, 4)]},
+                resolve_block_ids=None,
+            ),
+        )
+    )
+    dispatch = meta.request_meta["req"]
+    assert dispatch.dump_block_ids == (
+        [b"fa0", b"fa1", b"state-8", b"state-4"],
+        [11, 12, 22, 99],
+    )
+    assert dispatch.dump_group_ids == [0, 0, 1, 1]
+
+
+def test_decode_offload_mid_block_prefill_crossing_does_not_arm_pending_boundary(
+    hla, state_connector
+):
+    connector = _prepare_decode_offload_state_connector(hla, state_connector)
+    req_meta = hla.HLARequestMeta(
+        num_token_ids=6,
+        token_processed=0,
+        group_ucm_block_ids=[[b"fa0"], []],
+        group_vllm_block_ids=[[11, 12], [21, 22]],
+        request=SimpleNamespace(
+            request_id="req", all_token_ids=list(range(6)), num_computed_tokens=0
+        ),
+    )
+    connector.requests_meta = {"req": req_meta}
+
+    meta0 = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(
+                    req_id="req",
+                    block_ids=([11, 12], [21, 22]),
+                    num_computed_tokens=0,
+                )
+            ],
+            scheduled_cached_reqs=[],
+            num_scheduled_tokens={"req": 6},
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+            kv_connector_block_state=SimpleNamespace(
+                boundary_state_offloads={}, resolve_block_ids=None
+            ),
+        )
+    )
+    assert meta0.request_meta["req"].dump_block_ids == ([b"fa0"], [11])
+    assert req_meta.pending_state_boundary == 0
+
+    req_meta.request.num_computed_tokens = 6
+    req_meta.request.all_token_ids.append(6)
+    meta1 = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=[
+                SimpleNamespace(
+                    req_id="req",
+                    new_block_ids=([], []),
+                    resumed_from_preemption=False,
+                    num_computed_tokens=6,
+                )
+            ],
+            num_scheduled_tokens={"req": 1},
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+            kv_connector_block_state=SimpleNamespace(
+                boundary_state_offloads={},
+                resolve_block_ids=lambda _rid: ([11, 12], [21, 22]),
+            ),
+        )
+    )
+    assert "req" not in meta1.request_meta
+
+
+@pytest.mark.parametrize(
+    "async_sched,step_tokens",
+    [(False, 1), (True, 1), (False, 3)],
+)
+def test_v034_dumps_each_crossed_decode_mamba_boundary(hla, async_sched, step_tokens):
+    res = _run_hla_decode_lifecycle(
+        hla,
+        block_size=640,
+        prompt_len=640,
+        output_len=2048,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=False,
+        async_sched=async_sched,
+        step_tokens=step_tokens,
+    )
+    assert res.decode_state_dumps == 3
+    assert res.final_state_dumps == 0
+    assert res.hit_blocks == 4
+
+
+def test_v034_finish_dumps_pending_crossed_boundary_on_multitoken_step(hla):
+    # Last multi-token decode step (1279 -> 1281) crosses 1280 and finishes
+    # immediately; request_finished_all_groups must dump pending boundary 1280.
+    res = _run_hla_decode_lifecycle(
+        hla,
+        block_size=640,
+        prompt_len=640,
+        output_len=642,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=False,
+        step_tokens=3,
+    )
+    assert res.decode_state_dumps == 0
+    assert res.final_state_dumps == 1
+    assert res.delay_free is True
+    assert res.hit_blocks == 2
+
+    # If the final block table already zeroed the slot, skip safely.
+    res_zero = _run_hla_decode_lifecycle(
+        hla,
+        block_size=640,
+        prompt_len=640,
+        output_len=642,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=False,
+        step_tokens=3,
+        zero_final_mamba=True,
+    )
+    assert res_zero.decode_state_dumps == 0
+    assert res_zero.final_state_dumps == 0
+    # Prompt boundary dumped at prefill; zeroed decode/final state is skipped.
+    assert res_zero.hit_blocks == 1
+
+
+def test_v034_skips_freed_zero_mamba_block_from_resolve_block_ids(hla):
+    res = _run_hla_decode_lifecycle(
+        hla,
+        block_size=640,
+        prompt_len=640,
+        output_len=2048,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=False,
+        zero_live_mamba_on_decode=True,
+    )
+    assert res.decode_state_dumps == 0
+    # Prompt boundary dumped at prefill; zeroed decode/final state is skipped.
+    assert res.hit_blocks == 1
+
+
+def test_legacy_no_block_state_dumps_decode_mamba_boundaries(hla):
+    res = _run_hla_decode_lifecycle(
+        hla,
+        block_size=640,
+        prompt_len=640,
+        output_len=2048,
+        use_boundary_offloads=False,
+        engine_keeps_decode_state=False,
+    )
+    assert res.decode_state_dumps == 3
+    assert res.final_state_dumps == 0
+    assert res.hit_blocks == 4
+
+
+def test_decode_offload_disabled_skips_decode_dumps(hla):
+    res = _run_hla_decode_lifecycle(
+        hla,
+        block_size=640,
+        prompt_len=640,
+        output_len=2048,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=True,
+        use_decode_offload=False,
+    )
+    assert res.decode_state_dumps == 0
+    assert res.final_state_dumps == 0
+    # The prompt boundary state dumped at the prefill step is reusable.
+    assert res.hit_blocks == 1
+
+
+@pytest.mark.parametrize(
+    "has_hook,prefix_caching,kv_retention,cfg_retention,expected",
+    [
+        (True, True, 0, None, True),
+        (True, True, None, 0, True),
+        (True, True, None, None, False),
+        (True, False, 0, 0, False),
+        (False, True, 0, 0, False),
+    ],
+)
+def test_detect_engine_keeps_decode_mamba_state(
+    hla, monkeypatch, has_hook, prefix_caching, kv_retention, cfg_retention, expected
+):
+    fake_mamba = types.SimpleNamespace()
+    if has_hook:
+        fake_mamba.cache_blocks_on_free = lambda self, request: None
+    fake_mod = types.ModuleType("vllm.v1.core.single_type_kv_cache_manager")
+    fake_mod.MambaManager = fake_mamba
+    monkeypatch.setitem(
+        sys.modules, "vllm.v1.core.single_type_kv_cache_manager", fake_mod
+    )
+    vllm_cfg = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=prefix_caching,
+            prefix_cache_retention_interval=cfg_retention,
+        )
+    )
+    kv_cfg = SimpleNamespace(prefix_cache_retention_interval=kv_retention)
+    assert hla._detect_engine_keeps_decode_mamba_state(vllm_cfg, kv_cfg) is expected
+
+
+def _defer_finalize_hla_connector(hla, *, layerwise: bool):
+    cls = (
+        hla.UCMHybridLinearAttentionLayerWiseConnector
+        if layerwise
+        else hla.UCMHybridLinearAttentionConnector
+    )
+    connector = cls()
+    connector.use_decode_offload = True
+    connector._wait_for_save_called = False
+    connector._flushed_final_dump_req_ids = set()
+    connector._reported_dump_batch_id = False
+    connector._open_dump_batch_ids = set()
+    connector._dump_batches_reaped_this_step = False
+    connector._failure_req_ids = set()
+    connector._pending_hla_loads = {}
+    connector._finished_async_load_req_ids = set()
+    connector._failed_hla_loads = set()
+    connector._dump_batches = []
+    connector._dump_tasks = []
+    connector._dump_plan = None
+    connector._dumped_layers = set()
+    connector._dumped_group_slots = set()
+    connector._submitted_group_slots = set()
+    connector._waited_group_slots = set()
+    connector._step_dumped_req_ids = set()
+    connector._step_dumped_state = False
+    connector._async_dump_req_ids = set()
+    connector._finished_dumping_req_ids = set()
+    connector._dump_event_refs = {}
+    connector._save_bytes_total = 0
+    connector._load_bytes_total = 0
+    connector._load_bytes_recorded = False
+    connector.is_save = False
+    connector.need_load = False
+    connector.enable_event_sync = True
+    connector._state_group_ids = {0}
+    connector._connector_worker_meta = hla.HLAWorkerMetadata(is_mla=False)
+    connector.tp_rank = 0
+    connector.tp_size = 1
+    connector.dcp_rank = 0
+    connector.dcp_world_size = 1
+    connector.pcp_rank = 0
+    connector.pcp_world_size = 1
+    connector.is_mla = False
+    connector._scope_blocks = lambda ucm, vllm, gids, n, is_dump: (
+        list(ucm),
+        list(ucm),
+        list(vllm),
+        list(gids),
+    )
+    connector._keep_owned = lambda ctx, ucm, vllm, gids: (ctx, ucm, vllm, gids)
+
+    event_seq = [10]
+    destroyed = []
+
+    def next_event():
+        val = event_seq[0]
+        event_seq[0] += 1
+        return val
+
+    connector._get_event_handle = next_event
+    connector.device = SimpleNamespace(destroy_event_handle=destroyed.append)
+
+    class FakeStore:
+        def __init__(self):
+            self.tasks = []
+
+        def check(self, task):
+            return task["done"]
+
+    connector.store = FakeStore()
+    submitted = []
+    finished_dumps = []
+
+    def submit_dump(store, block_ids_by_request, keys, slots, ptrs, event_handle):
+        task = {
+            "keys": list(keys),
+            "slots": list(slots),
+            "event": event_handle,
+            "done": False,
+        }
+        store.tasks.append(task)
+        submitted.append(task)
+        return task
+
+    connector._rank_consistency = SimpleNamespace(
+        submit_dump=submit_dump,
+        wait_dump=lambda task: None,
+        finish_dump=lambda req_ids: finished_dumps.append(set(req_ids)),
+    )
+    layout = object.__new__(hla.HybridLinearAttentionLayout)
+    layout.width = 1
+    layout.direct_group_bytes = {0: 16}
+    layout.layer_column_bytes = {"full0": 8, "tail0": 4, "mtp0": 4}
+    layout.extract_block_addrs = lambda vllm_ids, gids: np.zeros(
+        (len(vllm_ids), 1), dtype=np.uint64
+    )
+    layout.extract_layer_addrs = lambda layer_name, vllm_ids: np.zeros(
+        (len(vllm_ids), 1), dtype=np.uint64
+    )
+    layout.group_pairs = {0: {0, 1}}
+    connector.kv_cache_layout = layout
+    if layerwise:
+        connector.layer_order = ["full0", "tail0", "mtp0"]
+        connector.checkpoint_windows = [["full0"], ["tail0"], ["mtp0"]]
+        connector._checkpoint_to_window = {"full0": 0}
+        connector.layer_to_group = {"full0": 0, "tail0": 0, "mtp0": 0}
+        connector.layer_to_slot = {"full0": 0, "tail0": 1, "mtp0": 2}
+        connector._max_slot = 2
+        connector._deferred_dump_layers = {"mtp0"}
+        connector._group_commit_layer = {0: "mtp0"}
+        connector.kv_cache_layout.group_pairs = {0: {0, 1, 2}}
+
+    def bind(metadata):
+        connector._connector_metadata = metadata
+        connector._wait_for_save_called = False
+        connector._flushed_final_dump_req_ids = set()
+        connector._reported_dump_batch_id = False
+        connector._dump_batches_reaped_this_step = False
+
+    connector._get_connector_metadata = lambda: connector._connector_metadata
+    connector._poll_pending_hla_loads = lambda: set()
+    connector._record_load_bytes = lambda: None
+    connector._bind = bind
+    return connector, submitted, event_seq, destroyed, finished_dumps
+
+
+def _req_meta(keys, vllm_ids, gids=None):
+    return SimpleNamespace(
+        dump_block_ids=(list(keys), list(vllm_ids)),
+        dump_group_ids=list(gids if gids is not None else [0] * len(keys)),
+        dump_full_attn_count=0,
+    )
+
+
+def test_hla_layerwise_defer_finalize_aclgraph_splits_finished_and_active(hla):
+    conn, submitted, event_seq, _destroyed, _fin = _defer_finalize_hla_connector(
+        hla, layerwise=True
+    )
+    meta = hla.UCMConnectorMetadata(
+        {
+            "r_fin": _req_meta([b"fin_0"], [1]),
+            "r_active": _req_meta([b"act_0"], [2]),
+        },
+        set(),
+        dump_batch_id=7,
+    )
+    conn._bind(meta)
+
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    assert conn._wait_for_save_called is False
+    assert conn._dumped_layers == set()
+    assert conn._dumped_group_slots == set()
+    assert conn._dump_tasks == []
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+    assert {(k, s) for t in submitted for k, s in zip(t["keys"], t["slots"])} == {
+        (b"fin_0", 0),
+        (b"fin_0", 1),
+        (b"fin_0", 2),
+    }
+    assert all(t["event"] == 10 for t in submitted)
+
+    # Complete r_fin before wait_for_save to ensure wait_for_save does not
+    # re-add r_fin to _async_dump_req_ids.
+    for t in submitted:
+        t["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin"}, None)
+    assert "r_fin" not in conn._async_dump_req_ids
+
+    # Simulate speculator.propose() advancing the compute stream.
+    event_seq[0] = 20
+    conn.wait_for_save()
+
+    pairs = [(k, s) for t in submitted for k, s in zip(t["keys"], t["slots"])]
+    assert len(pairs) == len(set(pairs)) == 6
+    active_tasks = [t for t in submitted if b"act_0" in t["keys"]]
+    assert len(active_tasks) == 3
+    assert all(t["event"] == 20 for t in active_tasks)
+    assert "r_fin" not in conn._async_dump_req_ids
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+
+    for t in active_tasks:
+        t["done"] = True
+    conn._dump_batches_reaped_this_step = False
+    assert conn.get_finished(set()) == (None, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {7: 1}
+
+
+def test_hla_layerwise_defer_finalize_eager_holds_r_fin_until_target_tasks_finish(hla):
+    conn, submitted, event_seq, _destroyed, _fin = _defer_finalize_hla_connector(
+        hla, layerwise=True
+    )
+    meta = hla.UCMConnectorMetadata(
+        {
+            "r_fin": _req_meta([b"fin_0"], [1]),
+            "r_active": _req_meta([b"act_0"], [2]),
+        },
+        set(),
+        dump_batch_id=9,
+    )
+    conn._bind(meta)
+
+    # Eager target forward submits slot 0 for both requests.
+    conn.save_kv_layer("full0", None, None)
+    assert len(submitted) == 1
+    assert set(submitted[0]["keys"]) == {b"fin_0", b"act_0"}
+    assert submitted[0]["slots"] == [0, 0]
+    assert submitted[0]["event"] == 10
+
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    assert conn._wait_for_save_called is False
+    assert conn._dumped_layers == {"full0"}
+    assert conn._dumped_group_slots == {(0, 0)}
+    assert len(conn._dump_tasks) == 1
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+    flush_tasks = submitted[1:]
+    assert {(k, s) for t in flush_tasks for k, s in zip(t["keys"], t["slots"])} == {
+        (b"fin_0", 1),
+        (b"fin_0", 2),
+    }
+
+    # Even if r_fin's tail/commit finish early, slot 0 is still in flight.
+    for t in flush_tasks:
+        t["done"] = True
+    assert conn.get_finished(set()) == (None, None)
+
+    event_seq[0] = 20
+    conn.wait_for_save()
+    pairs = [(k, s) for t in submitted for k, s in zip(t["keys"], t["slots"])]
+    assert len(pairs) == len(set(pairs)) == 6
+    active_tail = submitted[3:]
+    assert {(k, s) for t in active_tail for k, s in zip(t["keys"], t["slots"])} == {
+        (b"act_0", 1),
+        (b"act_0", 2),
+    }
+    assert all(t["event"] == 20 for t in active_tail)
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+
+    for t in submitted:
+        t["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin"}, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {9: 1}
+
+
+def test_hla_layerwise_defer_finalize_fin_only_reports_batch_id_once(hla):
+    conn, submitted, _event_seq, _destroyed, _fin = _defer_finalize_hla_connector(
+        hla, layerwise=True
+    )
+    meta = hla.UCMConnectorMetadata(
+        {"r_fin": _req_meta([b"fin_0"], [1])},
+        set(),
+        dump_batch_id=11,
+    )
+    conn._bind(meta)
+
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    assert conn._reported_dump_batch_id is True
+    assert len(submitted) == 3
+
+    conn.wait_for_save()
+    assert len(submitted) == 3
+    for t in submitted:
+        t["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin"}, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {11: 1}
+
+
+def test_hla_direct_defer_finalize_splits_and_fin_only(hla):
+    conn, submitted, event_seq, _destroyed, _fin = _defer_finalize_hla_connector(
+        hla, layerwise=False
+    )
+    conn._bind(
+        hla.UCMConnectorMetadata(
+            {
+                "r_fin": _req_meta([b"fin_0"], [1]),
+                "r_active": _req_meta([b"act_0"], [2]),
+            },
+            set(),
+            dump_batch_id=13,
+        )
+    )
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    assert conn._wait_for_save_called is False
+    assert [t["keys"] for t in submitted] == [[b"fin_0"]]
+    assert submitted[0]["event"] == 10
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+
+    submitted[0]["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin"}, None)
+    assert "r_fin" not in conn._async_dump_req_ids
+
+    event_seq[0] = 20
+    conn.wait_for_save()
+    assert [t["keys"] for t in submitted] == [[b"fin_0"], [b"act_0"]]
+    assert submitted[1]["event"] == 20
+    assert "r_fin" not in conn._async_dump_req_ids
+    submitted[1]["done"] = True
+    conn._dump_batches_reaped_this_step = False
+    assert conn.get_finished(set()) == (None, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {13: 1}
+
+    submitted.clear()
+    conn._connector_worker_meta.completed_dump_batches.clear()
+    conn._bind(
+        hla.UCMConnectorMetadata(
+            {"r_fin2": _req_meta([b"fin_1"], [3])},
+            set(),
+            dump_batch_id=14,
+        )
+    )
+    assert conn.get_finished({"r_fin2"}) == (None, None)
+    assert conn.get_finished({"r_fin2"}) == (None, None)
+    conn.wait_for_save()
+    assert [t["keys"] for t in submitted] == [[b"fin_1"]]
+    submitted[0]["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin2"}, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {14: 1}
+
+
+def test_hla_layerwise_defer_finalize_eager_fin_only_waits_for_flush_tasks(hla):
+    conn, submitted, _event_seq, _destroyed, _fin = _defer_finalize_hla_connector(
+        hla, layerwise=True
+    )
+    conn._bind(
+        hla.UCMConnectorMetadata(
+            {"r_fin": _req_meta([b"fin_0"], [1])},
+            set(),
+            dump_batch_id=15,
+        )
+    )
+
+    conn.save_kv_layer("full0", None, None)
+    assert len(submitted) == 1
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    assert conn._reported_dump_batch_id is False
+    assert 15 in conn._open_dump_batch_ids
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+
+    conn.wait_for_save()
+    assert conn._reported_dump_batch_id is True
+    assert 15 not in conn._open_dump_batch_ids
+    assert len(submitted) == 3
+
+    # Target-forward batch finishes before flushed tail/commit tasks.
+    submitted[0]["done"] = True
+    assert conn.get_finished(set()) == (None, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+
+    submitted[1]["done"] = True
+    assert conn.get_finished(set()) == (None, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+
+    submitted[2]["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin"}, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {15: 1}
+
+
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_hla_defer_finalize_empty_wait_for_save_waits_for_flushed_batch(hla, layerwise):
+    # Subcase A: wait_for_save submits no tasks while Batch_1 is still running.
+    conn, submitted, _event_seq, _destroyed, _fin = _defer_finalize_hla_connector(
+        hla, layerwise=layerwise
+    )
+    conn._failure_req_ids = {"r_active"}
+    conn._bind(
+        hla.UCMConnectorMetadata(
+            {
+                "r_fin": _req_meta([b"fin_0"], [1]),
+                "r_active": _req_meta([b"act_0"], [2]),
+            },
+            set(),
+            dump_batch_id=16,
+        )
+    )
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    assert submitted
+    conn.wait_for_save()
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+    for t in submitted:
+        t["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin"}, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {16: 1}
+
+    # Subcase B: Batch_1 finishes before wait_for_save submits no tasks.
+    conn, submitted, _event_seq, _destroyed, _fin = _defer_finalize_hla_connector(
+        hla, layerwise=layerwise
+    )
+    conn._failure_req_ids = {"r_active"}
+    conn._bind(
+        hla.UCMConnectorMetadata(
+            {
+                "r_fin": _req_meta([b"fin_1"], [3]),
+                "r_active": _req_meta([b"act_1"], [4]),
+            },
+            set(),
+            dump_batch_id=17,
+        )
+    )
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    for t in submitted:
+        t["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin"}, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+    conn.wait_for_save()
+    assert conn._connector_worker_meta.completed_dump_batches == {17: 1}
+
+
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_hla_defer_finalize_out_of_order_and_simultaneous_completion(hla, layerwise):
+    # Subcase A: Batch_2 finishes before Batch_1.
+    conn, submitted, _event_seq, _destroyed, _fin = _defer_finalize_hla_connector(
+        hla, layerwise=layerwise
+    )
+    conn._bind(
+        hla.UCMConnectorMetadata(
+            {
+                "r_fin": _req_meta([b"fin_0"], [1]),
+                "r_active": _req_meta([b"act_0"], [2]),
+            },
+            set(),
+            dump_batch_id=18,
+        )
+    )
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    batch1_count = len(submitted)
+    conn.wait_for_save()
+    assert len(submitted) > batch1_count
+    for t in submitted[batch1_count:]:
+        t["done"] = True
+    assert conn.get_finished(set()) == (None, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {}
+    for t in submitted[:batch1_count]:
+        t["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin"}, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {18: 1}
+
+    # Subcase B: Batch_1 and Batch_2 finish in the same reap call.
+    conn, submitted, _event_seq, _destroyed, _fin = _defer_finalize_hla_connector(
+        hla, layerwise=layerwise
+    )
+    conn._bind(
+        hla.UCMConnectorMetadata(
+            {
+                "r_fin": _req_meta([b"fin_1"], [3]),
+                "r_active": _req_meta([b"act_1"], [4]),
+            },
+            set(),
+            dump_batch_id=19,
+        )
+    )
+    assert conn.get_finished({"r_fin"}) == (None, None)
+    conn.wait_for_save()
+    for t in submitted:
+        t["done"] = True
+    assert conn.get_finished(set()) == ({"r_fin"}, None)
+    assert conn._connector_worker_meta.completed_dump_batches == {19: 1}

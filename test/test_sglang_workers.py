@@ -7,9 +7,10 @@ import time
 import types
 import unittest
 from concurrent.futures import Future
-from unittest.mock import patch
+from functools import wraps
+from unittest.mock import Mock, patch
 
-from common.sglang_utils import linker_module, metrics_module
+from common.sglang_utils import linker_module, load_source, metrics_module
 
 
 class LoadWorkerTest(unittest.TestCase):
@@ -24,6 +25,7 @@ class LoadWorkerTest(unittest.TestCase):
         handle=42,
         prefetch=False,
         cancelled=False,
+        owned_layers=None,
         metrics=False,
     ):
         events = []
@@ -32,6 +34,8 @@ class LoadWorkerTest(unittest.TestCase):
         obj = object.__new__(linker_module.UcmDirectLinker)
         obj._metrics_enabled = metrics
         obj.num_layers = 4
+        obj._layer_split_enabled = owned_layers is not None
+        obj._owned_layers = owned_layers
         obj._dp_rank = obj._attn_dp_rank = obj._tp_rank = 0
         obj._requires_load_finish = True
         obj._load_queue = queue.Queue()
@@ -62,6 +66,7 @@ class LoadWorkerTest(unittest.TestCase):
             return [layer]
 
         def check(layer):
+            self.assertIsNone(owned_layers, "split GET must use Wait without Check")
             self.assertNotIn(layer, reaped)
             if layer == fail_check:
                 raise RuntimeError("check failed")
@@ -217,6 +222,173 @@ class LoadWorkerTest(unittest.TestCase):
                     all(i < failure for i, e in enumerate(events) if e[0] == "wait")
                 )
 
+    def test_split_get_submits_only_owned_layers_before_waiting(self):
+        events = self.run_worker(owned_layers=(2, 3))
+        self.assertEqual(
+            events,
+            [
+                ("indices_ready", None),
+                ("submit", 2),
+                ("submit", 3),
+                ("wait", 2),
+                ("complete", 2),
+                ("wait", 3),
+                ("complete", 3),
+                ("result", True),
+            ],
+        )
+
+    def test_split_failure_drains_before_reporting_load_result(self):
+        for failure, message, drain_layer in (
+            ({"fail_submit": 3}, "submit failed", 2),
+            ({"fail_wait": 2}, "wait failed", 3),
+        ):
+            with self.subTest(failure=message):
+                events = self.run_worker(owned_layers=(2, 3), **failure)
+                self.assertEqual(
+                    events[-3:],
+                    [("wait", drain_layer), ("fail", message), ("result", False)],
+                )
+
+                events = self.run_worker(owned_layers=(2, 3), prefetch=True, **failure)
+                self.assertNotIn(("fail", message), events)
+                self.assertEqual(
+                    events[-2:], [("wait", drain_layer), ("result", False)]
+                )
+
+    def test_split_pool_excludes_placeholders_and_preserves_global_layers(self):
+        split = load_source(
+            "ucm/integration/sglang/dsa_layer_split.py",
+            PoolName=types.SimpleNamespace(KV="kv", INDEXER="indexer"),
+            LayerWiseLoadCounter=object,
+        )
+        placeholder = types.SimpleNamespace(shape=(0,))
+        buffer = types.SimpleNamespace(shape=(128,))
+        pool = types.SimpleNamespace(
+            layer_num=5,
+            start_layer=0,
+            page_size=64,
+            kv_buffer=[placeholder] * 3 + [buffer] * 2,
+            index_k_with_scale_buffer=[placeholder] * 3 + [buffer] * 2,
+        )
+        group = Mock()
+        assembler = types.SimpleNamespace(
+            DevicePoolEntry=types.SimpleNamespace, DevicePoolGroup=group
+        )
+        with patch.dict(
+            "sys.modules",
+            {"sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler": assembler},
+        ):
+            split.build_device_pool_group(pool, 64, (3, 4))
+            entries, layers, page_size = group.call_args.args
+            self.assertEqual((layers, page_size), (5, 64))
+            self.assertEqual([entry.name for entry in entries], ["kv", "indexer"])
+            for entry in entries:
+                self.assertEqual(entry.components, [[buffer, buffer]])
+                self.assertEqual(entry.layer_mapping, {3: 0, 4: 1})
+            self.assertFalse(entries[0].rows_are_pages)
+            self.assertTrue(entries[1].rows_are_pages)
+
+    def test_split_counter_delegates_wait_to_native_counter(self):
+        class NativeCounter:
+            def __init__(self, num_layers):
+                self.num_layers = num_layers
+
+            def wait_until(self, threshold):
+                wait(threshold)
+
+        wait = Mock()
+        split = load_source(
+            "ucm/integration/sglang/dsa_layer_split.py",
+            wraps=wraps,
+            LayerWiseLoadCounter=NativeCounter,
+        )
+        pool = types.SimpleNamespace(start_layer=0, prefetch_kv_buffer=Mock())
+        counter = split.DsaLayerSplitLoadCounter(pool, (2, 3))
+        self.addCleanup(counter.close)
+        counter.wait_until(1)
+        counter.wait_until(3)
+        wait.assert_called_once_with(1)
+
+    def test_split_legacy_counter_reclaims_batch_after_last_owned_layer(self):
+        counters = load_source(
+            "ucm/integration/sglang/patch/v0520/layerwise_load_counter.py",
+            Future=Future,
+        )
+        split = load_source(
+            "ucm/integration/sglang/dsa_layer_split.py",
+            wraps=wraps,
+            LayerWiseLoadCounter=counters.LayerWiseLoadCounter,
+        )
+        broadcast = Mock()
+
+        def prefetch(layer_id, layer_transfer_counter=None, layer_transfer_idx=None):
+            if layer_transfer_counter is not None and layer_transfer_idx is not None:
+                layer_transfer_counter.wait_until(layer_transfer_idx)
+            broadcast("kv", layer_id)
+
+        pool = types.SimpleNamespace(
+            layer_num=5,
+            start_layer=0,
+            prefetch_kv_buffer=prefetch,
+        )
+        counter = split.DsaLayerSplitLoadCounter(pool, (2, 3))
+        batch = counter.update_producer()
+        counter.set_consumer(batch)
+        futures = counter.futures[batch]
+        self.assertEqual(len(futures), 2)
+        with patch.object(
+            Future, "result", side_effect=AssertionError("unexpected wait")
+        ):
+            pool.prefetch_kv_buffer(1)
+        broadcast.assert_called_once_with("kv", 1)
+        broadcast.reset_mock()
+        counter.complete(batch, 2)
+        self.assertTrue(futures[0].done())
+        self.assertFalse(futures[1].done())
+        pool.prefetch_kv_buffer(2)
+        broadcast.assert_called_once_with("kv", 2)
+        self.assertIn(batch, counter.futures)
+        counter.complete(batch, 3)
+        self.assertIn(batch, counter.futures)
+        pool.prefetch_kv_buffer(3)
+        broadcast.assert_called_with("kv", 3)
+        self.assertNotIn(batch, counter.futures)
+        self.assertTrue(counter.finish(batch))
+
+        # The v0.5.21 counter propagates GET failures during the forward.
+        broadcast.reset_mock()
+        failed_batch = counter.update_producer()
+        counter.set_consumer(failed_batch)
+        counter.fail(failed_batch, RuntimeError("GET failed"))
+        with self.assertRaisesRegex(RuntimeError, "GET failed"):
+            pool.prefetch_kv_buffer(2)
+        broadcast.assert_not_called()
+        self.assertFalse(counter.finish(failed_batch))
+        counter.close()
+        self.assertIs(pool.prefetch_kv_buffer, prefetch)
+
+    def test_split_prefetch_passes_counter_and_pool_index_without_waiting(self):
+        counters = load_source(
+            "ucm/integration/sglang/patch/v0520/layerwise_load_counter.py",
+            Future=Future,
+        )
+        split = load_source(
+            "ucm/integration/sglang/dsa_layer_split.py",
+            wraps=wraps,
+            LayerWiseLoadCounter=counters.LayerWiseLoadCounter,
+        )
+        prefetch = Mock()
+        pool = types.SimpleNamespace(start_layer=4, prefetch_kv_buffer=prefetch)
+        counter = split.DsaLayerSplitLoadCounter(pool, (6, 7))
+        self.addCleanup(counter.close)
+        with patch.object(counter, "wait_until") as wait:
+            pool.prefetch_kv_buffer(6)
+            prefetch.assert_called_once_with(
+                6, layer_transfer_counter=counter, layer_transfer_idx=2
+            )
+            wait.assert_not_called()
+
     def test_forward_event_is_passed_to_every_layer(self):
         events = self.run_worker(forward_event=True, supports_prerequisite=True)
         self.assertEqual(events[-1], ("result", True))
@@ -324,6 +496,7 @@ class OffloadWorkerTest(unittest.TestCase):
         self.events = {}
         obj = object.__new__(linker_module.UcmDirectLinker)
         obj._tp_rank, obj._closed = 0, False
+        obj._lookup_queue, obj._lookup_thread = queue.Queue(), None
         obj._metrics_enabled, obj._metrics_logger = False, None
         obj._offload_queue, obj._offload_results = queue.Queue(), queue.Queue()
         obj._load_queue, obj._completed_loads = queue.Queue(), queue.Queue()

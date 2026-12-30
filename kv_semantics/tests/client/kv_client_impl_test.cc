@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 #include "kv_metrics/metrics.h"
+#include "parser_common.h"
 #include "router/router.h"
 #include "utils/config_utils.h"
 
@@ -245,7 +246,7 @@ public:
                 keys[index].keyBytes == *MakeCacheKey("k15").TryGetBinaryKey() ||
                 keys[index].keyBytes == *MakeCacheKey("k25").TryGetBinaryKey());
         }
-        result.prefixHitKeys = 0;
+        result.matchedKeyCount = 0;
         return Status::OK();
     }
 
@@ -501,6 +502,7 @@ KvClientConfig MakeConfig(const std::vector<NodeId>& asuIds)
         TransportConfig transportConfig;
         transportConfig.nodeId = nodeId;
         transportConfig.providerType = TransProviderType::FAKE;
+        transportConfig.attrs["namespace_value_sizes"] = "cache:512";
         config.transportConfigs.emplace_back(std::move(transportConfig));
     }
     return config;
@@ -534,7 +536,7 @@ Status QueryAndWait(KvClient& client, const std::vector<CacheKey>& keys, QueryRe
                     std::uint64_t timeoutMs = 0)
 {
     TaskId taskId{kInvalidTaskId};
-    auto status = client.QueryAsync(keys, taskId);
+    auto status = client.QueryAsync("", keys, taskId);
     if (!status.ok()) { return status; }
 
     TaskResult taskResult;
@@ -606,26 +608,26 @@ TEST(KvClientImplTest, Metrics_CombineSingleAndBatchProtocols)
             std::vector<KVBuffer> entries(count, KVBuffer{MakeCacheKey("metric"), {}});
             TaskId id = kInvalidTaskId;
             TaskResult result;
-            ASSERT_TRUE(client->StoreAsync(entries, id).ok());
+            ASSERT_TRUE(client->StoreAsync("", entries, id).ok());
             ASSERT_TRUE(client->Wait(id, 1000, result).ok());
-            ASSERT_TRUE(client->LoadAsync(entries, id).ok());
+            ASSERT_TRUE(client->LoadAsync("", entries, id).ok());
             ASSERT_TRUE(client->Wait(id, 1000, result).ok());
         }
         ASSERT_TRUE(client->Shutdown().ok());
         TaskId id = kInvalidTaskId;
         EXPECT_FALSE(client
-                         ->StoreAsync(
-                             {
-                                 KVBuffer{MakeCacheKey("metric"), {}}
+                         ->StoreAsync("",
+                                      {
+                                          KVBuffer{MakeCacheKey("metric"), {}}
         },
-                             id)
+                                      id)
                          .ok());
         EXPECT_FALSE(client
-                         ->LoadAsync(
-                             {
-                                 KVBuffer{MakeCacheKey("metric"), {}}
+                         ->LoadAsync("",
+                                     {
+                                         KVBuffer{MakeCacheKey("metric"), {}}
         },
-                             id)
+                                     id)
                          .ok());
     }
     std::lock_guard<std::mutex> lock(backend->mutex);
@@ -650,11 +652,11 @@ TEST(KvClientImplTest, Lifecycle_OperationsBeforeInitReturnExpectedErrors)
     EXPECT_EQ(status.code, StatusCode::NOT_INITIALIZED);
 
     TaskId taskId = kInvalidTaskId;
-    status = client->StoreAsync(
-        {
-            KVBuffer{MakeCacheKey("k05"), {}}
+    status = client->StoreAsync("",
+                                {
+                                    KVBuffer{MakeCacheKey("k05"), {}}
     },
-        taskId);
+                                taskId);
     EXPECT_EQ(status.code, StatusCode::NOT_INITIALIZED);
 
     EXPECT_TRUE(client->Check(1));
@@ -745,11 +747,11 @@ TEST(KvClientImplTest, Lifecycle_ShutdownClearsTasksAndRejectsFutureOperations)
     ASSERT_TRUE(client->Init(MakeConfig({10})).ok());
 
     TaskId taskId = kInvalidTaskId;
-    auto status = client->StoreAsync(
-        {
-            KVBuffer{MakeCacheKey("k05"), {}}
+    auto status = client->StoreAsync("",
+                                     {
+                                         KVBuffer{MakeCacheKey("k05"), {}}
     },
-        taskId);
+                                     taskId);
     ASSERT_TRUE(status.ok()) << status.message;
     ASSERT_TRUE(client->Shutdown().ok());
 
@@ -771,11 +773,11 @@ TEST(KvClientImplTest, Lifecycle_ShutdownDrainsFullTaskQueue)
 
     TaskId taskId = kInvalidTaskId;
     ASSERT_TRUE(client
-                    ->StoreAsync(
-                        {
-                            KVBuffer{MakeCacheKey("active"), {}}
+                    ->StoreAsync("",
+                                 {
+                                     KVBuffer{MakeCacheKey("active"), {}}
     },
-                        taskId)
+                                 taskId)
                     .ok());
 
     {
@@ -785,13 +787,14 @@ TEST(KvClientImplTest, Lifecycle_ShutdownDrainsFullTaskQueue)
     }
 
     for (std::size_t index = 0; index < 2; ++index) {
-        EXPECT_TRUE(client
-                        ->StoreAsync(
-                            {
-                                KVBuffer{MakeCacheKey("queued-" + std::to_string(index)), {}}
+        EXPECT_TRUE(
+            client
+                ->StoreAsync("",
+                             {
+                                 KVBuffer{MakeCacheKey("queued-" + std::to_string(index)), {}}
         },
-                            taskId)
-                        .ok());
+                             taskId)
+                .ok());
     }
 
     auto shutdown = std::async(std::launch::async, [&] { return client->Shutdown(); });
@@ -819,7 +822,7 @@ TEST(KvClientImplTest, Input_EmptyQueryReturnsEmptyResult)
 
     EXPECT_TRUE(status.ok()) << status.message;
     EXPECT_TRUE(result.exists.empty());
-    EXPECT_EQ(result.prefixHitKeys, std::uint32_t{0});
+    EXPECT_EQ(result.matchedKeyCount, std::uint32_t{0});
     EXPECT_TRUE(state->queryCalls.empty());
 }
 
@@ -833,41 +836,41 @@ TEST(KvClientImplTest, Dispatch_UsesSingleProtocolForSingleEntryOperations)
 
     TaskId taskId = kInvalidTaskId;
     ASSERT_TRUE(client
-                    ->StoreAsync(
-                        {
-                            KVBuffer{MakeCacheKey("store-single"), {}}
+                    ->StoreAsync("",
+                                 {
+                                     KVBuffer{MakeCacheKey("store-single"), {}}
     },
-                        taskId)
+                                 taskId)
                     .ok());
     TaskResult result;
     ASSERT_TRUE(client->Wait(taskId, 100, result).ok());
 
     ASSERT_TRUE(client
-                    ->LoadAsync(
-                        {
-                            KVBuffer{MakeCacheKey("load-single"), {}}
+                    ->LoadAsync("",
+                                {
+                                    KVBuffer{MakeCacheKey("load-single"), {}}
     },
-                        taskId)
+                                taskId)
                     .ok());
     ASSERT_TRUE(client->Wait(taskId, 100, result).ok());
 
     ASSERT_TRUE(client
-                    ->StoreAsync(
-                        {
-                            KVBuffer{MakeCacheKey("store-batch-0"), {}},
-                            KVBuffer{MakeCacheKey("store-batch-1"), {}}
+                    ->StoreAsync("",
+                                 {
+                                     KVBuffer{MakeCacheKey("store-batch-0"), {}},
+                                     KVBuffer{MakeCacheKey("store-batch-1"), {}}
     },
-                        taskId)
+                                 taskId)
                     .ok());
     ASSERT_TRUE(client->Wait(taskId, 100, result).ok());
 
     ASSERT_TRUE(client
-                    ->LoadAsync(
-                        {
-                            KVBuffer{MakeCacheKey("load-batch-0"), {}},
-                            KVBuffer{MakeCacheKey("load-batch-1"), {}}
+                    ->LoadAsync("",
+                                {
+                                    KVBuffer{MakeCacheKey("load-batch-0"), {}},
+                                    KVBuffer{MakeCacheKey("load-batch-1"), {}}
     },
-                        taskId)
+                                taskId)
                     .ok());
     ASSERT_TRUE(client->Wait(taskId, 100, result).ok());
 
@@ -888,31 +891,26 @@ TEST(KvClientImplTest, Dispatch_WaitFailurePreventsSendAndWorkerContinues)
     };
     bool waited = false;
     ASSERT_TRUE(client
-                    ->StoreAsync(entries, taskId,
-                                 IoOptions{{},
-                                           [&]() {
-                                               waited = true;
-                                               EXPECT_TRUE(state->submittedOpTypes.empty());
-                                               return Status::Error(StatusCode::IO_ERROR,
-                                                                    "wait failed");
-                                           }})
+                    ->StoreAsync("", entries, taskId, IoContext{[&]() {
+                                     waited = true;
+                                     EXPECT_TRUE(state->submittedOpTypes.empty());
+                                     return Status::Error(StatusCode::IO_ERROR, "wait failed");
+                                 }})
                     .ok());
     EXPECT_EQ(client->Wait(taskId, 1000, result).code, StatusCode::IO_ERROR);
     EXPECT_TRUE(waited);
     EXPECT_TRUE(state->submittedOpTypes.empty());
 
     ASSERT_TRUE(
-        client->StoreAsync(entries, taskId, IoOptions{{}, []() -> Status { throw 1; }}).ok());
+        client->StoreAsync("", entries, taskId, IoContext{[]() -> Status { throw 1; }}).ok());
     EXPECT_EQ(client->Wait(taskId, 1000, result).code, StatusCode::INTERNAL_ERROR);
     EXPECT_TRUE(state->submittedOpTypes.empty());
 
     ASSERT_TRUE(client
-                    ->StoreAsync(entries, taskId,
-                                 IoOptions{{},
-                                           [&]() {
-                                               EXPECT_TRUE(state->submittedOpTypes.empty());
-                                               return Status::OK();
-                                           }})
+                    ->StoreAsync("", entries, taskId, IoContext{[&]() {
+                                     EXPECT_TRUE(state->submittedOpTypes.empty());
+                                     return Status::OK();
+                                 }})
                     .ok());
     EXPECT_TRUE(client->Wait(taskId, 1000, result).ok());
     EXPECT_EQ(state->submittedOpTypes.size(), 1U);
@@ -928,22 +926,22 @@ TEST(KvClientImplTest, Dispatch_WaitCallbackUsesStoreProtocols)
 
     TaskId taskId = kInvalidTaskId;
     ASSERT_TRUE(client
-                    ->StoreAsync(
-                        {
-                            KVBuffer{MakeCacheKey("store-single"), {}}
+                    ->StoreAsync("",
+                                 {
+                                     KVBuffer{MakeCacheKey("store-single"), {}}
     },
-                        taskId, IoOptions{{}})
+                                 taskId, IoContext{})
                     .ok());
     TaskResult result;
     ASSERT_TRUE(client->Wait(taskId, 100, result).ok());
 
     ASSERT_TRUE(client
-                    ->StoreAsync(
-                        {
-                            KVBuffer{MakeCacheKey("store-batch-0"), {}},
-                            KVBuffer{MakeCacheKey("store-batch-1"), {}}
+                    ->StoreAsync("",
+                                 {
+                                     KVBuffer{MakeCacheKey("store-batch-0"), {}},
+                                     KVBuffer{MakeCacheKey("store-batch-1"), {}}
     },
-                        taskId, IoOptions{{}})
+                                 taskId, IoContext{})
                     .ok());
     ASSERT_TRUE(client->Wait(taskId, 100, result).ok());
 
@@ -959,26 +957,189 @@ TEST(KvClientImplTest, Dispatch_DefaultsToBatchProtocolForSingleEntry)
 
     TaskId taskId = kInvalidTaskId;
     ASSERT_TRUE(client
-                    ->StoreAsync(
-                        {
-                            KVBuffer{MakeCacheKey("store-single"), {}}
+                    ->StoreAsync("",
+                                 {
+                                     KVBuffer{MakeCacheKey("store-single"), {}}
     },
-                        taskId)
+                                 taskId)
                     .ok());
     TaskResult result;
     ASSERT_TRUE(client->Wait(taskId, 100, result).ok());
 
     ASSERT_TRUE(client
-                    ->LoadAsync(
-                        {
-                            KVBuffer{MakeCacheKey("load-single"), {}}
+                    ->LoadAsync("",
+                                {
+                                    KVBuffer{MakeCacheKey("load-single"), {}}
     },
-                        taskId)
+                                taskId)
                     .ok());
     ASSERT_TRUE(client->Wait(taskId, 100, result).ok());
 
     EXPECT_EQ(state->submittedOpTypes,
               std::vector<AsuOpType>({AsuOpType::BATCH_STORE, AsuOpType::BATCH_LOAD}));
+}
+
+TEST(KvClientImplTest, SwaGroupsUseSharedStorageAndReportIndividualSizes)
+{
+    auto state = std::make_shared<TestState>();
+    auto client = CreateKvClient(MakeFactory(state), MakeProviderFactory(state));
+    auto config = MakeConfig({10});
+    config.keyResolution.engine = InferenceEngine::VLLM_ASCEND;
+    config.enableOffsetMapping = true;
+    config.attrs = {
+        {"model.name",             "deepseek-v4.1-flash"},
+        {"model.base_kvns",        "cache"              },
+        {"model.block_size",       "128"                },
+        {"model.kv_cache_dtype",   "bf16"               },
+        {"model.vllm.device_type", "a5"                 },
+        {"model.mtp_layers",       "3"                  }
+    };
+    ASSERT_TRUE(client->Init(config).ok());
+
+    const std::string kvns = "cache";
+    const auto target = HashNamespace("cache_swa_pp0");
+    const auto main = CacheKey::FromString("model@group:3@pp_rank:0@block");
+    const auto draft = CacheKey::FromString("model@group:12@pp_rank:0@block");
+    TaskId id = kInvalidTaskId;
+    TaskResult result;
+    ASSERT_TRUE(client->QueryAsync(kvns, {main, draft}, id).ok());
+    ASSERT_TRUE(client->Wait(id, 1000, result).ok());
+    ASSERT_TRUE(result.queryResult.has_value());
+    constexpr std::size_t slice = 69632;
+    EXPECT_EQ(result.queryResult->valueSizes, (std::vector<std::size_t>{4 * slice, 3 * slice}));
+    ASSERT_EQ(state->submittedResolvedKeys.size(), 2U);
+    for (const auto& key : state->submittedResolvedKeys) { EXPECT_EQ(key.gnsid, target); }
+
+    std::vector<std::byte> bytes(slice);
+    MemoryRegion region{MemoryType::HOST, reinterpret_cast<uintptr_t>(bytes.data()), slice};
+    std::vector<RegisteredMemory> memory;
+    ASSERT_TRUE(client->RegisterRegions({region}, memory).ok());
+    ASSERT_EQ(memory.size(), 1U);
+    const Buffer buffer{memory[0].region, memory[0].handle};
+    const KVBuffer invalid{main, buffer, 4 * slice};
+    EXPECT_EQ(client->StoreAsync(kvns, {invalid}, id).code, StatusCode::INVALID_ARGUMENT);
+    const KVBuffer mainSlice{main, buffer, 0};
+    ASSERT_TRUE(client->StoreAsync(kvns, {mainSlice}, id).ok());
+    ASSERT_TRUE(client->Wait(id, 1000, result).ok());
+    ASSERT_EQ(state->submittedEntries.size(), 1U);
+    EXPECT_EQ(state->submittedEntries.front().offset, 4 * slice);
+    EXPECT_EQ(state->submittedResolvedKeys.front().gnsid, target);
+    const KVBuffer draftSlice{draft, buffer, 2 * slice};
+    ASSERT_TRUE(client->LoadAsync(kvns, {draftSlice}, id).ok());
+    ASSERT_TRUE(client->Wait(id, 1000, result).ok());
+    ASSERT_EQ(state->submittedEntries.size(), 1U);
+    EXPECT_EQ(state->submittedEntries.front().offset, 42 * slice);
+    EXPECT_EQ(state->submittedResolvedKeys.front().gnsid, target);
+
+    ASSERT_TRUE(client->DeleteAsync(kvns, {draft}, id).ok());
+    ASSERT_TRUE(client->Wait(id, 1000, result).ok());
+    ASSERT_EQ(state->submittedResolvedKeys.size(), 1U);
+    EXPECT_EQ(state->submittedResolvedKeys.front().gnsid, target);
+    ASSERT_TRUE(client->Shutdown().ok());
+}
+
+TEST(KvClientImplTest, GlmBulkQueryStoreAndLoadUseTheSameLayout)
+{
+    auto state = std::make_shared<TestState>();
+    auto client = CreateKvClient(MakeFactory(state), MakeProviderFactory(state));
+    auto config = MakeConfig({10});
+    config.keyResolution.engine = InferenceEngine::VLLM_ASCEND;
+    config.enableOffsetMapping = true;
+    config.attrs = {
+        {"model.name",             "glm-5.3"},
+        {"model.base_kvns",        "cache"  },
+        {"model.block_size",       "128"    },
+        {"model.kv_cache_dtype",   "c8"     },
+        {"model.indexer_kv_dtype", "int8"   }
+    };
+    ASSERT_TRUE(client->Init(config).ok());
+
+    const std::string kvns = "cache";
+    const auto key = CacheKey::FromString("model@group:0@pp_rank:0@block");
+    TaskId id = kInvalidTaskId;
+    TaskResult result;
+    ASSERT_TRUE(client->QueryAsync(kvns, {key}, id).ok());
+    ASSERT_TRUE(client->Wait(id, 1000, result).ok());
+    ASSERT_TRUE(result.queryResult.has_value());
+    EXPECT_EQ(result.queryResult->valueSizes, std::vector<std::size_t>{6979584U});
+
+    // Start at layer 7. The preceding 256-byte indexer scale needs 256 bytes of padding.
+    std::vector<std::byte> bytes(83968);
+    MemoryRegion region{MemoryType::HOST, reinterpret_cast<uintptr_t>(bytes.data()), bytes.size()};
+    std::vector<RegisteredMemory> memory;
+    ASSERT_TRUE(client->RegisterRegions({region}, memory).ok());
+    ASSERT_EQ(memory.size(), 1U);
+    const Buffer buffer{memory[0].region, memory[0].handle};
+    const KVBuffer slice{key, buffer, 702720};
+    ASSERT_TRUE(client->StoreAsync(kvns, {slice}, id).ok());
+    ASSERT_TRUE(client->Wait(id, 1000, result).ok());
+    ASSERT_EQ(state->submittedEntries.size(), 1U);
+    EXPECT_EQ(state->submittedEntries.front().offset, 702976U);
+    ASSERT_TRUE(client->LoadAsync(kvns, {slice}, id).ok());
+    ASSERT_TRUE(client->Wait(id, 1000, result).ok());
+    ASSERT_EQ(state->submittedEntries.size(), 1U);
+    EXPECT_EQ(state->submittedEntries.front().offset, 702976U);
+    ASSERT_TRUE(client->Shutdown().ok());
+}
+
+TEST(KvClientImplTest, SglangIndexerReadsOnlyAlignWithModelLayout)
+{
+    constexpr std::uint32_t rawOffset = 16896;
+    std::array<std::byte, 8448> data{};
+    const MemoryRegion region{MemoryType::HOST, reinterpret_cast<uintptr_t>(data.data()),
+                              data.size()};
+    const struct {
+        bool enableMapping;
+        std::uint32_t expectedOffset;
+    } cases[] = {
+        {false, rawOffset},
+        {true,  17408U   }
+    };
+    for (const auto& [enableMapping, expectedOffset] : cases) {
+        SCOPED_TRACE(expectedOffset);
+        auto state = std::make_shared<TestState>();
+        auto client = CreateKvClient(MakeFactory(state), MakeProviderFactory(state));
+        auto config = MakeConfig({10});
+        config.keyResolution.engine = InferenceEngine::SGLANG;
+        config.enableOffsetMapping = enableMapping;
+        config.attrs = {
+            {"model.name",             "glm-5.2" },
+            {"model.base_kvns",        "cache"   },
+            {"model.block_size",       "64"      },
+            {"model.kv_cache_dtype",   "fp8_e4m3"},
+            {"model.indexer_kv_dtype", "fp8_e4m3"}
+        };
+        ASSERT_TRUE(client->Init(config).ok());
+
+        std::vector<RegisteredMemory> memory;
+        ASSERT_TRUE(client->RegisterRegions({region}, memory).ok());
+        ASSERT_EQ(memory.size(), 1U);
+        const Buffer buffer{memory[0].region, memory[0].handle};
+        const KVBuffer entry{CacheKey::FromString("model_block_cp0_pp0_indexer"), buffer,
+                             rawOffset};
+        const std::string kvns = "cache";
+        TaskId taskId = kInvalidTaskId;
+        TaskResult result;
+        ASSERT_TRUE(client->LoadAsync(kvns, {entry}, taskId).ok());
+        ASSERT_TRUE(client->Wait(taskId, 100, result).ok());
+        ASSERT_EQ(state->submittedEntries.size(), 1U);
+        EXPECT_EQ(state->submittedEntries[0].offset, expectedOffset);
+        EXPECT_EQ(state->submittedEntries[0].buffer.region.size, data.size());
+
+        if (enableMapping) {
+            // Reject the entire batch before enqueueing, even for an identity map.
+            auto invalid = entry;
+            ++invalid.offset;
+            EXPECT_EQ(client->LoadAsync(kvns, {entry, invalid}, taskId).code,
+                      StatusCode::INVALID_ARGUMENT);
+            EXPECT_EQ(taskId, kInvalidTaskId);
+            invalid = entry;
+            --invalid.buffer.region.size;
+            EXPECT_EQ(client->StoreAsync(kvns, {invalid}, taskId).code,
+                      StatusCode::INVALID_ARGUMENT);
+            EXPECT_EQ(taskId, kInvalidTaskId);
+        }
+    }
 }
 
 TEST(KvClientImplTest, Input_EmptyStoreCreatesCompletableEmptyTask)
@@ -988,7 +1149,7 @@ TEST(KvClientImplTest, Input_EmptyStoreCreatesCompletableEmptyTask)
     ASSERT_TRUE(client->Init(MakeConfig({10})).ok());
 
     TaskId taskId = kInvalidTaskId;
-    auto status = client->StoreAsync({}, taskId);
+    auto status = client->StoreAsync("", {}, taskId);
     ASSERT_TRUE(status.ok()) << status.message;
     EXPECT_NE(taskId, kInvalidTaskId);
 
@@ -1006,7 +1167,7 @@ TEST(KvClientImplTest, Input_EmptyDeleteCreatesCompletableEmptyTask)
     ASSERT_TRUE(client->Init(MakeConfig({10})).ok());
 
     TaskId taskId = kInvalidTaskId;
-    auto status = client->DeleteAsync({}, taskId);
+    auto status = client->DeleteAsync("", {}, taskId);
     ASSERT_TRUE(status.ok()) << status.message;
     EXPECT_NE(taskId, kInvalidTaskId);
 
@@ -1031,6 +1192,11 @@ TEST(KvClientImplTest, Input_EmptyRegisterReturnsEmptyResults)
     EXPECT_TRUE(state->registerCalls.empty());
 }
 
+TEST(KvInitTest, InitFromTwoFilesReturnsUnsupported)
+{
+    EXPECT_EQ(kv::Init("default.conf", "merge.conf").code, StatusCode::UNSUPPORTED);
+}
+
 TEST(KvClientImplTest, Config_LoadFromFileProvidesClientInitConfig)
 {
     constexpr const char* kConfigPath = "kv_client_impl_client_config_test.conf";
@@ -1038,6 +1204,7 @@ TEST(KvClientImplTest, Config_LoadFromFileProvidesClientInitConfig)
         std::ofstream configFile{kConfigPath};
         ASSERT_TRUE(configFile.is_open());
         configFile << "client.client_id=file-init-test\n";
+        configFile << "client.namespace_value_sizes=cache:8448\n";
         configFile << "client.asu_shared_provider=1\n";
         configFile << "client.hash_table.type=RING_HASH\n";
         configFile << "client.ring_hash.virtual_node_count=128\n";
@@ -1068,6 +1235,8 @@ TEST(KvClientImplTest, Config_LoadFromFileProvidesClientInitConfig)
 
     ASSERT_TRUE(status.ok()) << status.message;
     EXPECT_EQ(config.clientId, "file-init-test");
+    ASSERT_EQ(config.namespaceValueSizes.count("cache"), 1U);
+    EXPECT_EQ(config.namespaceValueSizes.at("cache"), 8448U);
     EXPECT_EQ(config.sharedProviderMode, SharedProviderMode::SHARED);
     EXPECT_EQ(config.attrs.at("hash_table.type"), "RING_HASH");
     EXPECT_EQ(config.attrs.at("ring_hash.virtual_node_count"), "128");
@@ -1089,6 +1258,7 @@ TEST(KvClientImplTest, Config_LoadFromFileProvidesClientInitConfig)
         EXPECT_EQ(state->initConfigs[nodeId].queryIoNum, std::size_t{14});
         EXPECT_EQ(state->initConfigs[nodeId].maxErrorCount, std::uint32_t{5});
         EXPECT_EQ(state->initConfigs[nodeId].completionPollSpinLimit, std::size_t{23});
+        EXPECT_EQ(state->initConfigs[nodeId].attrs.at("namespace_value_sizes"), "cache:8448");
     }
 }
 
@@ -1185,12 +1355,12 @@ TEST(KvClientImplTest, Routing_UsesRouterConfigFromClientConfigAttrs)
     ASSERT_TRUE(client->Init(config).ok());
 
     TaskId taskId = kInvalidTaskId;
-    auto status = client->StoreAsync(
-        {
-            KVBuffer{keyForAsu10, {}},
-            KVBuffer{keyForAsu20, {}}
+    auto status = client->StoreAsync("",
+                                     {
+                                         KVBuffer{keyForAsu10, {}},
+                                         KVBuffer{keyForAsu20, {}}
     },
-        taskId);
+                                     taskId);
 
     ASSERT_TRUE(status.ok()) << status.message;
     TaskResult result;
@@ -1228,7 +1398,7 @@ TEST(KvClientImplTest, Query_PerKeyKeepsOriginalOrder)
 
     EXPECT_TRUE(status.ok()) << status.message;
     EXPECT_EQ(result.exists, std::vector<std::uint8_t>({0, 1, 1}));
-    EXPECT_EQ(result.prefixHitKeys, std::uint32_t{0});
+    EXPECT_EQ(result.matchedKeyCount, std::uint32_t{0});
     ExpectSameAsuSet(state->queryCalls, {10, 20});
 }
 
@@ -1240,24 +1410,31 @@ TEST(KvClientImplTest, QueryAsync_CompletesThroughTransportCallback)
     ASSERT_TRUE(client->Init(MakeConfig({10})).ok());
 
     TaskId taskId{kInvalidTaskId};
-    auto status = client->QueryAsync({MakeCacheKey("k15")}, taskId);
+    auto status = client->QueryAsync("", {MakeCacheKey("k15")}, taskId);
     ASSERT_TRUE(status.ok()) << status.message;
     ASSERT_NE(taskId, kInvalidTaskId);
 
     EXPECT_FALSE(client->Check(taskId));
 
     ASSERT_TRUE(WaitForPendingCompletion(state, 10));
+    std::vector<TaskResult> results;
+    ASSERT_TRUE(client->GetFinished({taskId, kInvalidTaskId}, results).ok());
+    ASSERT_EQ(results.size(), 2U);
+    EXPECT_EQ(results[0].status.code, StatusCode::IN_PROGRESS);
+    EXPECT_EQ(results[1].status.code, StatusCode::TASK_NOT_FOUND);
+
     TaskResult completionResult;
     completionResult.status = Status::OK();
     completionResult.entryStatus = {Status::OK()};
     completionResult.queryResult = QueryResult{{1}, 0};
     ASSERT_TRUE(InvokePendingCompletion(state, 10, std::move(completionResult)));
 
-    TaskResult result;
-    status = client->Wait(taskId, 100, result);
-    ASSERT_TRUE(status.ok()) << status.message;
-    ASSERT_TRUE(result.queryResult.has_value());
-    EXPECT_EQ(result.queryResult->exists, std::vector<std::uint8_t>({1}));
+    ASSERT_TRUE(client->GetFinished({taskId, taskId}, results).ok());
+    ASSERT_EQ(results.size(), 2U);
+    ASSERT_TRUE(results[0].status.ok());
+    ASSERT_TRUE(results[0].queryResult.has_value());
+    EXPECT_EQ(results[0].queryResult->exists, std::vector<std::uint8_t>({1}));
+    EXPECT_EQ(results[1].status.code, StatusCode::TASK_NOT_FOUND);
 }
 
 TEST(KvClientImplTest, Query_PerKeyDispatchFailureCancelsOtherTransports)
@@ -1287,7 +1464,7 @@ TEST(KvClientImplTest, Query_PerKeyResultSizeMismatchReturnsPartialFailed)
         Status RunQuery(BatchView<ResolvedCacheKey>, QueryResult& result) override
         {
             result.exists.clear();
-            result.prefixHitKeys = 0;
+            result.matchedKeyCount = 0;
             return Status::OK();
         }
     };
@@ -1317,8 +1494,31 @@ TEST(KvClientImplTest, Query_ComputesPrefixInOriginalKeyOrder)
 
     EXPECT_TRUE(status.ok()) << status.message;
     EXPECT_EQ(result.exists, std::vector<std::uint8_t>({1, 1, 0}));
-    EXPECT_EQ(result.prefixHitKeys, std::uint32_t{2});
+    EXPECT_EQ(result.matchedKeyCount, std::uint32_t{2});
     ExpectSameAsuSet(state->queryCalls, {10, 20});
+}
+
+TEST(KvClientImplTest, Query_PrefixAndExactCountHitsFromFirstKey)
+{
+    auto state = std::make_shared<TestState>();
+    auto client = CreateKvClient(MakeFactory(state));
+    ASSERT_TRUE(client->Init(MakeConfig({10})).ok());
+
+    const std::vector<CacheKey> keys{MakeCacheKey("k15"), MakeCacheKey("k25"), MakeCacheKey("k05"),
+                                     MakeCacheKey("k15")};
+    QueryResult expected;
+    ASSERT_TRUE(QueryAndWait(*client, keys, expected).ok());
+    EXPECT_EQ(expected.exists, std::vector<std::uint8_t>({1, 1, 0, 1}));
+    EXPECT_EQ(expected.matchedKeyCount, 2U);
+    for (auto mode : {QueryMode::PREFIX, QueryMode::EXACT}) {
+        TaskId taskId = kInvalidTaskId;
+        ASSERT_TRUE(client->QueryAsync("", keys, taskId, {}, mode).ok());
+        TaskResult result;
+        ASSERT_TRUE(client->Wait(taskId, 1000, result).ok());
+        ASSERT_TRUE(result.queryResult.has_value());
+        EXPECT_EQ(result.queryResult->exists, expected.exists);
+        EXPECT_EQ(result.queryResult->matchedKeyCount, expected.matchedKeyCount);
+    }
 }
 
 TEST(KvClientImplTest, Query_CompletionFailuresDoNotSkipOtherTransports)
@@ -1471,11 +1671,11 @@ TEST(KvClientImplTest, BackgroundRefresh_LoadRecordsDispatchErrorWithoutRetry)
     ASSERT_TRUE(client->Init(config).ok());
 
     TaskId taskId = kInvalidTaskId;
-    auto status = client->LoadAsync(
-        {
-            KVBuffer{MakeCacheKey("k05"), {}}
+    auto status = client->LoadAsync("",
+                                    {
+                                        KVBuffer{MakeCacheKey("k05"), {}}
     },
-        taskId);
+                                    taskId);
 
     ASSERT_TRUE(status.ok()) << status.message;
     EXPECT_NE(taskId, kInvalidTaskId);
@@ -1505,11 +1705,11 @@ TEST(KvClientImplTest, BackgroundRefresh_StoreRecordsDispatchErrorWithoutRetry)
     ASSERT_TRUE(client->Init(config).ok());
 
     TaskId taskId = kInvalidTaskId;
-    auto status = client->StoreAsync(
-        {
-            KVBuffer{MakeCacheKey("k05"), {}}
+    auto status = client->StoreAsync("",
+                                     {
+                                         KVBuffer{MakeCacheKey("k05"), {}}
     },
-        taskId);
+                                     taskId);
 
     ASSERT_TRUE(status.ok()) << status.message;
     EXPECT_NE(taskId, kInvalidTaskId);
@@ -1539,7 +1739,7 @@ TEST(KvClientImplTest, BackgroundRefresh_DeleteRecordsDispatchErrorWithoutRetry)
     ASSERT_TRUE(client->Init(config).ok());
 
     TaskId taskId = kInvalidTaskId;
-    auto status = client->DeleteAsync({MakeCacheKey("k05")}, taskId);
+    auto status = client->DeleteAsync("", {MakeCacheKey("k05")}, taskId);
 
     ASSERT_TRUE(status.ok()) << status.message;
     EXPECT_NE(taskId, kInvalidTaskId);
@@ -1771,7 +1971,7 @@ TEST(KvClientImplTest, MemoryRegister_UnregisterFailureIncludesAsuContext)
     ASSERT_EQ(registeredRegions.size(), std::size_t{1});
     state->failUnregister = true;
 
-    auto status = client->UnregisterRegions({registeredRegions[0].handle});
+    auto status = client->UnregisterRegions(registeredRegions);
 
     EXPECT_EQ(status.code, StatusCode::IO_ERROR);
     EXPECT_NE(status.message.find("handle_count=1"), std::string::npos);
@@ -1787,7 +1987,7 @@ TEST(KvClientImplTest, MemoryRegister_UnregisterReleasesBoundProvidersBeforeOwne
     ASSERT_TRUE(client->RegisterRegions({MemoryRegion{}}, registeredRegions).ok());
     state->unregisterCalls.clear();
 
-    const auto status = client->UnregisterRegions({registeredRegions[0].handle});
+    const auto status = client->UnregisterRegions(registeredRegions);
 
     EXPECT_TRUE(status.ok()) << status.message;
     EXPECT_EQ(state->unregisterCalls, std::vector<NodeId>({30, 20, 10, 10}));
@@ -1812,7 +2012,7 @@ TEST(KvClientImplTest, MemoryRegister_UnregisterRemovesCachedResourceBeforeFutur
     ASSERT_TRUE(status.ok()) << status.message;
     ASSERT_EQ(results.size(), std::size_t{1});
 
-    status = client->UnregisterRegions({results[0].handle});
+    status = client->UnregisterRegions(results);
     ASSERT_TRUE(status.ok()) << status.message;
     state->providerBindCalls.clear();
 
@@ -1833,11 +2033,11 @@ TEST(KvClientImplTest, Task_CheckKeepsTaskForWait)
     ASSERT_TRUE(client->Init(MakeConfig({10})).ok());
 
     TaskId taskId = 0;
-    auto status = client->StoreAsync(
-        {
-            KVBuffer{MakeCacheKey("k05"), {}}
+    auto status = client->StoreAsync("",
+                                     {
+                                         KVBuffer{MakeCacheKey("k05"), {}}
     },
-        taskId);
+                                     taskId);
     ASSERT_TRUE(status.ok()) << status.message;
 
     ASSERT_TRUE(CheckUntilComplete(*client, taskId));
@@ -1878,7 +2078,7 @@ TEST(KvClientImplTest, Task_PassesOneCompletionCallbackPerTransportTask)
     ASSERT_EQ(entries.size(), std::size_t{2});
 
     TaskId taskId = kInvalidTaskId;
-    auto status = client->StoreAsync(entries, taskId);
+    auto status = client->StoreAsync("", entries, taskId);
 
     ASSERT_TRUE(status.ok()) << status.message;
 
@@ -1896,11 +2096,11 @@ TEST(KvClientImplTest, Task_SubmitReturnsWhileWorkerDispatchIsBlocked)
 
     TaskId taskId = kInvalidTaskId;
     auto submit = std::async(std::launch::async, [&] {
-        return client->StoreAsync(
-            {
-                KVBuffer{MakeCacheKey("k05"), {}}
+        return client->StoreAsync("",
+                                  {
+                                      KVBuffer{MakeCacheKey("k05"), {}}
         },
-            taskId);
+                                  taskId);
     });
 
     bool dispatchStarted = false;
@@ -1939,11 +2139,11 @@ TEST(KvClientImplTest, Task_SubmitReturnsResourceBusyWhenQueueIsFull)
     std::vector<TaskId> taskIds;
     TaskId taskId = kInvalidTaskId;
     ASSERT_TRUE(client
-                    ->StoreAsync(
-                        {
-                            KVBuffer{MakeCacheKey("k05"), {}}
+                    ->StoreAsync("",
+                                 {
+                                     KVBuffer{MakeCacheKey("k05"), {}}
     },
-                        taskId)
+                                 taskId)
                     .ok());
     taskIds.emplace_back(taskId);
 
@@ -1957,20 +2157,21 @@ TEST(KvClientImplTest, Task_SubmitReturnsResourceBusyWhenQueueIsFull)
     std::vector<Status> queuedStatuses;
     for (std::size_t index = 0; index < 2; ++index) {
         taskId = kInvalidTaskId;
-        queuedStatuses.emplace_back(client->StoreAsync(
-            {
-                KVBuffer{MakeCacheKey("queued-" + std::to_string(index)), {}}
+        queuedStatuses.emplace_back(
+            client->StoreAsync("",
+                               {
+                                   KVBuffer{MakeCacheKey("queued-" + std::to_string(index)), {}}
         },
-            taskId));
+                               taskId));
         if (queuedStatuses.back().ok()) { taskIds.emplace_back(taskId); }
     }
 
     taskId = 0;
-    const auto status = client->StoreAsync(
-        {
-            KVBuffer{MakeCacheKey("queue-full"), {}}
+    const auto status = client->StoreAsync("",
+                                           {
+                                               KVBuffer{MakeCacheKey("queue-full"), {}}
     },
-        taskId);
+                                           taskId);
     EXPECT_EQ(status.code, StatusCode::RESOURCE_BUSY);
     EXPECT_EQ(taskId, kInvalidTaskId);
 
@@ -1998,11 +2199,11 @@ TEST(KvClientImplTest, Task_CheckUsesClientStateUntilCompletionCallback)
     ASSERT_TRUE(client->Init(MakeConfig({10})).ok());
 
     TaskId taskId = 0;
-    auto status = client->StoreAsync(
-        {
-            KVBuffer{MakeCacheKey("k05"), {}}
+    auto status = client->StoreAsync("",
+                                     {
+                                         KVBuffer{MakeCacheKey("k05"), {}}
     },
-        taskId);
+                                     taskId);
     ASSERT_TRUE(status.ok()) << status.message;
 
     EXPECT_FALSE(client->Check(taskId));
@@ -2038,11 +2239,11 @@ TEST(KvClientImplTest, Task_CheckThenWaitHandlesRefreshableChildFailure)
     ASSERT_TRUE(client->Init(config).ok());
 
     TaskId taskId = 0;
-    auto status = client->StoreAsync(
-        {
-            KVBuffer{MakeCacheKey("k05"), {}}
+    auto status = client->StoreAsync("",
+                                     {
+                                         KVBuffer{MakeCacheKey("k05"), {}}
     },
-        taskId);
+                                     taskId);
     ASSERT_TRUE(status.ok()) << status.message;
 
     ASSERT_TRUE(CheckUntilComplete(*client, taskId));
@@ -2070,7 +2271,7 @@ TEST(KvClientImplTest, Task_PartialDispatchFailureWaitsForDispatchedSubtasks)
     ASSERT_EQ(entries.size(), asuIds.size());
 
     TaskId taskId = kInvalidTaskId;
-    auto status = client->StoreAsync(entries, taskId);
+    auto status = client->StoreAsync("", entries, taskId);
 
     ASSERT_TRUE(status.ok()) << status.message;
     EXPECT_NE(taskId, kInvalidTaskId);
@@ -2119,11 +2320,11 @@ TEST(KvClientImplTest, Task_WaitRemovesTaskAfterCompletion)
     ASSERT_TRUE(client->Init(MakeConfig({10})).ok());
 
     TaskId taskId = 0;
-    auto status = client->StoreAsync(
-        {
-            KVBuffer{MakeCacheKey("k05"), {}}
+    auto status = client->StoreAsync("",
+                                     {
+                                         KVBuffer{MakeCacheKey("k05"), {}}
     },
-        taskId);
+                                     taskId);
     ASSERT_TRUE(status.ok()) << status.message;
 
     TaskResult result;
@@ -2142,11 +2343,11 @@ TEST(KvClientImplTest, Task_WaitTimeoutRemovesTask)
     ASSERT_TRUE(client->Init(MakeConfig({10})).ok());
 
     TaskId taskId = 0;
-    auto status = client->StoreAsync(
-        {
-            KVBuffer{MakeCacheKey("k05"), {}}
+    auto status = client->StoreAsync("",
+                                     {
+                                         KVBuffer{MakeCacheKey("k05"), {}}
     },
-        taskId);
+                                     taskId);
     ASSERT_TRUE(status.ok()) << status.message;
 
     TaskResult result;
@@ -2178,7 +2379,7 @@ TEST(KvClientImplTest, Task_CheckKeepsEntryStatusInOriginalOrderAcrossAsus)
     ASSERT_NE(entries[2].key, CacheKey{});
 
     TaskId taskId = 0;
-    auto status = client->StoreAsync(entries, taskId);
+    auto status = client->StoreAsync("", entries, taskId);
     ASSERT_TRUE(status.ok()) << status.message;
 
     TaskResult result;
@@ -2206,7 +2407,7 @@ TEST(KvClientImplTest, Task_LoadKeepsEntryStatusInOriginalOrderAcrossAsus)
     ASSERT_NE(entries[2].key, CacheKey{});
 
     TaskId taskId = kInvalidTaskId;
-    auto status = client->LoadAsync(entries, taskId);
+    auto status = client->LoadAsync("", entries, taskId);
     ASSERT_TRUE(status.ok()) << status.message;
 
     TaskResult result;
@@ -2237,7 +2438,7 @@ TEST(KvClientImplTest, Task_DeleteKeepsEntryStatusInOriginalOrderAcrossAsus)
     for (const auto& entry : entries) { keys.emplace_back(entry.key); }
 
     TaskId taskId = kInvalidTaskId;
-    auto status = client->DeleteAsync(keys, taskId);
+    auto status = client->DeleteAsync("", keys, taskId);
     ASSERT_TRUE(status.ok()) << status.message;
 
     TaskResult result;
@@ -2289,7 +2490,7 @@ TEST(KvClientImplTest, MemoryRegister_StoreTaskCarriesMrKeyInEntry)
     entry.buffer.handle = registeredRegions[0].handle;
 
     TaskId taskId = kInvalidTaskId;
-    ASSERT_TRUE(client->StoreAsync({entry}, taskId).ok());
+    ASSERT_TRUE(client->StoreAsync("", {entry}, taskId).ok());
     TaskResult result;
     ASSERT_TRUE(client->Wait(taskId, 100, result).ok());
 
@@ -2314,11 +2515,11 @@ TEST(KvClientImplTest,
     ASSERT_TRUE(client->Init(config).ok());
 
     TaskId taskId = 0;
-    auto status = client->StoreAsync(
-        {
-            KVBuffer{MakeCacheKey("k15"), {}}
+    auto status = client->StoreAsync("",
+                                     {
+                                         KVBuffer{MakeCacheKey("k15"), {}}
     },
-        taskId);
+                                     taskId);
     ASSERT_TRUE(status.ok()) << status.message;
 
     state->failFirstQuery = true;
@@ -2334,11 +2535,11 @@ TEST(KvClientImplTest,
     EXPECT_TRUE(status.ok()) << status.message;
     ASSERT_EQ(state->storeCalls, std::vector<NodeId>({20}));
 
-    status = client->StoreAsync(
-        {
-            KVBuffer{MakeCacheKey("k15"), {}}
+    status = client->StoreAsync("",
+                                {
+                                    KVBuffer{MakeCacheKey("k15"), {}}
     },
-        taskId);
+                                taskId);
     EXPECT_TRUE(status.ok()) << status.message;
     TaskResult secondTaskResult;
     EXPECT_TRUE(client->Wait(taskId, 100, secondTaskResult).ok());
@@ -2367,7 +2568,7 @@ namespace {
 
 std::uint32_t BaseNamespaceGnsid(std::string_view kvns)
 {
-    auto resolver = CreateDefaultKeyResolver({}, 0);
+    auto resolver = CreateDefaultKeyResolver({});
     ResolvedCacheKey resolvedKey;
     EXPECT_TRUE(resolver->Resolve(CacheKey::FromString(""), kvns, resolvedKey).ok());
     return resolvedKey.gnsid;
@@ -2377,7 +2578,7 @@ std::uint32_t BaseNamespaceGnsid(std::string_view kvns)
 
 TEST(KvClientImplTest, StringKeysUseXxh64WithAsuSeedAndLittleEndianEncoding)
 {
-    auto resolver = CreateDefaultKeyResolver({}, 0);
+    auto resolver = CreateDefaultKeyResolver({});
     ResolvedCacheKey result;
     for (const auto& [text, hex] : std::vector<std::pair<std::string, std::string>>{
              {"",           "cfcac3d5462138af"},
@@ -2390,14 +2591,14 @@ TEST(KvClientImplTest, StringKeysUseXxh64WithAsuSeedAndLittleEndianEncoding)
     }
 }
 
-TEST(KvClientImplTest, BinaryKeysPreserveBytesAndUseRequestNamespaceOrConfiguredDefault)
+TEST(KvClientImplTest, BinaryKeysPreserveBytesAndHashRequestNamespace)
 {
     const BinaryKey bytes{std::byte{1}, std::byte{2}, std::byte{3}};
     for (auto engine :
          {InferenceEngine::GENERIC, InferenceEngine::VLLM_ASCEND, InferenceEngine::SGLANG}) {
-        auto resolver = CreateDefaultKeyResolver({engine}, 6);
+        auto resolver = CreateDefaultKeyResolver({engine});
         for (const auto& [kvns, gnsid] : std::vector<std::pair<std::string, std::uint32_t>>{
-                 {"",       6U         },
+                 {"",       0xa3316a09U},
                  {"tenant", 463994117U },
                  {"100",    3487791290U},
                  {"0100",   2281143408U}
@@ -2413,8 +2614,8 @@ TEST(KvClientImplTest, BinaryKeysPreserveBytesAndUseRequestNamespaceOrConfigured
 
 TEST(KvClientImplTest, VllmNamespaceUsesOnlyPresentGroupAndPpFields)
 {
-    auto resolver = CreateDefaultKeyResolver({InferenceEngine::VLLM_ASCEND}, 0);
-    auto generic = CreateDefaultKeyResolver({}, 0);
+    auto resolver = CreateDefaultKeyResolver({InferenceEngine::VLLM_ASCEND});
+    auto generic = CreateDefaultKeyResolver({});
     struct Example {
         const char* input;
         const char* identity;
@@ -2439,8 +2640,8 @@ TEST(KvClientImplTest, VllmNamespaceUsesOnlyPresentGroupAndPpFields)
 
 TEST(KvClientImplTest, SglangPoolAndPpSelectNamespaceButCpRemainsInKey)
 {
-    auto resolver = CreateDefaultKeyResolver({InferenceEngine::SGLANG}, 0);
-    auto generic = CreateDefaultKeyResolver({}, 0);
+    auto resolver = CreateDefaultKeyResolver({InferenceEngine::SGLANG});
+    auto generic = CreateDefaultKeyResolver({});
     ResolvedCacheKey expected;
     ASSERT_TRUE(generic->Resolve(CacheKey::FromString("model_hash_tp0_cp0"), "", expected).ok());
     for (const auto* pool : {"kv", "indexer", "indexer_scale", "swa", "future_custom_pool",
@@ -2463,9 +2664,9 @@ TEST(KvClientImplTest, SglangPoolAndPpSelectNamespaceButCpRemainsInKey)
 
 TEST(KvClientImplTest, UnrecognizedKeyFormatsRemainUnchanged)
 {
-    auto generic = CreateDefaultKeyResolver({}, 0);
+    auto generic = CreateDefaultKeyResolver({});
     for (auto engine : {InferenceEngine::GENERIC, InferenceEngine::SGLANG}) {
-        auto resolver = CreateDefaultKeyResolver({engine}, 6);
+        auto resolver = CreateDefaultKeyResolver({engine});
         const auto input = CacheKey::FromString("model@group:2@pp_rank:1@hash@7");
         ResolvedCacheKey actual, expected;
         ASSERT_TRUE(resolver->Resolve(input, "base", actual).ok());
@@ -2485,7 +2686,7 @@ TEST(KvClientImplTest, InvalidNamespaceFieldsLeaveResolverOutputUnchanged)
              {InferenceEngine::SGLANG,      "model_hash_cp0_ppx_kv"        },
              {InferenceEngine::SGLANG,      "model_hash_cp0_pp1_"          }
     }) {
-        auto resolver = CreateDefaultKeyResolver({engine}, 6);
+        auto resolver = CreateDefaultKeyResolver({engine});
         ResolvedCacheKey result{BinaryKey{std::byte{7}}, 99};
         EXPECT_EQ(resolver->Resolve(CacheKey::FromString(input), "base", result).code,
                   StatusCode::INVALID_ARGUMENT);
@@ -2494,23 +2695,33 @@ TEST(KvClientImplTest, InvalidNamespaceFieldsLeaveResolverOutputUnchanged)
     }
 }
 
-TEST(KvClientImplTest, BinaryRequestsUseTheNamespaceFromTransportConfig)
+TEST(IoContextTest, OnlyInvalidEpochIsUnset)
+{
+    IoContext context;
+    EXPECT_EQ(context.epoch, kInvalidEpoch);
+    EXPECT_FALSE(context.HasEpoch());
+    context.epoch = 0;
+    EXPECT_TRUE(context.HasEpoch());
+}
+
+TEST(KvClientImplTest, BinaryRequestsIgnoreTransportNamespaceIds)
 {
     auto state = std::make_shared<TestState>();
     auto client = CreateKvClient(MakeFactory(state));
     auto config = MakeConfig({10, 20});
-    for (auto& transport : config.transportConfigs) { transport.attrs["kv_ns_id"] = "6"; }
+    config.transportConfigs[0].attrs["kv_ns_id"] = "6";
+    config.transportConfigs[1].attrs["kv_ns_id"] = "7";
     ASSERT_TRUE(client->Init(config).ok());
 
     TaskId task = kInvalidTaskId;
-    ASSERT_TRUE(client->QueryAsync({MakeCacheKey("k1")}, task).ok());
+    ASSERT_TRUE(client->QueryAsync("", {MakeCacheKey("k1")}, task).ok());
     TaskResult result;
     ASSERT_TRUE(client->Wait(task, 100, result).ok());
     ASSERT_EQ(state->submittedNamespaceGroups.size(), 1U);
-    EXPECT_EQ(state->submittedNamespaceGroups[0].first, 6U);
+    EXPECT_EQ(state->submittedNamespaceGroups[0].first, 0xa3316a09U);
 
     state->submittedNamespaceGroups.clear();
-    ASSERT_TRUE(client->QueryAsync({MakeCacheKey("k1")}, task, IoOptions{"100", {}}).ok());
+    ASSERT_TRUE(client->QueryAsync("100", {MakeCacheKey("k1")}, task).ok());
     ASSERT_TRUE(client->Wait(task, 100, result).ok());
     ASSERT_EQ(state->submittedNamespaceGroups.size(), 1U);
     EXPECT_EQ(state->submittedNamespaceGroups[0].first, 3487791290U);
@@ -2530,22 +2741,21 @@ TEST(KvClientImplTest, EveryOperationUsesPerKeyNamespacesAndPreservesCallerOffse
         {CacheKey::FromString("model@group:0@pp_rank:0@other@7"), {}, 47}
     };
     const std::vector<CacheKey> keys{entries[0].key, entries[1].key, entries[2].key};
-    auto resolver = CreateDefaultKeyResolver(config.keyResolution, 6);
-    IoOptions options;
-    options.kvns = "tenant";
+    auto resolver = CreateDefaultKeyResolver(config.keyResolution);
+    const std::string kvns = "tenant";
     std::vector<ResolvedCacheKey> expected(keys.size());
     for (std::size_t i = 0; i < keys.size(); ++i) {
-        ASSERT_TRUE(resolver->Resolve(keys[i], options.kvns, expected[i]).ok());
+        ASSERT_TRUE(resolver->Resolve(keys[i], kvns, expected[i]).ok());
     }
     EXPECT_EQ(expected[0].keyBytes, expected[1].keyBytes);
     EXPECT_NE(expected[0].gnsid, expected[1].gnsid);
     for (int op = 0; op < 4; ++op) {
         state->submittedNamespaceGroups.clear();
         TaskId task = kInvalidTaskId;
-        auto status = op == 0   ? client->StoreAsync(entries, task, options)
-                      : op == 1 ? client->LoadAsync(entries, task, options)
-                      : op == 2 ? client->QueryAsync(keys, task, options)
-                                : client->DeleteAsync(keys, task, options);
+        auto status = op == 0   ? client->StoreAsync(kvns, entries, task)
+                      : op == 1 ? client->LoadAsync(kvns, entries, task)
+                      : op == 2 ? client->QueryAsync(kvns, keys, task)
+                                : client->DeleteAsync(kvns, keys, task);
         ASSERT_TRUE(status.ok()) << status.message;
         TaskResult result;
         ASSERT_TRUE(client->Wait(task, 100, result).ok());
@@ -2576,11 +2786,11 @@ TEST(KvClientImplTest, InvalidKeysAreRejectedBeforeAnyOperationIsSubmitted)
         {key, {}}
     };
     TaskId task = 42;
-    EXPECT_EQ(client->StoreAsync(entries, task).code, StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(client->StoreAsync("", entries, task).code, StatusCode::INVALID_ARGUMENT);
     EXPECT_EQ(task, kInvalidTaskId);
-    EXPECT_EQ(client->LoadAsync(entries, task).code, StatusCode::INVALID_ARGUMENT);
-    EXPECT_EQ(client->QueryAsync({key}, task).code, StatusCode::INVALID_ARGUMENT);
-    EXPECT_EQ(client->DeleteAsync({key}, task).code, StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(client->LoadAsync("", entries, task).code, StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(client->QueryAsync("", {key}, task).code, StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(client->DeleteAsync("", {key}, task).code, StatusCode::INVALID_ARGUMENT);
     EXPECT_TRUE(state->submittedOpTypes.empty());
 }
 

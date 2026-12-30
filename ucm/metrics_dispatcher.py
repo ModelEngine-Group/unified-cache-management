@@ -23,7 +23,6 @@
 #
 
 import threading
-from copy import deepcopy
 from typing import Any
 
 from ucm.metrics_config import (
@@ -79,7 +78,7 @@ class MetricsDispatcher:
         if consumer not in CONSUMERS:
             raise ValueError(f"Unsupported metrics consumer: {consumer}")
         with self._lock:
-            snapshot = deepcopy(self._buffers[consumer])
+            snapshot = self._buffers[consumer]
             self._buffers[consumer] = self._empty_stats()
         return snapshot
 
@@ -130,9 +129,14 @@ class MetricsDispatcher:
 
     def _merge_histogram(self, histograms: dict[str, Any], metric_name: str, value):
         bucket_counts, sum_delta = self._histogram_tuple(value)
-        current_counts, current_sum = histograms.get(
-            metric_name, ([0] * len(bucket_counts), 0.0)
-        )
+        existing = histograms.get(metric_name)
+        if existing is None:
+            histograms[metric_name] = (
+                [int(c) for c in bucket_counts],
+                float(sum_delta),
+            )
+            return
+        current_counts, current_sum = existing
         if len(current_counts) < len(bucket_counts):
             current_counts.extend([0] * (len(bucket_counts) - len(current_counts)))
         for index, count in enumerate(bucket_counts):

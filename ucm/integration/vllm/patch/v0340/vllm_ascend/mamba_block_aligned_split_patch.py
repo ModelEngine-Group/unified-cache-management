@@ -129,6 +129,18 @@ def patch_mamba_block_aligned_split(mod):
                 last_cache_position = _whole_block_checkpoint_position(
                     self, request.num_tokens, block_size
                 )
+            elif get_mamba_prefill_checkpoint_position is not None:
+                use_eagle_drop = getattr(
+                    self, "use_eagle_block_drop", self.use_eagle
+                ) and not mod._skips_eagle_block_drop(kv_transfer_config)
+                last_cache_position = get_mamba_prefill_checkpoint_position(
+                    request.num_tokens,
+                    block_size,
+                    use_eagle_drop,
+                    num_hash_lookahead_tokens=getattr(
+                        self, "num_hash_lookahead_tokens", 0
+                    ),
+                )
             else:
                 last_cache_position = (
                     request.num_tokens - request.num_tokens % block_size

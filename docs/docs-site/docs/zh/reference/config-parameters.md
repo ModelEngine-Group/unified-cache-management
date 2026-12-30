@@ -6,11 +6,13 @@
 
 ```yaml
 ucm_connectors:
-  - ucm_connector_name: UcmPipelineStore
+  - ucm_connector_name: "UcmPipelineStore"
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
-      storage_backends: /mnt/ucm-cache
-enable_metrics: true
+      storage_backends: "/data/ucm/cache"
+      posix_capacity_gb: 10240
+      posix_io_engine: "psync"
+      posix_data_trans_concurrency: 32
 ```
 
 根级字段控制引擎 Connector，`ucm_connector_config` 内字段由所选 Store 读取。只为实际使用的阶段设置参数，未列出的后端选项参见各后端指南。
@@ -19,11 +21,13 @@ enable_metrics: true
 
 以下字段写在 YAML 根级，模型或引擎特定限制在说明中标出。
 
-UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Worker 轮询 Store 任务，达到 `ucm_connector_config.timeout_ms` 后仍未完成时，会阻塞等待该任务的 I/O 排空。轮询阈值默认为 30 秒，设为 `0` 可关闭超时触发的等待。
+UCM 整存整取 connector 与 HLA direct 默认使用请求级异步加载外部 KV（CP 需 `use_layerwise: false`）；HMA（FAWA）需设置 `use_prefetch: true` 开启。Worker 轮询 Store 任务，达到 `ucm_connector_config.timeout_ms` 后仍未完成时，会阻塞等待该任务的 I/O 排空。轮询阈值默认为 30 秒，设为 `0` 可关闭超时触发的等待。
 
 | 配置项 | 是否必填 | 取值类型 | 取值范围 | 配置说明 |
 | --- | --- | --- | --- | --- |
-| `use_layerwise` | 选填 | bool | 默认 `true` | 是否启用分层（逐层）加载和保存模式。推荐设置为 `true`，DeepSeek v4 系列模型推荐设置为 `false`。 |
+| `use_layerwise` | 选填 | bool | 默认 `true` | 是否启用分层（逐层）加载和保存模式。推荐设置为 `true`，DeepSeek v4 系列模型推荐设置为 `false`。固定模式 connector（FAWA、hit_ratio Mock）及 Lite/monitor 路径会忽略该选项并告警。 |
+| `use_prefetch` | 选填 | bool | 默认 `false`；Direct/Mock/HLA direct 默认 `true`，CP 需 `use_layerwise: false` | 请求级预取（请求异步加载）：HBM 块分配后立即下发 KV 加载，请求在加载完成后恢复。仅 direct 模式 connector（Direct、HLA direct、FAWA、Mock）生效；layerwise 模式与 Lite/monitor 路径忽略并告警。`kv_load_failure_policy='recompute'` 要求异步加载。 |
+| `use_decode_offload` | 选填 | bool | 默认 `false` | 是否启用 decode 阶段新生成完整块的增量 KV cache 落盘。PD 混布场景支持 UCM 支持的全部模型；PD 分离场景当前仅支持 DeepSeek-V4.1-Flash。 |
 | `enable_event_sync` | 选填 | bool | 默认 `true` | 性能优化开关，推荐开启。 |
 | `persist_token_threshold` | 选填 | int | `0` | 当请求长度小于 `persist_token_threshold` 时，UCM 软件不对该请求进行处理。 |
 | `wa_dump_block_wise` | 选填 | bool | `true` | 仅在 FAWA connector 中使用。`true`: 每个 block 的 WA cache 都会被 dump（高频 dump）；`false`: 只 dump 每个 chunk prefill 最后 block 的 WA cache（低频 dump）。 |
@@ -88,7 +92,7 @@ Cache2 优先选择 worker 可用的设备亲和 NUMA 节点。如果设备亲�
 
 | 配置项 | 是否必填 | 取值类型 | 取值范围 | 配置说明 |
 | --- | --- | --- | --- | --- |
-| `cache_rank_capacity_gb` | 选填 | int | 正整数（vLLM HMA 最低为 `2`）；省略或 `null` 时使用设备默认值（A2/CUDA `20`、A3 `10`、A5 `40`，vLLM EC 统一 `3`） | 单个 worker（单卡）所有 Cache Store 的主机内存总预算，单位为 GiB。共享域总容量按单卡预算乘以本域本机 worker 数计算，多 Store 时先按规则在各 Store 间分配；详见下方说明。 |
+| `cache_rank_capacity_gb` | 选填 | int | 正整数（vLLM HMA 最低为 `2`）；省略或 `null` 时使用设备默认值（A2 `20`、CUDA `30`、A3 `10`、A5 `40`，vLLM EC 统一 `3`） | 单个 worker（单卡）所有 Cache Store 的主机内存总预算，单位为 GiB。共享域总容量按单卡预算乘以本域本机 worker 数计算，多 Store 时先按规则在各 Store 间分配；详见下方说明。 |
 | `cache_sdma_direct` | 选填 | bool | 依据编译环境变量决定，`PLATFORM=ascend-a3` 时默认 `true`，其他默认 `false` | 启用 SDMA H2D/D2H 传输路径，仅在 A3 设备生效，推荐关闭。 |
 | `cache_io_aggregation` | 选填 | bool | 默认 `false`，仅在 `PLATFORM=ascend` 且模型为 V4 时自动开启 | 启用 IO 聚合 h2d 传输，仅在 A2 设备生效。 |
 | `cache_numa_binding_enable` | 选填 | bool | 默认 `true` | 启用 Cache2 主机缓冲区的 NUMA 内存放置。设为 `false` 后，普通页和 HugeTLB 页均由操作系统按现有内存策略分配。 |
@@ -105,7 +109,7 @@ vLLM 与 SGLang Direct Linker 检测到旧键 `cache_buffer_capacity_gb` 时，�
 | Ascend A2 | 20 GiB | 8 卡 × 20 GiB = 160 GiB |
 | Ascend A3 | 10 GiB | 16 卡（如 DP8 × TP2）× 10 GiB = 160 GiB |
 | Ascend A5 | 40 GiB | 8 卡 × 40 GiB = 320 GiB |
-| CUDA | 20 GiB | 8 卡 × 20 GiB = 160 GiB |
+| CUDA | 30 GiB | 8 卡 × 30 GiB = 240 GiB |
 | 其他或未识别设备 | 20 GiB | 按本机实际 worker 数计算 |
 
 - **vLLM**：每个 store 的本机预算等于它的每 rank 容量乘以该域的本机 worker 数。内置和外部 DP、Dense 和 MoE 都使用这个公式。普通 Cache 仍按 DP 副本与主机组成共享域；PP 每个 stage 按自身的本机 worker 数计算；FA/WA 在同一批卡上各建一个 store，容量为奇数时 FA 多分 1 GiB（例如每 rank 15 GiB 时，FA 分到 8 GiB，WA 分到 7 GiB）。

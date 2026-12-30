@@ -195,6 +195,7 @@ EOF
 
 cat > "$SDK_CONFIG" <<EOF
 client.client_id=mooncake-fake
+client.namespace_value_sizes=tenant-a:4096,tenant-b:8192
 wait_timeout_ms=5000
 client.use_batch_io_for_single_key=true
 view.config_path=$RUN_DIR/kv_client_view.conf
@@ -222,8 +223,8 @@ EOF
 | `transport.provider_type` | 选择已编译启用的传输 Provider（`FAKE`、`AICPU` 或 `AIV`）。 |
 | `view.config_path`、`transport.asu_ids`、`asu_info.<id>` | 配置 ASU 节点列表与通信端点，客户端与视图文件中的节点 ID 须一致。FAKE 示例中使用 ID `1` 和占位 TCP 端点构造视图；Mooncake 自身的传输协议仍由原 Mooncake 配置决定。 |
 | `transport.device_id` | 本地 ACL 逻辑卡号（如 AICPU 和 FAKE 均优先沿用调用线程已绑定的设备，未绑定时回退到该配置值）。多卡部署时，worker 应在完成本地 NPU 绑定后再初始化 Mooncake Client。 |
-| `transport.fake_backend.*` | 仅 `FAKE` Provider 使用（SDK 直接加载配置时须带 `transport.` 前缀）。`complete_immediately=false` 会在 `path` 下按 `asu-<gnsid>/<key-hash>.bin`（`<gnsid>` 为解析后 namespace 的 `XXH32` 十进制哈希值）实际读写文件，`latency_us` 为模拟延迟微秒数，`worker_threads` 为后台文件 I/O 线程数；设为 `true` 则跳过文件 I/O 且查询始终返回未命中。 |
-| `client.namespace_value_sizes` | 可选项，格式为 `namespace:bytes`（多项用逗号分隔），为需要自动分配接收缓冲区的单对象读取提供固定字节数。推理引擎常规 KV Cache 读写均已指定目标长度，无需配置此项。 |
+| `transport.fake_backend.*` | 仅 `FAKE` Provider 使用（SDK 直接加载配置时须带 `transport.` 前缀）。`complete_immediately=false` 会在 `path` 下按 `asu-<nodeId>/ns-<gnsid>/<key-hash>.bin`（`<gnsid>` 为解析后 namespace 的 `XXH32` 十进制哈希值）实际读写文件，`latency_us` 为模拟延迟微秒数，`worker_threads` 为后台文件 I/O 线程数；设为 `true` 则跳过文件 I/O 且查询始终返回未命中。 |
+| `client.namespace_value_sizes` | 格式为 `namespace:bytes`（多项用逗号分隔），为需要自动分配接收缓冲区的单对象读取提供固定字节数。推理引擎常规 KV Cache 读写均已指定目标长度，无需配置此项。文件模式 FAKE 使用该配置判断写入是否完整。 |
 
 使用 **SGLang** 时，将 `$SDK_CONFIG` 中的 `inference.engine` 改为 `sglang`。部分 SGLang 版本在启动阶段会写入并读回一个 4096 字节的预热对象；若关闭了 Mooncake 内存池（如 `global_segment_size=0`），需同时补充租户默认 namespace 的对象长度（默认租户为 `default`，自定义租户请替换为 Mooncake 配置中的 `tenant_id`）：
 
@@ -231,6 +232,20 @@ EOF
 inference.engine=sglang
 client.namespace_value_sizes=default:4096
 ```
+
+### 4.3 模型布局与偏移对齐
+
+默认关闭模型偏移映射。关闭时，KVClient 忽略 `model.*` 参数，保留调用方传入的偏移，并使用手动配置的命名空间容量。若上游已完成对齐，请保持关闭。
+
+如需启用偏移映射，请设置 `client.enable_offset_mapping=true`，参照 [kv_test_aicpu.conf](../../../kv_test/kv_test_aicpu.conf) 填写与推理引擎一致的模型参数，并将 `model.base_kvns` 设为 Mooncake 租户名。初始化时，KVClient 将每个 Slice 的起始偏移按 512 B 对齐，并据此计算各命名空间的容量。最后一个 Slice 的尾部不额外补齐。更换布局后，请勿复用旧缓存。
+
+独立安装 SDK 后，可运行以下命令离线计算命名空间容量。工具读取推理引擎和模型参数，每行输出一条 `namespace:bytes`。计算前无需在客户端开启偏移映射。
+
+```bash
+"$CODE_ROOT/install/bin/kv_ns_size_tool" --config "$SDK_CONFIG"
+```
+
+在 vLLM-Ascend v0.30.0 中，DeepSeek-V4.1-Flash 同一 Block 的所有 SWA 组（包括已启用的 DSpark 层）在 `<base_kvns>_swa_pp0` 命名空间中共用一个 Key。请将 `model.mtp_layers` 设为实际存储的 DSpark 层数，未启用时设为 0，启用全部草稿层时设为 3。ASU 收齐该 Key 对应的所有预期 Slice 后才会返回命中。删除任一组都会使整个 Key 失效。
 
 ## 5. 启用 ExternalStore 并启动服务
 
@@ -268,5 +283,5 @@ fi
    Initialized external store: .../libkvclient_mooncake_plugin.so
    ```
 2. **验证缓存卸载与读回**：
-   - 发送推理请求触发 KV Cache 写入；若采用第 4 节的 `FAKE` 示例，可执行 `find "$FAKE_STORE_DIR" -type f -name '*.bin'`，确认在 `asu-<gnsid>/` 子目录下生成了以 `<16位十六进制哈希>.bin` 命名的缓存对象文件。
+   - 发送推理请求触发 KV Cache 写入；若采用第 4 节的 `FAKE` 示例，可执行 `find "$FAKE_STORE_DIR" -type f -name '*.bin'`，确认在 `asu-<nodeId>/ns-<gnsid>/` 子目录下生成了以 `<16位十六进制哈希>.bin` 命名的缓存对象文件。
    - 在 `global_segment_size=0` 配置下使用相同前缀再次发起请求，确认引擎记录了外部缓存加载、推理结果正常，且日志中无 `KVClient load`、`KVClient store` 或 `KVClient entry failed` 告警。

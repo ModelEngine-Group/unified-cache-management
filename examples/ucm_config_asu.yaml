@@ -32,6 +32,7 @@ ucm_connectors:
       # Keys match the nonempty text after the last '_' in unique_id
       # exactly (case-sensitive, no wildcards or '_' in the suffix).
       # Omitting kv_ns_ids uses the transport's configured kv_ns_id or 0.
+      namespace_value_sizes: 100:4096,101:8192
 
       # cpu ip where mock server runs
       # Multi-ASU example: asu_ips: ["223.223.8.11", "223.223.8.12"]

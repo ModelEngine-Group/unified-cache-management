@@ -10,13 +10,14 @@ from ucm.logger import init_logger
 logger = init_logger(__name__)
 
 _EC_DEFAULT_GIB_PER_RANK = 3
-_DEFAULT_CAPACITY_GIB_PER_RANK = {"A2": 20, "A3": 10, "A5": 40, "CUDA": 20}
+_DEFAULT_CAPACITY_GIB_PER_RANK = {"A2": 20, "A3": 10, "A5": 40, "CUDA": 30}
 
 
 def configure_cache_capacity(
     config: dict[str, Any],
     *,
     store: str = "KV",
+    wa_store: bool = True,
 ) -> None:
     """Translate a worker's budget into the native store's local domain budget."""
     device_family = get_cache_device_family()
@@ -38,7 +39,8 @@ def configure_cache_capacity(
     if rank_count <= 0:
         raise ValueError(f"Invalid Cache local_rank_size={rank_count}.")
     per_rank = capacity
-    if store == "FA":
+    if store == "FA" and wa_store:
+        # Without a WA store, FA owns the whole per-rank budget.
         per_rank = (capacity + 1) // 2
     elif store == "WA":
         per_rank = capacity // 2

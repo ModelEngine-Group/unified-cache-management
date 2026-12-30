@@ -6,11 +6,13 @@ This structure is for vLLM UCM YAML. The SGLang entry format is in its [quicksta
 
 ```yaml
 ucm_connectors:
-  - ucm_connector_name: UcmPipelineStore
+  - ucm_connector_name: "UcmPipelineStore"
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
-      storage_backends: /mnt/ucm-cache
-enable_metrics: true
+      storage_backends: "/data/ucm/cache"
+      posix_capacity_gb: 10240
+      posix_io_engine: "psync"
+      posix_data_trans_concurrency: 32
 ```
 
 Root fields configure engine integration; fields inside `ucm_connector_config` configure the selected Store. Configure only stages in use; backend guides describe other settings.
@@ -19,11 +21,13 @@ Root fields configure engine integration; fields inside `ucm_connector_config` c
 
 These fields belong at the YAML root. Descriptions identify model- or engine-specific restrictions.
 
-Whole-block UCM, HLA, and HMA connectors load external KV asynchronously at the request level. Workers poll the Store and block to drain a task that's still pending after `ucm_connector_config.timeout_ms`. The polling threshold defaults to 30 seconds, and `0` disables the timeout-triggered wait.
+Whole-block UCM connectors and HLA Direct load external KV asynchronously at the request level by default (CP requires `use_layerwise: false`); HMA (FAWA) connectors enable it with `use_prefetch: true`. Workers poll the Store and block to drain a task that's still pending after `ucm_connector_config.timeout_ms`. The polling threshold defaults to 30 seconds, and `0` disables the timeout-triggered wait.
 
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |
-| `use_layerwise` | Optional | bool | Default: `true` | Enable layer-wise (per-layer) load/save mode. Recommended `true`; DeepSeek V4 series recommends `false`. |
+| `use_layerwise` | Optional | bool | Default: `true` | Enable layer-wise (per-layer) load/save mode. Recommended `true`; DeepSeek V4 series recommends `false`. Ignored with a warning on fixed-mode connectors (FAWA, hit-ratio Mock) and Lite/monitor paths. |
+| `use_prefetch` | Optional | bool | Default: `false`; `true` for Direct, Mock and HLA Direct, and for CP with `use_layerwise: false` | Request-level prefetch (request-async loading): KV loads are submitted right after HBM block allocation and requests resume once loads finish. Effective for direct-mode connectors (Direct, HLA Direct, FAWA, Mock); layerwise mode and Lite/monitor paths ignore it with a warning. `kv_load_failure_policy='recompute'` requires async loading. |
+| `use_decode_offload` | Optional | bool | Default: `false` | Enable incremental KV cache offloading for full blocks generated during the decode stage. Supports all models supported by UCM in P/D co-located deployments, and currently supports DeepSeek-V4.1-Flash only in P/D disaggregation. |
 | `enable_event_sync` | Optional | bool | Default: `true` | Performance optimization switch. Recommended to enable. |
 | `persist_token_threshold` | Optional | int | `0` | When request length < `persist_token_threshold`, UCM does not process the request. |
 | `wa_dump_block_wise` | Optional | bool | `true` | Only used in FAWA connector. `true`: every block's WA cache is dumped (high frequency); `false`: only dump last block's WA cache of each chunk prefill (low frequency). |
@@ -87,7 +91,7 @@ Cache2 prefers the device affinity node when the worker can use it. When device 
 
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |
-| `cache_rank_capacity_gb` | Optional | int | Positive integer (at least `2` for vLLM HMA); omit or `null` for device defaults (A2/CUDA `20`, A3 `10`, A5 `40`, vLLM EC `3`) | Total host-memory budget in GiB per worker (rank) across all Cache stores. Each shared domain's total capacity is this per-rank budget multiplied by the domain's local worker count, split across stores when multiple stores exist; see details below. |
+| `cache_rank_capacity_gb` | Optional | int | Positive integer (at least `2` for vLLM HMA); omit or `null` for device defaults (A2 `20`, CUDA `30`, A3 `10`, A5 `40`, vLLM EC `3`) | Total host-memory budget in GiB per worker (rank) across all Cache stores. Each shared domain's total capacity is this per-rank budget multiplied by the domain's local worker count, split across stores when multiple stores exist; see details below. |
 | `cache_sdma_direct` | Optional | bool | Depends on build env: `true` when `PLATFORM=ascend-a3`, `false` otherwise | Enable SDMA H2D/D2H transfer. Only effective on A3 devices. Recommended to disable. |
 | `cache_io_aggregation` | Optional | bool | Default: `false`, auto-enabled when `PLATFORM=ascend` and model is V4 | Enable IO aggregation H2D transfer. Only effective on A2 devices. |
 | `cache_numa_binding_enable` | Optional | bool | Default: `true` | Use Cache2's NUMA placement for host buffers. Set to `false` to use the operating system's existing memory policy for ordinary and HugeTLB pages. |
@@ -104,7 +108,7 @@ When the legacy YAML key `cache_buffer_capacity_gb` is present, both vLLM and SG
 | Ascend A2 | 20 GiB | 8 cards × 20 GiB = 160 GiB |
 | Ascend A3 | 10 GiB | 16 cards (e.g. DP8 × TP2) × 10 GiB = 160 GiB |
 | Ascend A5 | 40 GiB | 8 cards × 40 GiB = 320 GiB |
-| CUDA | 20 GiB | 8 cards × 20 GiB = 160 GiB |
+| CUDA | 30 GiB | 8 cards × 30 GiB = 240 GiB |
 | Other or unrecognized | 20 GiB | Depends on the local worker count |
 
 - **vLLM**: A store's local budget is its per-rank budget multiplied by its local worker count across built-in and external DP, Dense and MoE. Workers in a DP replica share their local Cache domain; with PP, each stage gets the capacity of its own local workers. FA and WA share each worker's budget, with FA receiving the extra GiB for odd values (for example, 15 GiB per rank gives FA 8 GiB and WA 7 GiB).

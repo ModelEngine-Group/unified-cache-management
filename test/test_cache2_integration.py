@@ -206,7 +206,7 @@ def vllm_config(*, is_moe=True, **parallel_kwargs):
         ("A2", 8, 160),
         ("A3", 16, 160),
         ("A5", 8, 320),
-        ("CUDA", 8, 160),
+        ("CUDA", 8, 240),
         ("unknown", 4, 80),
     ],
 )

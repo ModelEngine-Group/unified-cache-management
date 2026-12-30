@@ -31,9 +31,9 @@
 #include <utility>
 #include "device.h"
 #include "kv_metrics/metrics.h"
+#include "kv_offset_map.h"
 #include "kv_types.h"
 #include "logger.h"
-#include "parser_common.h"
 #include "router/config.h"
 #include "router/router.h"
 #include "trans_types.h"
@@ -121,22 +121,11 @@ Status KvClientImpl::Init(const KvClientConfig& config)
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "at least one transport config is required");
     }
-    const auto namespaceAttr = config.transportConfigs.front().attrs.find("kv_ns_id");
-    const auto configuredNamespaceId = namespaceAttr == config.transportConfigs.front().attrs.end()
-                                           ? 0U
-                                           : ParseConfigUint32(namespaceAttr->second, 0);
-
-    valueSizesByGnsid_.clear();
-    for (const auto& [namespaceName, bytes] : config.namespaceValueSizes) {
-        auto [it, inserted] = valueSizesByGnsid_.emplace(HashNamespace(namespaceName), bytes);
-        if (!inserted && it->second != bytes) {
-            return Status::Error(
-                StatusCode::INVALID_ARGUMENT,
-                "namespace hash collision with conflicting sizes: " + namespaceName);
-        }
-    }
+    auto layoutStatus =
+        InitModelLayout(config, valueSizesByGnsid_, offsetMaps_, namespaceRemapper_);
+    if (!layoutStatus.ok()) { return layoutStatus; }
     config_ = config;
-    keyResolver_ = CreateDefaultKeyResolver(config.keyResolution, configuredNamespaceId);
+    keyResolver_ = CreateDefaultKeyResolver(config.keyResolution);
     viewServer_ = viewServerFactory_(config);
     if (viewServer_ == nullptr) {
         return Status::Error(StatusCode::NOT_INITIALIZED, "view server factory returned null");
@@ -212,6 +201,8 @@ Status KvClientImpl::Shutdown()
         retiredTransports = std::move(retiredTransports_);
         config_ = KvClientConfig{};
         valueSizesByGnsid_.clear();
+        namespaceRemapper_.remapBySourceGnsid.clear();
+        offsetMaps_.clear();
         viewServer_.reset();
         transportConfigs_.clear();
     }
@@ -247,41 +238,52 @@ Status KvClientImpl::Shutdown()
     return finalStatus;
 }
 
-Status KvClientImpl::QueryAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                                const IoOptions& options)
+Status KvClientImpl::QueryAsync(std::string kvns, const std::vector<CacheKey>& keys, TaskId& taskId,
+                                const IoContext& context, QueryMode queryMode)
 {
-    auto status = SubmitAsync(AsuOpType::QUERY, keys, taskId, options);
+    if (queryMode == QueryMode::REVERSED) {
+        taskId = kInvalidTaskId;
+        return Status::Error(StatusCode::UNSUPPORTED, "suffix matching is not supported");
+    }
+    auto status = SubmitAsync(AsuOpType::QUERY, kvns, keys, taskId, context);
     RecordSubmit(AsuOpType::QUERY, keys.size(), status);
     if (IsRefreshNeeded(status)) { RequestBackgroundRefresh(); }
     return status;
 }
 
-Status KvClientImpl::LoadAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                               const IoOptions& options)
+Status KvClientImpl::LoadAsync(std::string kvns, const std::vector<KVBuffer>& entries,
+                               TaskId& taskId, const IoContext& context)
 {
     const auto useBatchIo =
         entries.size() > 1 || (entries.size() == 1 && config_.useBatchIoForSingleKey);
     const auto opType = useBatchIo ? AsuOpType::BATCH_LOAD : AsuOpType::LOAD;
-    auto status = SubmitAsync(opType, entries, taskId, options);
+    auto status = SubmitAsync(opType, kvns, entries, taskId, context);
     RecordSubmit(opType, entries.size(), status);
     return status;
 }
 
-Status KvClientImpl::StoreAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                                const IoOptions& options)
+Status KvClientImpl::LoadAsyncWithConsistence(std::string, const std::vector<KVBuffer>&,
+                                              TaskId& taskId, const IoContext&)
+{
+    taskId = kInvalidTaskId;
+    return Status::Error(StatusCode::UNSUPPORTED, "consistent reads are not supported");
+}
+
+Status KvClientImpl::StoreAsync(std::string kvns, const std::vector<KVBuffer>& entries,
+                                TaskId& taskId, const IoContext& context)
 {
     const auto useBatchIo =
         entries.size() > 1 || (entries.size() == 1 && config_.useBatchIoForSingleKey);
     const auto opType = useBatchIo ? AsuOpType::BATCH_STORE : AsuOpType::STORE;
-    auto status = SubmitAsync(opType, entries, taskId, options);
+    auto status = SubmitAsync(opType, kvns, entries, taskId, context);
     RecordSubmit(opType, entries.size(), status);
     return status;
 }
 
-Status KvClientImpl::DeleteAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                                 const IoOptions& options)
+Status KvClientImpl::DeleteAsync(std::string kvns, const std::vector<CacheKey>& keys,
+                                 TaskId& taskId, const IoContext& context)
 {
-    auto status = SubmitAsync(AsuOpType::DELETE, keys, taskId, options);
+    auto status = SubmitAsync(AsuOpType::DELETE, kvns, keys, taskId, context);
     RecordSubmit(AsuOpType::DELETE, keys.size(), status);
     return status;
 }
@@ -306,6 +308,22 @@ Status KvClientImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult& re
         RequestBackgroundRefresh();
     }
     return status;
+}
+
+Status KvClientImpl::GetFinished(const std::vector<TaskId>& taskIds,
+                                 std::vector<TaskResult>& results)
+{
+    results.clear();
+    results.reserve(taskIds.size());
+    for (auto taskId : taskIds) {
+        auto& result = results.emplace_back();
+        if (!Check(taskId)) {
+            result.status.code = StatusCode::IN_PROGRESS;
+        } else if (auto status = Wait(taskId, 0, result); !status.ok()) {
+            result.status = status;
+        }
+    }
+    return Status::OK();
 }
 
 Status KvClientImpl::RegisterRegions(const std::vector<MemoryRegion>& regions,
@@ -415,8 +433,9 @@ Status KvClientImpl::RegisterRegionsOnce(const std::vector<MemoryRegion>& region
     return Status::OK();
 }
 
-Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<KVBuffer>& entries,
-                                 TaskId& taskId, const IoOptions& options)
+Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::string& kvns,
+                                 const std::vector<KVBuffer>& entries, TaskId& taskId,
+                                 const IoContext& context)
 {
     const auto taskStart = std::chrono::steady_clock::now();
     auto snapshot = GetSnapshot();
@@ -435,18 +454,30 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<KVBuffer>& 
     auto ctx = std::make_unique<ClientTask>();
     ctx->submittedAt = taskStart;
     ctx->opType = opType;
-    ctx->prerequisite = options.prerequisite;
+    ctx->prerequisite = context.prerequisite;
     ctx->viewSnapshot = snapshot;
     ctx->entries.reserve(entries.size());
+    OffsetMapAligner aligner{offsetMaps_};
     for (const auto& entry : entries) {
         ResolvedKVBuffer resolvedKVBuffer;
-        auto status = keyResolver_->Resolve(entry.key, options.kvns, resolvedKVBuffer.key);
+        auto status = keyResolver_->Resolve(entry.key, kvns, resolvedKVBuffer.key);
         if (!status.ok()) {
             taskId = kInvalidTaskId;
             return status;
         }
         resolvedKVBuffer.buffer = entry.buffer;
         resolvedKVBuffer.offset = entry.offset;
+        status = namespaceRemapper_.RemapGnsidAndOffset(resolvedKVBuffer);
+        if (!status.ok()) {
+            taskId = kInvalidTaskId;
+            return status;
+        }
+        status = aligner.AlignEntry(resolvedKVBuffer.key.gnsid, resolvedKVBuffer.offset,
+                                    resolvedKVBuffer.buffer.region.size);
+        if (!status.ok()) {
+            taskId = kInvalidTaskId;
+            return status;
+        }
         ctx->entries.push_back(std::move(resolvedKVBuffer));
     }
     {
@@ -491,8 +522,9 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<KVBuffer>& 
     return Status::OK();
 }
 
-Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<CacheKey>& keys,
-                                 TaskId& taskId, const IoOptions& options)
+Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::string& kvns,
+                                 const std::vector<CacheKey>& keys, TaskId& taskId,
+                                 const IoContext& context)
 {
     const auto taskStart = std::chrono::steady_clock::now();
     auto snapshot = GetSnapshot();
@@ -511,11 +543,11 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<CacheKey>& 
     ctx->submittedAt = taskStart;
     ctx->opType = opType;
     ctx->viewSnapshot = snapshot;
-    ctx->prerequisite = options.prerequisite;
+    ctx->prerequisite = context.prerequisite;
     ctx->keys.reserve(keys.size());
     for (const auto& key : keys) {
         ResolvedCacheKey resolvedKey;
-        auto status = keyResolver_->Resolve(key, options.kvns, resolvedKey);
+        auto status = keyResolver_->Resolve(key, kvns, resolvedKey);
         if (!status.ok()) {
             taskId = kInvalidTaskId;
             return status;
@@ -536,6 +568,9 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<CacheKey>& 
             }
         }
     }
+
+    // Look up logical sizes before routing query/delete to shared storage.
+    namespaceRemapper_.RemapGnsids(ctx->keys);
 
     auto status = taskManager_.Submit(std::move(ctx), taskId);
     if (!status.ok()) { return status; }
@@ -601,12 +636,13 @@ void KvClientImpl::WorkerLoop()
     while (taskQueue_.TryPop(ctx)) { processTask(std::move(ctx)); }
 }
 
-Status KvClientImpl::UnregisterRegions(const std::vector<MRHandle>& handles)
+Status KvClientImpl::UnregisterRegions(const std::vector<RegisteredMemory>& registeredRegions)
 {
     std::lock_guard<std::mutex> memoryLock{memoryMu_};
     std::vector<MRHandle> canonicalHandles;
-    canonicalHandles.reserve(handles.size());
-    for (auto handle : handles) {
+    canonicalHandles.reserve(registeredRegions.size());
+    for (const auto& region : registeredRegions) {
+        const auto handle = region.handle;
         if (handle == kInvalidMRHandle) { continue; }
         if (registeredRegions_.count(handle) != 0) { canonicalHandles.emplace_back(handle); }
     }

@@ -1,7 +1,8 @@
 """Connect M3 sparse attention to UCM's layerwise KV hooks.
 
-Hotfix (2026-11-21): vllm-ascend >= 0.32.0rc1 routes MiniMax M3/M3.1 sparse
-attention through a Triton fused fast path (_run_fused_sparse_attention via
+Hotfix (2026-11-21): vllm-ascend >= 0.32.0rc1 routes MiniMax-M3 and
+MiniMax-M3.1-Flash sparse attention through a Triton fused fast path
+(_run_fused_sparse_attention via
 torch.ops.vllm.minimax_m3_fused_sparse_forward) that bypasses
 _run_sparse_attention entirely. Without hooking the fused path, only the
 dense (non-indexer) layers ever call save_kv_layer, so each dumped block

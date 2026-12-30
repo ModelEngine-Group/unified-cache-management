@@ -202,6 +202,7 @@ def get_supported_versions() -> list[str]:
         "0.27.1",
         "0.28.0",
         "0.30.0",
+        "0.35.0",
     ]
 
 
@@ -297,6 +298,13 @@ def apply_all_patches() -> None:
                     logger.info(
                         "UCM GSA vllm patches skipped (ENABLE_GSA_PATCH is not set)."
                     )
+            case "0.35.0":
+                # vLLM 0.34's release line carries the vllm-ascend #27117
+                # fallback, and the upstream fix (vllm-project/vllm#75760) is
+                # expected in newer releases. Keep this patch scoped to the
+                # currently affected 0.35.0 release.
+                logger.info("UCM patching vllm for warmup connector restore...")
+                import ucm.integration.vllm.patch.v0350.vllm.warmup_connector_restore_patch  # noqa: F401
             case _:
                 pass
 
@@ -317,6 +325,7 @@ def apply_all_patches() -> None:
 
         if (int(major), int(minor)) >= (0, 30):
             import ucm.integration.vllm.patch.v0300.multi_connector_handshake_patch
+            import ucm.integration.vllm.patch.v0300.vllm.ucm_connector_name_lookup_patch  # noqa: F401
 
         # vllm_ascend patches
         # Disable CpuAlloc.bind_memory BEFORE any cpu_binding_patch so that
@@ -448,6 +457,9 @@ def apply_all_patches() -> None:
 
         if ascend_version and tuple(map(int, ascend_version.split(".")[:2])) >= (0, 26):
             import ucm.integration.vllm.patch.v0260.vllm_ascend.minimax_m3_kv_transfer_patch
+
+        if ascend_version and tuple(map(int, ascend_version.split(".")[:2])) >= (0, 30):
+            import ucm.integration.vllm.patch.v0300.vllm_ascend.multi_connector_kv_transfer_params_patch  # noqa: F401
 
         # Fix: vllm-ascend >= 0.21.0 defers do_mamba_copy_block to after
         # start_load_kv, overwriting UCM-loaded data. @when_imported is

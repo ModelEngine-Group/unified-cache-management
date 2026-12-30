@@ -43,6 +43,7 @@ struct FakeTransProviderConfig {
     bool completeImmediately{false};
     std::int32_t deviceId{0};
     std::size_t workerThreads{4};
+    std::unordered_map<std::uint32_t, std::size_t> valueSizesByGnsid;
 };
 
 class FakeTransProvider : public TransProvider {
@@ -74,6 +75,7 @@ public:
 
 private:
     struct IoTask {
+        NodeId nodeId;
         std::vector<std::uint32_t> request;
         std::uint64_t requestLength{0};
         std::uint32_t* flagBuffer{nullptr};
@@ -91,12 +93,12 @@ private:
     Status ResolveLocalAddress(const void* providerAddr, std::size_t size, void*& localAddr);
     void ProcessIoTask(IoTask& task);
 
-    bool StoreBytes(NodeId nodeId, const BinaryKey& key, std::uint32_t offset, std::uint64_t addr,
-                    std::uint32_t length);
-    bool LoadBytes(NodeId nodeId, const BinaryKey& key, std::uint32_t offset, std::uint64_t addr,
-                   std::uint32_t length);
-    bool DeleteKey(NodeId nodeId, const BinaryKey& key);
-    bool ExistsKey(NodeId nodeId, const BinaryKey& key);
+    bool StoreBytes(NodeId nodeId, std::uint32_t gnsid, const BinaryKey& key, std::uint32_t offset,
+                    std::uint64_t addr, std::uint32_t length);
+    bool LoadBytes(NodeId nodeId, std::uint32_t gnsid, const BinaryKey& key, std::uint32_t offset,
+                   std::uint64_t addr, std::uint32_t length);
+    bool DeleteKey(NodeId nodeId, std::uint32_t gnsid, const BinaryKey& key);
+    bool ExistsKey(NodeId nodeId, std::uint32_t gnsid, const BinaryKey& key);
     Status CompleteStore(NodeId nodeId, const std::uint32_t* request, std::uint32_t* flagBuffer);
     Status CompleteRetrieve(NodeId nodeId, const std::uint32_t* request, std::uint32_t* flagBuffer);
     Status CompleteBatchStore(NodeId nodeId, const std::uint32_t* request,
@@ -105,7 +107,7 @@ private:
                                  std::uint32_t* flagBuffer);
     Status CompleteDelete(NodeId nodeId, const std::uint32_t* request, std::uint32_t* flagBuffer);
     Status CompleteExist(NodeId nodeId, const std::uint32_t* request, std::uint32_t* flagBuffer);
-    Status CompleteFakeBackendRequest(const void* sendBuffer, std::uint64_t len,
+    Status CompleteFakeBackendRequest(NodeId nodeId, const void* sendBuffer, std::uint64_t len,
                                       std::vector<std::uint32_t>& completion);
 
     FakeTransProviderConfig config_;

@@ -28,6 +28,8 @@ extra_javascript:
   - assets/install.js
   - assets/readthedocs.js
   - assets/tabs-toc.js
+  - assets/model_tour_toc.js
+  - assets/model-tour-selector.js
 
 theme:
   name: material
@@ -170,6 +172,8 @@ markdown_extensions:
       emoji_generator: !!python/name:material.extensions.emoji.to_svg
 
 extra:
+  version:
+    provider: readthedocs
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/ModelEngine-Group/unified-cache-management
@@ -186,12 +190,36 @@ nav:
       - Support Matrix: user-guide/support-matrix/index.md
       - Model Tour:
           - user-guide/model-tour/index.md
-          - "GLM5.2 / GLM5.3": user-guide/model-tour/glm/index.md
-          - GLM-5.3-Flash: user-guide/model-tour/glm53flash/index.md
-          - Qwen: user-guide/model-tour/qwen3/index.md
-          - DeepSeek: user-guide/model-tour/deepseek/index.md
-          - MiniMax: user-guide/model-tour/minimax/index.md
-          - Kimi: user-guide/model-tour/kimi/index.md
+          - vLLM/vLLM-Ascend:
+              - user-guide/model-tour/vllm/index.md
+              - GLM:
+                  - GLM-4.7: user-guide/model-tour/vllm/glm/glm-4.7.md
+                  - GLM-5.2: user-guide/model-tour/vllm/glm/glm-5.2.md
+                  - GLM-5.3: user-guide/model-tour/vllm/glm/glm-5.3.md
+                  - GLM-5.3-Flash: user-guide/model-tour/vllm/glm/glm-5.3-flash.md
+              - Qwen:
+                  - Qwen3.8-27B: user-guide/model-tour/vllm/qwen/qwen3.8-27b.md
+                  - Qwen4-35B-A3B: user-guide/model-tour/vllm/qwen/qwen4-35b-a3b.md
+              - DeepSeek:
+                  - DeepSeek-V4-Flash: user-guide/model-tour/vllm/deepseek/deepseek-v4-flash.md
+                  - DeepSeek-V4.1-Flash: user-guide/model-tour/vllm/deepseek/deepseek-v4.1-flash.md
+              - MiniMax:
+                  - MiniMax-M2.7: user-guide/model-tour/vllm/minimax/minimax-m2.7.md
+                  - MiniMax-M3: user-guide/model-tour/vllm/minimax/minimax-m3.md
+                  - MiniMax-M3.1-Flash: user-guide/model-tour/vllm/minimax/minimax-m3.1-flash.md
+              - Kimi:
+                  - Kimi-K3: user-guide/model-tour/vllm/kimi/kimi-k3.md
+                  - Kimi-K3.1-Pro: user-guide/model-tour/vllm/kimi/kimi-k3.1-pro.md
+          - SGLang:
+              - user-guide/model-tour/sglang/index.md
+              - GLM:
+                  - GLM-5.3: user-guide/model-tour/sglang/glm/glm-5.3.md
+              - DeepSeek:
+                  - DeepSeek-V4-Flash: user-guide/model-tour/sglang/deepseek/deepseek-v4-flash.md
+                  - DeepSeek-V4.1-Flash: user-guide/model-tour/sglang/deepseek/deepseek-v4.1-flash.md
+      - Features:
+          - user-guide/features/index.md
+          - Encoder Cache Reuse: user-guide/features/ec-connector.md
       - Deployment:
           - user-guide/frameworks/index.md
           - Helm Deployment: user-guide/frameworks/kubernetes/deploy.md
@@ -215,9 +243,6 @@ nav:
       - How Caching Works: developer-guide/capability-principles.md
       - Request Lifecycle: developer-guide/request-lifecycle.md
       - PD Integration: developer-guide/pd-integration.md
-      - Features:
-          - developer-guide/features/index.md
-          - Encoder Cache Reuse: developer-guide/features/ec-connector.md
       - Design Documents:
           - developer-guide/design-docs/index.md
           - UCM EC Connector: developer-guide/design-docs/ucm-ec-connector.md

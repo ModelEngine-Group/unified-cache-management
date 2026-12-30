@@ -43,7 +43,7 @@ This information serves as a reference for evaluating framework compatibility in
 | MiniMax-M2.5 | ✅ | ✅ | ✅ |
 | MiniMax-M2.7 | ✅ | ✅ | ✅ |
 | MiniMax-M3 | ✅ | ✅ | ❌ |
-| MiniMax-M3.1 | ✅ | 🟡 | ❌ |
+| MiniMax-M3.1-Flash | ✅ | 🟡 | ❌ |
 | Kimi-K2.5 | ✅ | ✅ | ❌ |
 | Kimi-K2.7 | ✅ | ✅ | ❌ |
 | Kimi-K3 | 🟡 | 🟡 | ❌ |
@@ -51,7 +51,7 @@ This information serves as a reference for evaluating framework compatibility in
 > **Note**: The table lists a selected set of representative models.
 > See [**Prefix Cache**](../prefix-cache/index.md) for more details.
 > Qwen3.8-Flash-Next runs on vLLM-Ascend with the dedicated image `qwen3.8-next-a3-openeuler`.
-> MiniMax-M3.1 runs on vLLM with the dedicated image `minimax-m31-flash`.
+> MiniMax-M3.1-Flash runs on vLLM with the dedicated image `minimax-m31-flash`.
 
 ### Inference Enhancement Features
 
@@ -104,7 +104,7 @@ Values apply to vLLM and vLLM-Ascend; SGLang is not covered here.
 | MiniMax-M2.5 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | MiniMax-M2.7 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | MiniMax-M3 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| MiniMax-M3.1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| MiniMax-M3.1-Flash | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Kimi-K2.5 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Kimi-K2.7 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Kimi-K3 | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ |

@@ -60,7 +60,8 @@ SPEC_FIELDS = (
 
 
 def _spec_metadata(spec):
-    result = {"type": f"{type(spec).__module__}.{type(spec).__qualname__}"}
+    layout = getattr(spec, "source", spec)
+    result = {"type": f"{type(layout).__module__}.{type(layout).__qualname__}"}
     for field in SPEC_FIELDS:
         value = getattr(spec, field, None)
         if value is not None:

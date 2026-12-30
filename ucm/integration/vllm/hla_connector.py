@@ -19,13 +19,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.platforms import current_platform
+from vllm.v1 import kv_cache_interface
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheSpec,
-    MambaSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 from vllm.v1.request import RequestStatus
 
 from ucm.integration.vllm.cache_config import (
@@ -33,13 +29,14 @@ from ucm.integration.vllm.cache_config import (
     configure_cache_capacity,
 )
 from ucm.integration.vllm.device import create_device
+from ucm.integration.vllm.kv_cache_compat import GroupSpec
 from ucm.integration.vllm.kv_cache_metadata import export_kv_cache_metadata
 from ucm.integration.vllm.request_hasher import RequestHasher
 from ucm.integration.vllm.ucm_connector import (
+    DumpBatchTask,
     KVCacheLayout,
     KVCacheSegment,
     KVConnectorTransferResults,
-    PendingDumpTask,
     PendingLoadTask,
     RequestDispatchMeta,
     RequestMeta,
@@ -47,8 +44,10 @@ from ucm.integration.vllm.ucm_connector import (
     UCMDirectConnector,
     UCMLiteConnector,
     UCMWorkerMetadata,
+    _finished_decode_offload_tokens,
     _get_store_gc_block_size,
     _get_store_io_sizes,
+    _iter_cached_reqs,
     _record_counter,
     _scheduler_read_block_size,
     _short_list,
@@ -67,6 +66,12 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
+FullAttentionSpec = getattr(kv_cache_interface, "FullAttentionSpec", ())
+UniformTypeKVCacheSpecs = (
+    GroupSpec,
+    getattr(kv_cache_interface, "UniformTypeKVCacheSpecs", ()),
+)
+
 logger = init_logger(__name__)
 
 
@@ -84,6 +89,13 @@ class HLARequestMeta(RequestMeta):
 
     group_ucm_block_ids: list[list[bytes]] = field(default_factory=list)
     group_vllm_block_ids: list[list[int]] = field(default_factory=list)
+    # Decode offload only: next undumped full-attention block per group.
+    group_next_dump_block: list[int] = field(default_factory=list)
+    # Decode offload only: an LCM boundary just crossed whose state block is
+    # still intact in MambaManager for at most one async-scheduling lag step.
+    pending_state_boundary: int = 0
+    # Highest full LCM state boundary dumped per state group id.
+    last_dumped_state_boundary: dict[int, int] = field(default_factory=dict)
     group_partial_block_ids: list[dict[int, bytes]] = field(default_factory=list)
     group_load_keys: dict[int, bytes] = field(default_factory=dict)
 
@@ -120,9 +132,14 @@ class HLAWorkerMetadata(UCMWorkerMetadata):
         assert self.is_mla == other.is_mla
         assert self.dcp_world_size == other.dcp_world_size
 
+        self._merge_dump_key_step_id(other)
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
+        for dump_batch_id, num_reports in other.completed_dump_batches.items():
+            self.completed_dump_batches[dump_batch_id] = (
+                self.completed_dump_batches.get(dump_batch_id, 0) + num_reports
+            )
         self.dump_failed_blocks.update(other.dump_failed_blocks)
         self.unhealthy_layers.update(other.unhealthy_layers)
         # Stage keys are disjoint, so the MLA union already spans stages.
@@ -189,7 +206,10 @@ def block_size_from_kv_cache_spec(
         "decode_context_parallel_size",
         1,
     )
-    if isinstance(spec, UniformTypeKVCacheSpecs):
+    # A projected v0.35 group retains both fields even with no local layers.
+    if isinstance(spec, UniformTypeKVCacheSpecs) and not hasattr(
+        spec, "manager_config"
+    ):
         inner_specs = spec.kv_cache_specs.values()
         block_size = next(iter(inner_specs)).block_size
         sharded = any(
@@ -204,6 +224,8 @@ def block_size_from_kv_cache_spec(
 
 
 def is_mamba_align_kv_cache_spec(spec: KVCacheSpec) -> bool:
+    if hasattr(spec, "is_mamba_align"):
+        return spec.is_mamba_align
     if isinstance(spec, UniformTypeKVCacheSpecs):
         sample = next(iter(spec.kv_cache_specs.values()))
         return is_mamba_align_kv_cache_spec(sample)
@@ -213,7 +235,7 @@ def is_mamba_align_kv_cache_spec(spec: KVCacheSpec) -> bool:
 def participates_in_prefix_caching(spec: KVCacheSpec) -> bool:
     """Read HLA prefix-cache eligibility, excluding transient GLM indexer state."""
     if isinstance(spec, UniformTypeKVCacheSpecs):
-        return all(
+        return getattr(spec, "prefix_cacheable", True) and all(
             participates_in_prefix_caching(inner)
             for inner in spec.kv_cache_specs.values()
         )
@@ -319,21 +341,28 @@ def npu_flash_next_column_owners(
     linear_gids: list[int],
     ple_gid: Optional[int],
     layerwise: bool,
+    n_linear_slots: Optional[int] = None,
 ) -> dict[int, set[tuple[int, int]]]:
-    """Group id to the ``(type_id, slot)`` columns that group fills."""
+    """Group id to the ``(type_id, slot)`` columns that group fills.
+
+    ``n_slots`` counts every full-attention slot, including MTP draft slots
+    that have no linear counterpart. ``n_linear_slots`` is how many of them
+    the linear groups fill; it defaults to ``n_slots``.
+    """
     owned: dict[int, set[tuple[int, int]]] = {}
+    linear_slots = n_slots if n_linear_slots is None else n_linear_slots
     if layerwise:
         owned[full_gid] = {
             (type_id, slot) for type_id in (0, 1) for slot in range(n_slots)
         }
         for gid in linear_gids:
-            owned[gid] = {(0, slot) for slot in range(n_slots)}
+            owned[gid] = {(0, slot) for slot in range(linear_slots)}
         if ple_gid is not None:
             owned[ple_gid] = {(0, 0)}
         return owned
     owned[full_gid] = {(type_id, 0) for type_id in range(n_slots * 2)}
     for gid in linear_gids:
-        owned[gid] = {(type_id, 0) for type_id in range(n_slots)}
+        owned[gid] = {(type_id, 0) for type_id in range(linear_slots)}
     if ple_gid is not None:
         owned[ple_gid] = {(n_slots * 2, 0)}
     return owned
@@ -445,6 +474,29 @@ def extend_non_null(
         dst_ucm_block_ids.append(ucm_block_id)
         dst_vllm_block_ids.append(vllm_block_id)
         dst_group_ids.append(group_id)
+
+
+def _detect_engine_keeps_decode_mamba_state(
+    vllm_config: "VllmConfig",
+    kv_cache_config: "KVCacheConfig",
+) -> bool:
+    """Return True when vLLM's MambaManager holds the latest decode-crossed
+    boundary state alive until free() (vLLM >= 0.35 with sparse retention)."""
+    try:
+        from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    except Exception:
+        return False
+    if not hasattr(MambaManager, "cache_blocks_on_free"):
+        return False
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if cache_config is not None and not getattr(
+        cache_config, "enable_prefix_caching", True
+    ):
+        return False
+    retention = getattr(kv_cache_config, "prefix_cache_retention_interval", None)
+    if retention is None and cache_config is not None:
+        retention = getattr(cache_config, "prefix_cache_retention_interval", None)
+    return retention is not None
 
 
 def _normalize_tensor_size_list(tensor_size_list: Any) -> list[int]:
@@ -587,6 +639,7 @@ class KVCacheGroupManager:
         request_hasher: "RequestHasher",
         base_seed: bytes,
         context: Optional[SchedulerContext] = None,
+        block_hash_cache_size: int = 0,
     ) -> None:
         self.request_hasher = request_hasher
         self.dcp_world_size = getattr(
@@ -611,6 +664,11 @@ class KVCacheGroupManager:
                 (base_seed, packed_hla_store_format(kv_cache_config, npu_packed))
             )
 
+        tp_size = getattr(
+            getattr(vllm_config, "parallel_config", None),
+            "tensor_parallel_size",
+            1,
+        )
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
             spec = group.kv_cache_spec
             block_size = block_size_from_kv_cache_spec(spec, vllm_config)
@@ -626,7 +684,12 @@ class KVCacheGroupManager:
             is_mamba_align, is_ple = group_state_flags(
                 kv_cache_config, group, role=role
             )
-            seed = request_hasher((group_namespace, base_seed, group_id))
+            if is_mamba_align or is_ple:
+                # Recurrent/PLE state is TP-sharded even when full-attention is
+                # MLA (whose base_seed folds TP to 1), so preserve TP isolation.
+                seed = request_hasher((group_namespace, base_seed, group_id, tp_size))
+            else:
+                seed = request_hasher((group_namespace, base_seed, group_id))
             info = GroupInfo(
                 group_id=group_id,
                 block_size=block_size,
@@ -644,7 +707,7 @@ class KVCacheGroupManager:
             )
             if not info.is_state_hash and info.participates_in_prefix_caching:
                 info.block_hasher = request_hasher.make_request_block_hasher(
-                    block_size, seed
+                    block_size, seed, cache_size=block_hash_cache_size
                 )
             self.groups_by_id.append(info)
             if info.is_full_attention:
@@ -757,20 +820,42 @@ class KVCacheGroupManager:
     def num_groups(self) -> int:
         return len(self.groups_by_id)
 
-    def compute_block_hashes(self, group: GroupInfo, request: "Request") -> list[bytes]:
+    def compute_block_hashes(
+        self,
+        group: GroupInfo,
+        request: "Request",
+        prev_block_hashes: Optional[list[bytes]] = None,
+    ) -> list[bytes]:
         """Hash a request at one group's block boundaries and chain seed."""
         if not group.participates_in_prefix_caching:
             return []
         if group.is_state_hash:
             # mamba-align and PLE pad the block table with null blocks; no per-block hash.
-            return [b""] * (len(request.all_token_ids) // group.block_size)
+            prev_count = len(prev_block_hashes) if prev_block_hashes else 0
+            total = len(request.all_token_ids) // group.block_size
+            return [b""] * max(total - prev_count, 0)
 
         assert group.block_hasher is not None
-        return group.block_hasher(request)
+        if prev_block_hashes is None:
+            return group.block_hasher(request)
+        return group.block_hasher(request, prev_block_hashes)
 
-    def compute_all_group_block_ids(self, request: "Request") -> list[list[bytes]]:
-        """Compute full block hashes for every group, indexed by group_id."""
-        return [self.compute_block_hashes(g, request) for g in self.groups_by_id]
+    def compute_all_group_block_ids(
+        self,
+        request: "Request",
+        prev_group_block_ids: Optional[list[list[bytes]]] = None,
+    ) -> list[list[bytes]]:
+        """Compute full block hashes for every group, indexed by group_id.
+
+        With ``prev_group_block_ids``, continue each group's chain and return
+        only the newly completed blocks for each group.
+        """
+        if prev_group_block_ids is None:
+            return [self.compute_block_hashes(g, request) for g in self.groups_by_id]
+        return [
+            self.compute_block_hashes(g, request, prev_group_block_ids[gid])
+            for gid, g in enumerate(self.groups_by_id)
+        ]
 
     def compute_partial_tail_hashes(
         self,
@@ -817,6 +902,16 @@ class KVCacheGroupManager:
             )
         return partial_hashes
 
+    def primary_hash_available(
+        self, seq_len: int, group_block_ids: list[list[bytes]]
+    ) -> bool:
+        """Whether the primary block ending at ``seq_len`` has a hash yet."""
+        if seq_len <= 0 or seq_len % self.lcm_block_size != 0:
+            return False
+        primary = self.full_attn_groups[0]
+        prefix_idx = seq_len // primary.block_size - 1
+        return 0 <= prefix_idx < len(group_block_ids[primary.group_id])
+
     def compute_mamba_align_state_hash_at_boundary(
         self,
         group: GroupInfo,
@@ -852,20 +947,12 @@ class KVCacheGroupManager:
             return None
         primary = self.full_attn_groups[0]
         prefix_idx = seq_len // primary.block_size - 1
-        if prefix_idx < 0:
+        primary_ids = group_block_ids[primary.group_id]
+        if prefix_idx < 0 or prefix_idx >= len(primary_ids):
+            # The block ending at seq_len needs lookahead tokens this request
+            # does not have, so it has no reproducible key. Skip by design.
             return None
-        try:
-            prefix_hash = group_block_ids[primary.group_id][prefix_idx]
-        except IndexError:
-            logger.error(
-                "mamba-align state hash missing primary prefix hash: "
-                f"group_id={group.group_id}, seq_len={seq_len}, "
-                f"primary_group_id={primary.group_id}, "
-                f"prefix_idx={prefix_idx}, "
-                f"num_primary_hashes="
-                f"{len(group_block_ids[primary.group_id])}"
-            )
-            return None
+        prefix_hash = primary_ids[prefix_idx]
         if not prefix_hash:
             return None
         return self.request_hasher(
@@ -1630,6 +1717,7 @@ class HybridLinearAttentionLayout(KVCacheLayout):
         self.ple_layer_name = None
         self.ple_group_id = None
         self._ple_stage = None
+        self._ple_stage_reusable = True
         self._ple_rows: dict[int, int] = {}
         self._ple_tensor = None
         self._ple_block0 = 0
@@ -1720,7 +1808,30 @@ class HybridLinearAttentionLayout(KVCacheLayout):
                     "NPU flash-next full and compressed layers are not paired: "
                     f"{full_row['name']} vs {compressed_row['name']}."
                 )
-        n_slots = len(full_rows)
+        # MTP draft layers are full-attention layers without a linear
+        # counterpart, so they add slots beyond the layer pattern.
+        specs_by_name = layer_name_to_kv_cache_spec(self.kv_cache_config)
+
+        def is_draft_layer(name: str) -> bool:
+            return any(
+                getattr(spec, "is_draft", False) for spec in specs_by_name.get(name, [])
+            )
+
+        pattern_full: list[dict] = []
+        pattern_compressed: list[dict] = []
+        extra_full: list[dict] = []
+        extra_compressed: list[dict] = []
+        for full_row, compressed_row in zip(full_rows, compressed_rows):
+            if is_draft_layer(full_row["name"]):
+                extra_full.append(full_row)
+                extra_compressed.append(compressed_row)
+            else:
+                pattern_full.append(full_row)
+                pattern_compressed.append(compressed_row)
+        ordered_full = pattern_full + extra_full
+        ordered_compressed = pattern_compressed + extra_compressed
+        n_slots = len(pattern_full)
+        total_slots = len(ordered_full)
         linear_rows: dict[int, list[dict]] = {}
         for gid in linear_gids:
             rows = ordered(gid, "")
@@ -1746,8 +1857,8 @@ class HybridLinearAttentionLayout(KVCacheLayout):
                 f"NPU flash-next expects one PLE layer, found {len(ple_rows)}."
             )
         ple_row = ple_rows[0] if ple_rows else None
-        full_page = self._uniform_page(full_rows, "full attention")
-        compressed_page = self._uniform_page(compressed_rows, "compressed")
+        full_page = self._uniform_page(ordered_full, "full attention")
+        compressed_page = self._uniform_page(ordered_compressed, "compressed")
         ple_page = int(ple_row["block_stride"]) if ple_row else None
         for gid, rows in linear_rows.items():
             self._uniform_page(rows, f"linear group {gid}")
@@ -1758,14 +1869,19 @@ class HybridLinearAttentionLayout(KVCacheLayout):
                 )
 
         columns, shard_size, block_size = npu_flash_next_store_columns(
-            n_slots, full_page, compressed_page, ple_page, self.use_layerwise
+            total_slots, full_page, compressed_page, ple_page, self.use_layerwise
         )
         owners = npu_flash_next_column_owners(
-            n_slots, full_gid, linear_gids, ple_gid, self.use_layerwise
+            total_slots,
+            full_gid,
+            linear_gids,
+            ple_gid,
+            self.use_layerwise,
+            n_linear_slots=n_slots,
         )
         self.page_types = list(columns)
         self.width = len(columns)
-        self.num_slots = n_slots if self.use_layerwise else 1
+        self.num_slots = total_slots if self.use_layerwise else 1
         self.slot_shard_size = shard_size if self.use_layerwise else block_size
         self.tensor_size_lists = np.asarray([columns], dtype=np.uint64)
         self.ple_layer_name = ple_row["name"] if ple_row else None
@@ -1777,15 +1893,15 @@ class HybridLinearAttentionLayout(KVCacheLayout):
             raise ValueError("NPU flash-next PLE layer has no live tensor.")
 
         bases: dict[tuple[int, int, int], int] = {}
-        for slot, row in enumerate(full_rows):
+        for slot, row in enumerate(ordered_full):
             self._npu_anchor(row["name"], row["gid"], slot, row["block0"], full_page)
             if self.use_layerwise:
                 bases[(full_gid, 0, slot)] = int(row["block0"])
-                bases[(full_gid, 1, slot)] = int(compressed_rows[slot]["block0"])
+                bases[(full_gid, 1, slot)] = int(ordered_compressed[slot]["block0"])
             else:
                 bases[(full_gid, slot, 0)] = int(row["block0"])
-                bases[(full_gid, n_slots + slot, 0)] = int(
-                    compressed_rows[slot]["block0"]
+                bases[(full_gid, total_slots + slot, 0)] = int(
+                    ordered_compressed[slot]["block0"]
                 )
             self.layer_column_bytes[row["name"]] = (
                 full_page + compressed_page if self.use_layerwise else full_page
@@ -1811,7 +1927,7 @@ class HybridLinearAttentionLayout(KVCacheLayout):
                 # The base is published when the dump/load blocks are known.
                 self.layer_column_bytes[ple_row["name"]] = full_page
             else:
-                bases[(ple_gid, n_slots * 2, 0)] = ple_base
+                bases[(ple_gid, total_slots * 2, 0)] = ple_base
                 self.layer_column_bytes[ple_row["name"]] = ple_page
         self.group_pair_bases = bases
         self.group_owns_type = {
@@ -1839,9 +1955,10 @@ class HybridLinearAttentionLayout(KVCacheLayout):
         )
         self.block_stride_lists = np.asarray(self.page_types, dtype=np.uint64)
         logger.info(
-            "NPU flash-next %s layout: slots=%s block_size=%s",
+            "NPU flash-next %s layout: slots=%s draft_slots=%s block_size=%s",
             "layerwise" if self.use_layerwise else "whole-store",
             n_slots,
+            total_slots - n_slots,
             block_size,
         )
 
@@ -1866,17 +1983,27 @@ class HybridLinearAttentionLayout(KVCacheLayout):
             )
         ]
 
-    def _bind_ple_stage(self, block_ids: list[int]) -> None:
-        """Allocate one full-page row per live block in this dump or load."""
+    def _bind_ple_stage(self, block_ids: list[int], *, fresh: bool = False) -> None:
+        """Allocate one full-page row per live block in this dump or load.
+
+        Dumps pass ``fresh=True`` so an async D2H reads a dedicated staging
+        tensor instead of sharing memory with the next step's load or dump.
+        """
         if not self.use_layerwise:
             return
         rows = ple_stage_row_map(block_ids)
         stage = getattr(self, "_ple_stage", None)
-        if rows == getattr(self, "_ple_rows", None) and (stage is not None or not rows):
+        if (
+            not fresh
+            and getattr(self, "_ple_stage_reusable", True)
+            and rows == getattr(self, "_ple_rows", None)
+            and (stage is not None or not rows)
+        ):
             return
         self._ple_rows = rows
         if not rows:
             self._ple_stage = None
+            self._ple_stage_reusable = True
             return
         if self._ple_tensor is None:
             raise ValueError("NPU flash-next PLE layer has no live tensor.")
@@ -1887,6 +2014,7 @@ class HybridLinearAttentionLayout(KVCacheLayout):
             dtype=torch.uint8,
             device=self._ple_tensor.device,
         )
+        self._ple_stage_reusable = not fresh
         bases = getattr(self, "group_pair_bases", None)
         if isinstance(bases, dict) and self.ple_group_id is not None:
             bases[(self.ple_group_id, 0, 0)] = int(self._ple_stage.data_ptr())
@@ -1898,12 +2026,12 @@ class HybridLinearAttentionLayout(KVCacheLayout):
             return 0
         return int(stage.data_ptr()) + row * int(self.page_types[0])
 
-    def pack_ple_blocks(self, block_ids: list[int]) -> None:
-        """Copy PLE pages into dense full-page rows, then zero-pad."""
-        self._bind_ple_stage(block_ids)
+    def pack_ple_blocks(self, block_ids: list[int]) -> Optional[torch.Tensor]:
+        """Copy PLE pages into a fresh dense full-page buffer, then zero-pad."""
+        self._bind_ple_stage(block_ids, fresh=True)
         stage = self._ple_stage
         if stage is None:
-            return
+            return None
         page = int(self.page_types[0])
         stride = int(self._ple_block_stride)
         for block_id in block_ids:
@@ -1914,6 +2042,7 @@ class HybridLinearAttentionLayout(KVCacheLayout):
             dst = stage[row * page : (row + 1) * page]
             dst.zero_()
             dst[:stride].copy_(self._ple_block_view(block_id))
+        return stage
 
     def unpack_ple_blocks(self, block_ids: list[int]) -> None:
         """Copy the loaded PLE prefix out of the dense full-page rows."""
@@ -2373,6 +2502,14 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
     """
 
     supports_failed_recving = True
+    _engine_keeps_decode_state: bool = False
+
+    @classmethod
+    def _supports_decode_offload(cls) -> bool:
+        return cls in (
+            UCMHybridLinearAttentionConnector,
+            UCMHybridLinearAttentionLayerWiseConnector,
+        )
 
     @classmethod
     def supports_kv_cache_layout(cls, kv_cache_config) -> bool:
@@ -2389,12 +2526,16 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         has_mamba_align = False
         for group in kv_cache_config.kv_cache_groups:
             specs = group.kv_cache_spec
-            if isinstance(specs, UniformTypeKVCacheSpecs):
+            if isinstance(specs, UniformTypeKVCacheSpecs) and not hasattr(
+                specs, "manager_config"
+            ):
                 specs = specs.kv_cache_specs.values()
             else:
                 specs = [specs]
             for spec in specs:
-                has_full_attention |= isinstance(spec, FullAttentionSpec)
+                has_full_attention |= isinstance(spec, FullAttentionSpec) or getattr(
+                    spec, "is_full_attention", False
+                )
                 has_mamba_align |= is_mamba_align_kv_cache_spec(spec)
             if has_full_attention and has_mamba_align:
                 return True
@@ -2452,17 +2593,22 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         # and ``self.request_hasher`` are populated by the parent ctor. Under
         # PP it waits for the other stages' roles from the handshake.
         self.group_manager: Optional[KVCacheGroupManager] = None
-        if role == KVConnectorRole.SCHEDULER and not self._is_pp:
-            self.group_manager = KVCacheGroupManager(
-                kv_cache_config,
-                vllm_config,
-                self.request_hasher,
-                self._seed,
+        if role == KVConnectorRole.SCHEDULER:
+            self._engine_keeps_decode_state = _detect_engine_keeps_decode_mamba_state(
+                vllm_config, kv_cache_config
             )
-            lcm_block_size = self.group_manager.lcm_block_size
-            self.block_size = lcm_block_size
-            self.hash_block_size = lcm_block_size
-            self._bind_request_block_hasher()
+            if not self._is_pp:
+                self.group_manager = KVCacheGroupManager(
+                    kv_cache_config,
+                    vllm_config,
+                    self.request_hasher,
+                    self._seed,
+                    block_hash_cache_size=getattr(self, "block_hash_cache_size", 0),
+                )
+                lcm_block_size = self.group_manager.lcm_block_size
+                self.block_size = lcm_block_size
+                self.hash_block_size = lcm_block_size
+                self._bind_request_block_hasher()
 
         # Per-request memo; the entries die with the request.
         self._stage_id_cache: dict[str, dict[tuple[int, bytes], bytes]] = {}
@@ -2491,7 +2637,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 dict[str, set[bytes]],
             ]
         ] = None
-        self._dump_tasks: list[PendingDumpTask] = []
+        self._dump_tasks: list[DumpBatchTask] = []
+        self._step_dumped_req_ids: set[str] = set()
+        self._step_dumped_state: bool = False
         self._dumped_layers: set[str] = set()
         # One submission per (group, pair): e.g. GLM's MLA layer and indexer
         # layer share a repeating-unit pair and would dump identical bytes.
@@ -2513,7 +2661,13 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         self._pending_hla_loads: dict[str, HLAPendingLoad] = {}
         self._failed_hla_loads: set[str] = set()
 
-        logger.info(f"{type(self).__name__} initialized")
+        if self.use_decode_offload and role == KVConnectorRole.SCHEDULER:
+            logger.info(
+                f"{type(self).__name__} initialized "
+                f"(engine_keeps_decode_state={self._engine_keeps_decode_state})"
+            )
+        else:
+            logger.info(f"{type(self).__name__} initialized")
 
     def _setup_cp_scoping(self, vllm_config: "VllmConfig") -> None:
         """Create the PCP/DCP hashers; the scoping policy lives in ``_scope_blocks*``.
@@ -2526,6 +2680,16 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         scheduler hashes one logical block per ``bs * dcp`` tokens, and every
         worker re-keys the full-attention entries into its own dcp rank's
         namespace. State entries are not sharded and keep the TP/PCP keys.
+
+        PCP does not replicate the state cache on the engines checked here
+        (GLM / Kimi KDA, Qwen4Exp GDN): they split the state heads over the
+        ``tp * pcp`` grid, so every PCP rank gets its own state namespace on
+        top of its TP key. The scheduler's chain also carries a ``:pcp=N``
+        namespace and every other key is derived from it, so a PCP deployment
+        never reads or writes the objects of a non-PCP one: the state head
+        split differs with the pcp size, and ``build_kv_hash_meta`` keeps pcp
+        out of the MLA (DCP=1) namespace so the latent can be shared across
+        pcp sizes.
         """
         parallel_config = vllm_config.parallel_config
         self.pcp_world_size = getattr(
@@ -2533,6 +2697,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         )
         self.pcp_rank = 0
         self._pcp_shard_hasher = None
+        self._pcp_shard_hashers: list[RequestHasher] = []
         self.dcp_world_size = getattr(
             parallel_config, "decode_context_parallel_size", 1
         )
@@ -2559,28 +2724,36 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             from vllm.distributed import get_pcp_group
 
             self.pcp_rank = get_pcp_group().rank_in_group
-        if parallel_config.tensor_parallel_size == 1:
-            # TP=1 head-shards the state across PCP ranks: the suffix keeps
-            # pcp sizes from aliasing each other's shard keys.  Rank 0's keys
-            # are the scheduler's own hashes, so its hasher carries it too;
-            # TP>1 replicates identical bytes and needs no suffix.
-            suffix = f":pcp={self.pcp_world_size}"
-            from ucm.integration.vllm.request_hasher import RequestHasher
-            from ucm.integration.vllm.ucm_connector import build_kv_hash_meta
+        # The state is sharded across the PCP ranks, so each one hashes its
+        # section into its own namespace. The suffix goes on the scheduler
+        # chain; every other key -- TP rank, pcp shard, PP stage, DCP shard --
+        # is derived from those ids, so a PCP deployment never shares an
+        # object with a non-PCP one. The workers keep their unsuffixed TP
+        # rank hashers: they must stay distinct from the pcp shard hashers,
+        # whose meta uses the same rank field.
+        suffix = f":pcp={self.pcp_world_size}"
+        from ucm.integration.vllm.request_hasher import RequestHasher
+        from ucm.integration.vllm.ucm_connector import build_kv_hash_meta
 
-            if self._role == KVConnectorRole.SCHEDULER:
-                self.request_hasher = RequestHasher(
-                    build_kv_hash_meta(vllm_config, 0) + suffix
-                )
-                self._seed = self.request_hasher.seed
-                self._other_rank_hashers = [
-                    RequestHasher(build_kv_hash_meta(vllm_config, pcp_rank) + suffix)
-                    for pcp_rank in range(1, self.pcp_world_size)
-                ]
-            else:
-                self._pcp_shard_hasher = RequestHasher(
-                    build_kv_hash_meta(vllm_config, self.pcp_rank) + suffix
-                )
+        if self._role == KVConnectorRole.SCHEDULER:
+            # Rank 0's keys ARE the scheduler's own hashes, so the chain
+            # itself has to carry the suffix; at TP=1 this is all there is.
+            self.request_hasher = RequestHasher(
+                build_kv_hash_meta(vllm_config, 0) + suffix
+            )
+            self._seed = self.request_hasher.seed
+            # ``_setup_stage_scoping`` rebuilds ``_other_rank_hashers`` from the
+            # TP rank shards at TP>1 and chains these pcp shards onto them.
+            self._pcp_shard_hashers = [
+                RequestHasher(build_kv_hash_meta(vllm_config, pcp_rank) + suffix)
+                for pcp_rank in range(1, self.pcp_world_size)
+            ]
+            if parallel_config.tensor_parallel_size == 1:
+                self._other_rank_hashers = list(self._pcp_shard_hashers)
+        else:
+            self._pcp_shard_hasher = RequestHasher(
+                build_kv_hash_meta(vllm_config, self.pcp_rank) + suffix
+            )
 
     def _setup_stage_scoping(self, vllm_config: "VllmConfig") -> None:
         """Create the hashers that namespace this connector's store keys.
@@ -2616,6 +2789,17 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 RequestHasher(build_kv_hash_meta(vllm_config, rank_id))
                 for rank_id in range(1, self.tp_size)
             ]
+            # Under PCP the state keys carry the pcp namespace on top of the
+            # TP key -- pcp(tp(block)) -- so the heat refresh needs those
+            # chains too. They go in before the PP stages chain onto the rank
+            # shards, which gives pcp(tp(stage(block))).
+            tp_shards = list(self._other_rank_hashers)
+            for pcp_shard in getattr(self, "_pcp_shard_hashers", ()):
+                self._other_rank_hashers.append(pcp_shard)
+                self._other_rank_hashers.extend(
+                    lambda block_id, p=pcp_shard, r=tp_shard: p(r(block_id))
+                    for tp_shard in tp_shards
+                )
         if not self._is_pp:
             return
 
@@ -2658,6 +2842,101 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 cache[key] = value
             out.append(value)
         return out
+
+    def _split_hla_dump_keys(
+        self,
+        dump_keys: list[bytes],
+        dump_full_attn_count: int = 0,
+        dump_group_ids: Optional[list[int]] = None,
+    ) -> tuple[list[bytes], list[bytes]]:
+        """Split Scheduler dump keys into full-attention and state lists.
+
+        Dispatch metadata keeps FA keys first, then state. ``dump_group_ids``
+        is authoritative when present; MLA can also split on
+        ``dump_full_attn_count``. A bare key list cannot distinguish the two
+        groups, so MLA treats those keys as lookup keys and non-MLA treats
+        them as per-rank keys.
+        """
+        if not dump_keys:
+            return [], []
+        if getattr(self, "group_manager", None) is not None:
+            self._refresh_hla_state_group_ids()
+        group_ids = list(dump_group_ids or [])
+        state_ids = getattr(self, "_state_group_ids", None) or set()
+        if group_ids and len(group_ids) == len(dump_keys) and state_ids:
+            fa_keys = [
+                key for key, gid in zip(dump_keys, group_ids) if gid not in state_ids
+            ]
+            state_keys = [
+                key for key, gid in zip(dump_keys, group_ids) if gid in state_ids
+            ]
+            return fa_keys, state_keys
+        if getattr(self, "is_mla", False):
+            full_attn_count = int(dump_full_attn_count or 0)
+            if full_attn_count:
+                return dump_keys[:full_attn_count], dump_keys[full_attn_count:]
+            return list(dump_keys), []
+        return list(dump_keys), []
+
+    def _hla_fa_keys_are_shared(self) -> bool:
+        # MLA latent is TP-replicated. TP=1 full attention, including PCP
+        # gathered GQA, keeps the Scheduler key. TP>1 non-MLA FA is per-rank.
+        return (
+            bool(getattr(self, "is_mla", False))
+            or int(getattr(self, "tp_size", 1) or 1) == 1
+        )
+
+    def _hla_stage_dump_keys(self, stage: int, keys: list[bytes]) -> list[bytes]:
+        hasher = (getattr(self, "_stage_hashers", None) or {}).get(stage)
+        if hasher is None:
+            return list(keys)
+        return [hasher(key) for key in keys]
+
+    def _refresh_hla_state_group_ids(self) -> None:
+        manager = getattr(self, "group_manager", None)
+        if manager is None:
+            return
+        self._state_group_ids = {
+            group.group_id for group in getattr(manager, "state_groups", ())
+        }
+
+    def _expand_dump_keys_for_all_ranks(
+        self,
+        dump_keys: list[bytes],
+        dump_full_attn_count: int = 0,
+        dump_group_ids: Optional[list[int]] = None,
+    ) -> list[tuple[str, bytes]]:
+        if not dump_keys:
+            return []
+        fa_keys, state_keys = self._split_hla_dump_keys(
+            dump_keys, dump_full_attn_count, dump_group_ids
+        )
+        fa_shared = self._hla_fa_keys_are_shared()
+        pp_size = int(getattr(self, "pp_size", 1) or 1)
+        expanded: list[tuple[str, bytes]] = []
+        seen: set[tuple[str, bytes]] = set()
+
+        def add(rank: str, key: bytes) -> None:
+            item = (rank, key)
+            if item in seen:
+                return
+            seen.add(item)
+            expanded.append(item)
+
+        for stage in range(pp_size):
+            # HLA Scheduler lookup uses stage-scoped rank-0 / shared keys.
+            # Other TP/PCP ranks and Worker DCP shards are not lookup keys.
+            stage_fa = self._hla_stage_dump_keys(stage, fa_keys)
+            stage_state = self._hla_stage_dump_keys(stage, state_keys)
+            if fa_shared:
+                for key in stage_fa:
+                    add("shared", key)
+            else:
+                for key in stage_fa:
+                    add("0", key)
+            for key in stage_state:
+                add("0", key)
+        return expanded
 
     def _lookup_all_stages(
         self,
@@ -2801,7 +3080,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 owner_stages=owner_stages,
                 pp_size=self.pp_size,
             ),
+            block_hash_cache_size=getattr(self, "block_hash_cache_size", 0),
         )
+        self._refresh_hla_state_group_ids()
         lcm_block_size = self.group_manager.lcm_block_size
         self.block_size = lcm_block_size
         self.hash_block_size = lcm_block_size
@@ -3029,13 +3310,21 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             total_hit_block_num=total_hit_block_num,
             num_token_ids=len(request.all_token_ids),
             token_processed=num_total_hit_tokens,
+            request=request if self.use_decode_offload else None,
+            next_dump_block=total_hit_block_num,
             group_ucm_block_ids=group_ucm_block_ids,
             group_vllm_block_ids=[[] for _ in range(self.group_manager.num_groups)],
+            group_next_dump_block=[
+                num_total_hit_tokens // group.block_size
+                for group in self.group_manager.groups_by_id
+            ],
             group_partial_block_ids=group_partial_block_ids,
             group_load_keys=group_load_keys,
         )
 
-        return external_hit_tokens, not self.use_layerwise and external_hit_tokens > 0
+        return external_hit_tokens, (
+            self.use_prefetch and not self.use_layerwise and external_hit_tokens > 0
+        )
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
@@ -3060,11 +3349,16 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             )
             if req_meta.total_hit_block_num > accepted_blocks:
                 req_meta.total_hit_block_num = accepted_blocks
-                req_meta.token_processed = (
-                    accepted_blocks * self.group_manager.lcm_block_size
-                )
+                accepted_tokens = accepted_blocks * self.group_manager.lcm_block_size
+                req_meta.token_processed = accepted_tokens
+                req_meta.next_dump_block = accepted_blocks
+                req_meta.group_next_dump_block = [
+                    accepted_tokens // group.block_size
+                    for group in self.group_manager.groups_by_id
+                ]
+                req_meta.pending_state_boundary = 0
                 req_meta.group_load_keys = {}
-        if self.use_layerwise or num_external_tokens <= 0:
+        if self.use_layerwise or not self.use_prefetch or num_external_tokens <= 0:
             return
 
         # Async allocation schedules no tokens, so the state table ends at
@@ -3077,6 +3371,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             0,
             tuple([] for _ in block_ids),
             need_load=True,
+            need_dump=False,
             request_id=request.request_id,
         )
         dispatch.load_async = True
@@ -3155,6 +3450,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 group, seq_len, req_meta.group_ucm_block_ids
             )
         if ucm_block_id is None:
+            if not self.group_manager.primary_hash_available(
+                seq_len, req_meta.group_ucm_block_ids
+            ):
+                return  # lookahead tail: no reproducible key yet
             logger.error(
                 "HLA mamba-align state hash missing: "
                 f"request_id={request_id}, group_id={gid}, reason={reason}, "
@@ -3165,6 +3464,19 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             dst_ucm_block_ids.append(ucm_block_id)
             dst_vllm_block_ids.append(vllm_block_id)
             dst_group_ids.append(gid)
+
+    def _on_missing_load_fallback(self, req_meta: RequestMeta) -> None:
+        """Reset HLA per-group dump cursors when missing-block fallback recomputes."""
+        if not isinstance(req_meta, HLARequestMeta):
+            return
+        if self.group_manager is not None:
+            req_meta.group_next_dump_block = [
+                req_meta.token_processed // group.block_size
+                for group in self.group_manager.groups_by_id
+            ]
+        req_meta.pending_state_boundary = 0
+        req_meta.group_load_keys = {}
+        req_meta.last_dumped_state_boundary.clear()
 
     def _append_partial_tail_attention_dump(
         self,
@@ -3207,9 +3519,12 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         new_tokens: int,
         new_vllm_block_ids_per_group: tuple[list[int], ...],
         need_load: bool = True,
+        need_dump: bool = True,
         request_id: str = "",
         incoming_block_ids_are_full: bool = False,
         use_boundary_state_offloads: bool = False,
+        engine_offered_boundaries: frozenset[tuple[int, int]] = frozenset(),
+        computed_tokens: Optional[int] = None,
     ) -> HLARequestDispatchMeta:
         """Build a flat (ucm, vllm) block id pair list across all groups."""
         assert self.group_manager is not None
@@ -3231,7 +3546,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 req_meta.group_vllm_block_ids[gid] = incoming_vllm_block_ids
             elif incoming_vllm_block_ids:
                 suffix_len = len(incoming_vllm_block_ids)
-                if existing_vllm_block_ids[-suffix_len:] != incoming_vllm_block_ids:
+                if (
+                    all(block_id == 0 for block_id in incoming_vllm_block_ids)
+                    or existing_vllm_block_ids[-suffix_len:] != incoming_vllm_block_ids
+                ):
                     existing_vllm_block_ids.extend(incoming_vllm_block_ids)
 
         load_ucm_block_ids: list[bytes] = []
@@ -3304,7 +3622,151 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         else:
             load_full_attn_count = 0
 
-        if req_meta.token_processed < req_meta.num_token_ids:
+        if not need_dump:
+            dump_full_attn_count = 0
+        elif self.use_decode_offload and req_meta.request is not None:
+            request = req_meta.request
+            total_req_tokens = len(request.all_token_ids)
+            if any(
+                (group.is_full_attention or group.is_state_hash)
+                and total_req_tokens
+                >= (len(req_meta.group_ucm_block_ids[gid]) + 1) * group.block_size
+                for gid, group in enumerate(groups_by_id)
+            ):
+                try:
+                    new_group_hashes = self.group_manager.compute_all_group_block_ids(
+                        request, req_meta.group_ucm_block_ids
+                    )
+                    for gid, new_hashes in enumerate(new_group_hashes):
+                        req_meta.group_ucm_block_ids[gid].extend(new_hashes)
+                except Exception as e:
+                    logger.error(
+                        f"request {request.request_id} hash error, stop "
+                        f"offloading its decode blocks. {type(e).__name__}: {e}"
+                    )
+                    req_meta.request = None
+
+            # Sync with vLLM's num_computed_tokens so speculative-decode / MTP
+            # rejections do not leave token_processed or LCM boundaries drifted.
+            if computed_tokens is None:
+                computed_tokens = getattr(request, "num_computed_tokens", None)
+            prev_processed = (
+                req_meta.token_processed if computed_tokens is None else computed_tokens
+            )
+            new_processed = prev_processed + new_tokens
+            if len(req_meta.group_next_dump_block) != num_groups:
+                req_meta.group_next_dump_block = [
+                    prev_processed // group.block_size for group in groups_by_id
+                ]
+
+            # Pass 1: full-attention blocks first. A block is dumped once it is
+            # both computed and hashed (async scheduling may lag hashing by one step).
+            for gid, group in enumerate(groups_by_id):
+                if not group.is_full_attention:
+                    continue
+                start_blk = req_meta.group_next_dump_block[gid]
+                end_blk = min(
+                    new_processed // group.block_size,
+                    len(req_meta.group_ucm_block_ids[gid]),
+                )
+                if start_blk >= end_blk:
+                    continue
+                extend_non_null(
+                    dump_ucm_block_ids,
+                    dump_vllm_block_ids,
+                    dump_group_ids,
+                    req_meta.group_ucm_block_ids[gid][start_blk:end_blk],
+                    req_meta.group_vllm_block_ids[gid][start_blk:end_blk],
+                    gid,
+                )
+                req_meta.group_next_dump_block[gid] = end_blk
+            if prev_processed < req_meta.num_token_ids:
+                self._append_partial_tail_attention_dump(
+                    dump_ucm_block_ids,
+                    dump_vllm_block_ids,
+                    dump_group_ids,
+                    req_meta,
+                    prev_processed,
+                    min(new_processed, req_meta.num_token_ids),
+                )
+            dump_full_attn_count = len(dump_ucm_block_ids) if self.is_mla else 0
+
+            # Pass 2: Mamba and PLE state at an LCM boundary. Dump step-end
+            # prefill boundaries not offered by the engine and every crossed
+            # decode boundary; mid-block prefill crossings are left to engine
+            # boundary_state_offloads because the running slot is overwritten.
+            # With async scheduling or lookahead hashing, the hash may arrive
+            # after crossing while MambaManager still keeps the block alive.
+            crossed_boundary = (
+                (new_processed // lcm_block_size) * lcm_block_size
+                if lcm_block_size > 0
+                else 0
+            )
+            if crossed_boundary > prev_processed and (
+                new_processed == crossed_boundary
+                or crossed_boundary > req_meta.num_token_ids
+            ):
+                req_meta.pending_state_boundary = crossed_boundary
+            state_boundary = req_meta.pending_state_boundary
+            if state_boundary > 0:
+                if state_boundary > new_processed:
+                    req_meta.pending_state_boundary = 0
+                elif (
+                    new_processed == state_boundary or prev_processed >= state_boundary
+                ):
+                    primary = self.group_manager.full_attn_groups[0]
+                    hashed_tokens = (
+                        len(req_meta.group_ucm_block_ids[primary.group_id])
+                        * primary.block_size
+                    )
+                    if hashed_tokens >= state_boundary:
+                        for gid, group in enumerate(groups_by_id):
+                            if not group.is_state_hash:
+                                continue
+                            if (gid, state_boundary) in engine_offered_boundaries:
+                                continue
+                            min_dumped = max(
+                                req_meta.last_dumped_state_boundary.get(gid, 0),
+                                req_meta.total_hit_block_num * lcm_block_size,
+                            )
+                            if state_boundary <= min_dumped:
+                                continue
+                            before_len = len(dump_ucm_block_ids)
+                            self._append_mamba_align_state_block(
+                                dump_ucm_block_ids,
+                                dump_vllm_block_ids,
+                                dump_group_ids,
+                                req_meta,
+                                request_id,
+                                gid,
+                                state_boundary,
+                                "dump",
+                            )
+                            if len(dump_ucm_block_ids) > before_len:
+                                req_meta.last_dumped_state_boundary[gid] = (
+                                    state_boundary
+                                )
+                        req_meta.next_dump_block = max(
+                            req_meta.next_dump_block, state_boundary // lcm_block_size
+                        )
+                        req_meta.pending_state_boundary = 0
+                    elif prev_processed > state_boundary:
+                        if not (
+                            use_boundary_state_offloads
+                            and getattr(self, "_engine_keeps_decode_state", False)
+                            and state_boundary > req_meta.num_token_ids
+                        ):
+                            req_meta.pending_state_boundary = 0
+                        else:
+                            lookahead = getattr(
+                                getattr(self.group_manager, "request_hasher", None),
+                                "num_hash_lookahead_tokens",
+                                0,
+                            )
+                            if total_req_tokens >= state_boundary + lookahead:
+                                req_meta.pending_state_boundary = 0
+            req_meta.token_processed = new_processed
+        elif req_meta.token_processed < req_meta.num_token_ids:
             dump_tok_start = req_meta.token_processed
             dump_tok_end = min(
                 req_meta.token_processed + new_tokens, req_meta.num_token_ids
@@ -3337,16 +3799,19 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 dump_tok_end,
             )
             dump_full_attn_count = len(dump_ucm_block_ids) if self.is_mla else 0
-            # Legacy Mamba and PLE state only when this step ends exactly on
-            # an LCM boundary. The state at last_lcm_b is then the running
-            # state. A step that merely crosses a boundary leaves that slot
-            # overwritten by the partial block, so it is not dumped.
+            # The state at last_lcm_b is the running state only when this step
+            # ends exactly on an LCM boundary. Engine boundary_state_offloads
+            # cover just the retained replay boundaries, so mamba-align groups
+            # are dumped here too, except where the engine offers the boundary.
             if dump_tok_end == last_lcm_b and last_lcm_b >= first_lcm_b:
                 for gid, group in enumerate(groups_by_id):
                     if not group.is_state_hash:
                         continue
-                    if use_boundary_state_offloads and group.is_mamba_align:
+                    if last_lcm_b <= req_meta.last_dumped_state_boundary.get(gid, 0):
                         continue
+                    if (gid, last_lcm_b) in engine_offered_boundaries:
+                        continue  # the engine's own checkpoint block wins
+                    before_len = len(dump_ucm_block_ids)
                     self._append_mamba_align_state_block(
                         dump_ucm_block_ids,
                         dump_vllm_block_ids,
@@ -3357,10 +3822,15 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                         last_lcm_b,
                         "dump",
                     )
+                    if len(dump_ucm_block_ids) > before_len:
+                        req_meta.last_dumped_state_boundary[gid] = max(
+                            req_meta.last_dumped_state_boundary.get(gid, 0),
+                            last_lcm_b,
+                        )
+            req_meta.token_processed += new_tokens
         else:
             dump_full_attn_count = 0
-
-        req_meta.token_processed += new_tokens
+            req_meta.token_processed += new_tokens
 
         return HLARequestDispatchMeta(
             load_block_ids=(load_ucm_block_ids, load_vllm_block_ids),
@@ -3381,20 +3851,30 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         requests_dispatch_meta: dict[str, HLARequestDispatchMeta] = {}
         block_state = getattr(scheduler_output, "kv_connector_block_state", None)
         boundary_offloads = getattr(block_state, "boundary_state_offloads", None)
+        resolve_block_ids = getattr(block_state, "resolve_block_ids", None)
         use_boundary_state_offloads = boundary_offloads is not None
+        self._use_boundary_state_offloads = use_boundary_state_offloads
+        offered_boundaries = {
+            req_id: frozenset(
+                (gid, boundary)
+                for gid, block_id, boundary in offers
+                if block_id > 0 and 0 <= gid < num_groups
+            )
+            for req_id, offers in (boundary_offloads or {}).items()
+        }
+        prev_dumped_state_boundary: dict[str, dict[int, int]] = {
+            req_id: dict(req_meta.last_dumped_state_boundary)
+            for req_id in (boundary_offloads or ())
+            if (req_meta := self.requests_meta.get(req_id)) is not None
+        }
 
-        # vLLM reports a preemption only in the step that frees the blocks.
-        # Newer releases no longer flag the resumed request on CachedRequestData.
-        resumed_req_ids = getattr(self, "_resumed_req_ids", None)
-        if resumed_req_ids is None:
-            resumed_req_ids = self._resumed_req_ids = set()
-        resumed_req_ids.update(scheduler_output.preempted_req_ids or ())
+        preempted_req_ids, resumed_req_ids = self._record_meta_preemptions(
+            scheduler_output
+        )
+        use_decode_offload = getattr(self, "use_decode_offload", False)
 
         for request in scheduler_output.scheduled_new_reqs:
             request_id = request.req_id
-            # A resumed request is re-admitted here; its complete block table is
-            # already handled by incoming_block_ids_are_full=True. Retire the
-            # record so the next decode step is not mistaken for another resume.
             resumed_req_ids.discard(request_id)
             req_meta = self.requests_meta.get(request_id)
             if req_meta is None:
@@ -3404,7 +3884,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 request, "num_computed_tokens", req_meta.token_processed
             )
             self._reconcile_retained_hbm_partial_hit(req_meta, engine_hit_tokens)
-            requests_dispatch_meta[request_id] = self._generate_hla_dispatch_meta(
+            dispatch = self._generate_hla_dispatch_meta(
                 req_meta,
                 scheduler_output.num_scheduled_tokens[request_id],
                 request.block_ids,
@@ -3412,75 +3892,150 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 request_id=request_id,
                 incoming_block_ids_are_full=True,
                 use_boundary_state_offloads=use_boundary_state_offloads,
+                engine_offered_boundaries=offered_boundaries.get(
+                    request_id, frozenset()
+                ),
+                computed_tokens=getattr(request, "num_computed_tokens", None),
             )
+            if (
+                not use_decode_offload
+                or dispatch.load_block_ids[0]
+                or dispatch.dump_block_ids[0]
+            ):
+                requests_dispatch_meta[request_id] = dispatch
 
-        # Same three situations as the parent: chunked prefill (dump only),
-        # resumed (load + dump), decode (no-op).
-        scheduled_cached_reqs = scheduler_output.scheduled_cached_reqs
-        if not isinstance(scheduled_cached_reqs, list):
-            # 0.34+ carries no resume field: a resumed request is re-admitted
-            # through scheduled_new_reqs and handled above. Honour the field
-            # when the scheduler still provides it, otherwise fall back to the
-            # preemption record kept by this connector.
-            resume_flags = getattr(
-                scheduled_cached_reqs, "resumed_from_preemption", None
-            )
-            for i, request_id in enumerate(scheduled_cached_reqs.req_ids):
-                if resume_flags is not None:
-                    resumed_from_preemption = resume_flags[i]
-                elif hasattr(scheduled_cached_reqs, "resumed_req_ids"):
-                    resumed_from_preemption = (
-                        request_id in scheduled_cached_reqs.resumed_req_ids
+        pending_final = getattr(self, "_pending_final_dump_dispatches", None)
+        defer_fa_decode_dumps = (
+            self._should_defer_decode_dump(pending_final) and not boundary_offloads
+        )
+        groups_by_id = self.group_manager.groups_by_id
+        has_state_groups = any(g.is_state_hash for g in groups_by_id)
+        full_attn_groups = getattr(self.group_manager, "full_attn_groups", None)
+        if full_attn_groups is None:
+            full_attn_groups = [g for g in groups_by_id if g.is_full_attention]
+        lcm_block_size = getattr(self.group_manager, "lcm_block_size", 0)
+        num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+        for (
+            request_id,
+            resumed_from_preemption,
+            raw_new_block_ids,
+            computed,
+        ) in _iter_cached_reqs(scheduler_output.scheduled_cached_reqs, resumed_req_ids):
+            req_meta = self.requests_meta.get(request_id)
+            if req_meta is None:
+                continue
+            assert isinstance(req_meta, HLARequestMeta)
+            new_tokens = num_scheduled_tokens[request_id]
+            incoming_block_ids_are_full = resumed_from_preemption
+            if not resumed_from_preemption:
+                if raw_new_block_ids is not None:
+                    for gid in range(num_groups):
+                        incoming = (
+                            raw_new_block_ids[gid]
+                            if gid < len(raw_new_block_ids)
+                            else None
+                        )
+                        if not incoming:
+                            continue
+                        existing = req_meta.group_vllm_block_ids[gid]
+                        suffix_len = len(incoming)
+                        if all(block_id == 0 for block_id in incoming) or existing[
+                            -suffix_len:
+                        ] != list(incoming):
+                            existing.extend(incoming)
+                new_block_ids = empty_per_group
+                if not use_decode_offload:
+                    if req_meta.token_processed >= req_meta.num_token_ids:
+                        req_meta.token_processed += new_tokens
+                        continue
+                elif req_meta.request is not None:
+                    computed_start = (
+                        computed
+                        if computed is not None
+                        else getattr(req_meta.request, "num_computed_tokens", None)
                     )
-                else:
-                    resumed_from_preemption = request_id in resumed_req_ids
-                resumed_req_ids.discard(request_id)
-                req_meta = self.requests_meta.get(request_id)
-                if req_meta is None:
-                    continue
-                assert isinstance(req_meta, HLARequestMeta)
-                raw_new_block_ids = scheduled_cached_reqs.new_block_ids[i]
+                    if computed_start is None:
+                        computed_start = req_meta.token_processed
+                    computed_end = computed_start + new_tokens
+                    is_prefill_chunk = computed_start < req_meta.num_token_ids
+                    has_state_work = has_state_groups and (
+                        req_meta.pending_state_boundary > 0
+                        or (
+                            lcm_block_size > 0
+                            and computed_end // lcm_block_size
+                            > computed_start // lcm_block_size
+                        )
+                    )
+                    has_partial_prompt_tail = (
+                        getattr(self.group_manager, "enable_partial", False)
+                        and is_prefill_chunk
+                        and min(computed_end, req_meta.num_token_ids)
+                        % self.group_manager.prefix_match_unit
+                        == 0
+                    )
+                    if not has_state_work and not has_partial_prompt_tail:
+                        next_dump_blocks = req_meta.group_next_dump_block
+                        if (
+                            defer_fa_decode_dumps
+                            and not is_prefill_chunk
+                            and len(next_dump_blocks) == num_groups
+                        ):
+                            req_meta.token_processed = computed_end
+                            continue
+                        total_req_tokens = len(req_meta.request.all_token_ids)
+                        if len(next_dump_blocks) == num_groups and not any(
+                            total_req_tokens
+                            >= (len(req_meta.group_ucm_block_ids[g.group_id]) + 1)
+                            * g.block_size
+                            or min(
+                                computed_end // g.block_size,
+                                len(req_meta.group_ucm_block_ids[g.group_id]),
+                            )
+                            > next_dump_blocks[g.group_id]
+                            for g in full_attn_groups
+                        ):
+                            req_meta.token_processed = computed_end
+                            continue
+                    if has_state_work and resolve_block_ids is not None:
+                        resolved = resolve_block_ids(request_id)
+                        if resolved is not None and len(resolved) == num_groups:
+                            new_block_ids = resolved
+                            incoming_block_ids_are_full = True
+            else:
                 new_block_ids = (
                     empty_per_group if raw_new_block_ids is None else raw_new_block_ids
                 )
-                requests_dispatch_meta[request_id] = self._generate_hla_dispatch_meta(
-                    req_meta,
-                    scheduler_output.num_scheduled_tokens[request_id],
-                    new_block_ids,
-                    resumed_from_preemption
-                    and request_id not in self._async_load_req_ids,
-                    request_id=request_id,
-                    incoming_block_ids_are_full=resumed_from_preemption,
-                    use_boundary_state_offloads=use_boundary_state_offloads,
-                )
-        else:
-            for request in scheduled_cached_reqs:
-                request_id = request.req_id
-                req_meta = self.requests_meta.get(request_id)
-                if req_meta is None:
-                    continue
-                assert isinstance(req_meta, HLARequestMeta)
-                requests_dispatch_meta[request_id] = self._generate_hla_dispatch_meta(
-                    req_meta,
-                    scheduler_output.num_scheduled_tokens[request_id],
-                    request.new_block_ids,
-                    request.resumed_from_preemption
-                    and request_id not in self._async_load_req_ids,
-                    request_id=request_id,
-                    incoming_block_ids_are_full=request.resumed_from_preemption,
-                    use_boundary_state_offloads=use_boundary_state_offloads,
-                )
-
-        for request_id in scheduler_output.finished_req_ids:
-            self._clear_load_failure(request_id)
-            self.requests_meta.pop(request_id, None)
-            self._stage_id_cache.pop(request_id, None)
-            self._pending_async_load_dispatches.pop(request_id, None)
-            self._async_load_req_ids.discard(request_id)
-            resumed_req_ids.discard(request_id)
+            dispatch = self._generate_hla_dispatch_meta(
+                req_meta,
+                new_tokens,
+                new_block_ids,
+                resumed_from_preemption and request_id not in self._async_load_req_ids,
+                request_id=request_id,
+                incoming_block_ids_are_full=incoming_block_ids_are_full,
+                use_boundary_state_offloads=use_boundary_state_offloads,
+                engine_offered_boundaries=offered_boundaries.get(
+                    request_id, frozenset()
+                ),
+                computed_tokens=computed,
+            )
+            if (
+                not use_decode_offload
+                or dispatch.load_block_ids[0]
+                or dispatch.dump_block_ids[0]
+            ):
+                requests_dispatch_meta[request_id] = dispatch
 
         requests_dispatch_meta.update(self._pending_async_load_dispatches)
         self._pending_async_load_dispatches = {}
+
+        final_req_ids: set[str] = set()
+        if pending_final:
+            for req_id, dispatch in pending_final.items():
+                final_req_ids.add(req_id)
+                requests_dispatch_meta.setdefault(req_id, dispatch)
+            pending_final.clear()
+
+        finished_req_ids = scheduler_output.finished_req_ids
         for request_id, offloads in (boundary_offloads or {}).items():
             req_meta = self.requests_meta.get(request_id)
             if req_meta is None:
@@ -3496,7 +4051,16 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 group = self.group_manager.groups_by_id[gid]
                 # Mamba-align and PLE key their boundary state the same way,
                 # and the engine offers both through boundary_state_offloads.
-                if not group.is_state_hash or boundary > req_meta.num_token_ids:
+                if not group.is_state_hash or (
+                    not self.use_decode_offload and boundary > req_meta.num_token_ids
+                ):
+                    continue
+                if (
+                    lcm_block_size > 0
+                    and boundary % lcm_block_size == 0
+                    and boundary
+                    <= prev_dumped_state_boundary.get(request_id, {}).get(gid, 0)
+                ):
                     continue
                 if boundary % self.group_manager.lcm_block_size != 0:
                     key = self.group_manager.compute_mamba_align_state_hash_at_boundary(
@@ -3517,13 +4081,70 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     )
                 dispatch = requests_dispatch_meta[request_id]
                 dump_keys, dump_blocks = dispatch.dump_block_ids
+                if any(
+                    existing_key == key and existing_gid == gid
+                    for existing_key, existing_gid in zip(
+                        dump_keys, dispatch.dump_group_ids
+                    )
+                ):
+                    continue
                 dump_keys.append(key)
                 dump_blocks.append(block_id)
                 dispatch.dump_group_ids.append(gid)
+                if lcm_block_size > 0 and boundary % lcm_block_size == 0:
+                    req_meta.last_dumped_state_boundary[gid] = max(
+                        req_meta.last_dumped_state_boundary.get(gid, 0), boundary
+                    )
+
+        for request_id in finished_req_ids:
+            self._retire_finished_req_id(request_id, resumed_req_ids)
+            self._stage_id_cache.pop(request_id, None)
+
+        self._async_dump_req_ids.update(
+            request_id
+            for request_id, dispatch in requests_dispatch_meta.items()
+            if request_id not in finished_req_ids
+            and request_id not in final_req_ids
+            and dispatch.dump_block_ids[0]
+        )
+
+        state_block_ids = [
+            vllm_block_id
+            for dispatch in requests_dispatch_meta.values()
+            for vllm_block_id, gid in zip(
+                dispatch.dump_block_ids[1], dispatch.dump_group_ids
+            )
+            if groups_by_id[gid].is_state_hash
+        ]
+        self._update_decode_dump_cooldown(
+            defer_fa_decode_dumps,
+            not state_block_ids
+            and any(
+                dispatch.dump_block_ids[0]
+                for dispatch in requests_dispatch_meta.values()
+            ),
+        )
+
+        dump_batch_id = (
+            self._pin_dump_blocks(state_block_ids) if state_block_ids else None
+        )
+
+        self._prepare_step_dump_keys()
+        for request_id, dispatch in requests_dispatch_meta.items():
+            if self._should_record_step_dump_keys(request_id, dispatch):
+                self._record_step_dump_keys(
+                    request_id,
+                    dispatch.dump_block_ids[0],
+                    getattr(dispatch, "dump_full_attn_count", 0),
+                    getattr(dispatch, "dump_group_ids", []),
+                )
+        step_id = self._commit_step_dump_keys()
 
         return UCMConnectorMetadata(
             requests_dispatch_meta,
-            scheduler_output.preempted_req_ids or set(),
+            preempted_req_ids,
+            dump_batch_id=dump_batch_id,
+            step_id=step_id,
         )
 
     def _scope_blocks(self, ucm_ids, vllm_ids, group_ids, full_attn_count, is_dump):
@@ -3539,14 +4160,15 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         shard missing on any dcp rank has to mark the logical block, or the
         next lookup hits it again and reloads the missing shard.
 
-        Under pure PCP, dumps (and TP=1 loads, which need the pcp_rank
-        KDA namespace) delegate to ``_scope_blocks_pcp``.
+        Under PCP, dumps and loads alike delegate to ``_scope_blocks_pcp``:
+        the state keys carry this rank's pcp namespace, which the TP-only
+        scoping cannot derive.
         """
         if self._stage_hasher is None:
             stage_ids = ucm_ids
         else:
             stage_ids = [self._stage_hasher(block_id) for block_id in ucm_ids]
-        if getattr(self, "pcp_world_size", 1) > 1 and (is_dump or self.tp_size == 1):
+        if getattr(self, "pcp_world_size", 1) > 1:
             scope = self._scope_blocks_pcp
         else:
             scope = self._scope_blocks_tp
@@ -3629,121 +4251,91 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             mla_groups + kda_groups,
         )
 
+    def _pcp_scope_state_ids(self, tp_scoped: list[bytes]) -> list[bytes]:
+        """Re-key TP-scoped state ids into this rank's pcp namespace.
+
+        PCP rank 0 keeps the TP key: it is the key the scheduler looks up to
+        decide a hit. Every other pcp rank owns a section of its own, so it
+        hashes on top of the TP key and reads or writes the whole section
+        there, dump and load alike.
+        """
+        if getattr(self, "pcp_rank", 0) == 0:
+            return tp_scoped
+        shard_hasher = getattr(self, "_pcp_shard_hasher", None)
+        if shard_hasher is None:
+            raise RuntimeError(
+                "PCP state scoping requires _pcp_shard_hasher on pcp ranks above 0"
+            )
+        return [shard_hasher(block_id) for block_id in tp_scoped]
+
     def _scope_blocks_pcp(self, ucm_ids, vllm_ids, group_ids, full_attn_count, is_dump):
         """Rank-scope block IDs under PCP (entered from ``_scope_blocks``).
 
-        PCP replicates the gathered caches across ranks, so keys and loads
-        match the non-CP path and only dump responsibility changes:
-        replicated content spreads across the PCP axis (MLA over the
-        ``tp_size * pcp_world_size`` grid; KDA / non-MLA over each TP
-        position's PCP ranks).  Exception (TP=1): every PCP rank stores
-        its full KDA section under a pcp_rank namespace -- self-consistent
-        whether the state is head-sharded or replicated.
+        PCP replicates the gathered full-attention caches across ranks, so
+        their keys and loads match the non-CP path and only dump
+        responsibility changes: replicated content spreads across the PCP
+        axis (MLA over the ``tp_size * pcp_world_size`` grid; non-MLA full
+        attention over each TP position's PCP ranks).
+
+        State entries are never sliced. Every rank stores its full section
+        under its own (tp, pcp) namespace, dump and load alike -- correct
+        whether the engine head-shards the state over the TP x PCP grid or
+        replicates it. The namespace stacks on the TP key, which is the
+        scheduler's own id at TP=1: pcp rank 0 keeps it, the other pcp ranks
+        hash on top of it.
 
         Under DCP the full-attention entries already carry this rank's dcp
         shard key, so their only replicas are the TP ranks of one dcp
         position (DCP == PCP) or none (DCP == tp_size * pcp_world_size).
-        State entries are not dcp-sharded and keep the PCP replicas.
+        State entries are not dcp-sharded.
         """
         pcp_world_size = getattr(self, "pcp_world_size", 1)
         pcp_rank = getattr(self, "pcp_rank", 0)
         dcp_world_size = getattr(self, "dcp_world_size", 1)
         is_rank0 = self.tp_rank % self.tp_size == 0
+        # TP does not change the policy: every cache is per-TP namespaced (at
+        # TP=1 that is the scheduler's own ids), full attention is
+        # PCP-replicated, and state is sharded over the TP x PCP grid.
         if not self.is_mla:
-            if self.tp_size == 1:
-                # TP=1+PCP: GQA is PCP-gathered (shared keys, dumps spread
-                # across PCP ranks); GDN state takes a pcp_rank namespace
-                # with a full section per rank, dump and load alike.
-                state_ids = getattr(self, "_state_group_ids", None) or set()
-                is_state = [gid in state_ids for gid in group_ids]
-                fa_ucm = [b for b, s in zip(ucm_ids, is_state) if not s]
-                fa_vllm = [v for v, s in zip(vllm_ids, is_state) if not s]
-                fa_groups = [g for g, s in zip(group_ids, is_state) if not s]
-                st_ucm = [b for b, s in zip(ucm_ids, is_state) if s]
-                st_vllm = [v for v, s in zip(vllm_ids, is_state) if s]
-                st_groups = [g for g, s in zip(group_ids, is_state) if s]
-                if pcp_rank == 0:
-                    st_scoped = st_ucm
-                else:
-                    shard_hasher = getattr(self, "_pcp_shard_hasher", None)
-                    if shard_hasher is None:
-                        raise RuntimeError("PCP with TP=1 requires _pcp_shard_hasher")
-                    st_scoped = [shard_hasher(b) for b in st_ucm]
-                if is_dump and fa_ucm and dcp_world_size == 1:
-                    count = len(fa_ucm)
-                    start = count * pcp_rank // pcp_world_size
-                    end = count * (pcp_rank + 1) // pcp_world_size
-                    fa_ucm = fa_ucm[start:end]
-                    fa_vllm = fa_vllm[start:end]
-                    fa_groups = fa_groups[start:end]
-                return (
-                    fa_ucm + st_ucm,
-                    fa_ucm + st_scoped,
-                    fa_vllm + st_vllm,
-                    fa_groups + st_groups,
+            # Full attention is PCP-replicated, so dumps spread it across
+            # this TP position's PCP ranks (DCP shards it first, which leaves
+            # one writer per key). State keeps a full section per rank under
+            # its own (tp, pcp) namespace, dump and load alike.
+            if len(group_ids) != len(ucm_ids):
+                raise RuntimeError(
+                    "PCP state scoping needs one group id per block id: "
+                    f"blocks={len(ucm_ids)}, groups={len(group_ids)}"
                 )
-            # TP>1+PCP: every cache is per-TP namespaced, and dumps spread
-            # the PCP-replicated bytes across this TP position's PCP ranks.
-            scoped = ucm_ids if is_rank0 else [self.request_hasher(b) for b in ucm_ids]
-            if is_dump:
-                if dcp_world_size == 1:
-                    count = len(ucm_ids)
-                    start = count * pcp_rank // pcp_world_size
-                    end = count * (pcp_rank + 1) // pcp_world_size
-                    return (
-                        ucm_ids[start:end],
-                        scoped[start:end],
-                        vllm_ids[start:end],
-                        group_ids[start:end],
-                    )
-                # DCP shards full attention, so every (TP, dcp) key has one
-                # writer; only the state entries stay PCP-replicated.
-                state_ids = getattr(self, "_state_group_ids", None) or set()
-                state_index = [i for i, gid in enumerate(group_ids) if gid in state_ids]
-                count = len(state_index)
+            state_ids = getattr(self, "_state_group_ids", None) or set()
+            tp_scoped = (
+                ucm_ids if is_rank0 else [self.request_hasher(b) for b in ucm_ids]
+            )
+            fa_index = [i for i, gid in enumerate(group_ids) if gid not in state_ids]
+            st_index = [i for i, gid in enumerate(group_ids) if gid in state_ids]
+            if is_dump and dcp_world_size == 1:
+                count = len(fa_index)
                 start = count * pcp_rank // pcp_world_size
                 end = count * (pcp_rank + 1) // pcp_world_size
-                keep = [
-                    i for i, gid in enumerate(group_ids) if gid not in state_ids
-                ] + state_index[start:end]
-                return (
-                    [ucm_ids[i] for i in keep],
-                    [scoped[i] for i in keep],
-                    [vllm_ids[i] for i in keep],
-                    [group_ids[i] for i in keep],
-                )
-            return ucm_ids, scoped, vllm_ids, group_ids
-
+                fa_index = fa_index[start:end]
+            st_scoped = self._pcp_scope_state_ids([tp_scoped[i] for i in st_index])
+            return (
+                [ucm_ids[i] for i in fa_index] + [ucm_ids[i] for i in st_index],
+                [tp_scoped[i] for i in fa_index] + st_scoped,
+                [vllm_ids[i] for i in fa_index] + [vllm_ids[i] for i in st_index],
+                [group_ids[i] for i in fa_index] + [group_ids[i] for i in st_index],
+            )
         n = int(full_attn_count) if full_attn_count else 0
         mla_ucm, kda_ucm = ucm_ids[:n], ucm_ids[n:]
         mla_vllm, kda_vllm = vllm_ids[:n], vllm_ids[n:]
         mla_groups, kda_groups = group_ids[:n], group_ids[n:]
-        if self.tp_size == 1:
-            # TP=1+PCP: full KDA section per rank under a pcp_rank
-            # namespace; dump and load scope identically here.
-            if pcp_rank == 0:
-                kda_scoped = kda_ucm
-            else:
-                shard_hasher = getattr(self, "_pcp_shard_hasher", None)
-                if shard_hasher is None:
-                    raise RuntimeError("PCP with TP=1 requires _pcp_shard_hasher")
-                kda_scoped = [shard_hasher(b) for b in kda_ucm]
+        # KDA is sharded over the TP x PCP grid, so every rank owns a distinct
+        # section. It takes its own (tp, pcp) namespace and is never sliced:
+        # dump and load scope identically.
+        if is_rank0:
+            kda_tp_scoped = kda_ucm
         else:
-            # TP>1: KDA is TP-sharded and PCP-replicated; namespace is
-            # unchanged from the non-CP path, and dumps spread the
-            # PCP-replicated shard across this TP position's PCP ranks.
-            if is_rank0:
-                kda_scoped = kda_ucm
-            else:
-                kda_scoped = [self.request_hasher(b) for b in kda_ucm]
-            if is_dump:
-                count = len(kda_ucm)
-                start = count * pcp_rank // pcp_world_size
-                end = count * (pcp_rank + 1) // pcp_world_size
-                kda_ucm = kda_ucm[start:end]
-                kda_scoped = kda_scoped[start:end]
-                kda_vllm = kda_vllm[start:end]
-                kda_groups = kda_groups[start:end]
+            kda_tp_scoped = [self.request_hasher(b) for b in kda_ucm]
+        kda_scoped = self._pcp_scope_state_ids(kda_tp_scoped)
         if is_dump and n:
             # Spread the replicated MLA dump over the ranks that hold the same
             # latent content; slices are disjoint and their union is the whole
@@ -4009,6 +4601,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         if request_meta is not None:
             self._invalid_block_ids.update(request_meta.load_block_ids[1])
         self._failure_req_ids.add(request_id)
+        self._dump_plan = None
         self._connector_worker_meta.mark_failed(request_id)
 
     def _reset_transfer_state(self) -> None:
@@ -4044,6 +4637,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             )
             return
         self._dump_tasks.clear()
+        step_dumped = getattr(self, "_step_dumped_req_ids", None)
+        if step_dumped is not None:
+            step_dumped.clear()
+        self._step_dumped_state = False
         self._dump_plan = None
         self._dumped_layers.clear()
         self._dumped_group_slots.clear()
@@ -4107,9 +4704,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 )
             )
 
-    def _ensure_dump_plan(self):
+    def _ensure_dump_plan(self, *, target_req_ids: Optional[set[str]] = None):
         """Lazily collect rank-scoped dump blocks for the current batch."""
-        if self._dump_plan is not None:
+        scoped = target_req_ids is not None
+        if not scoped and self._dump_plan is not None:
             return self._dump_plan
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, UCMConnectorMetadata)
@@ -4118,8 +4716,18 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         scoped_group_ids: list[int] = []
         dump_request_ids: set[str] = set()
         block_ids_by_request: dict[str, set[bytes]] = {}
+        failed_reqs = getattr(self, "_failure_req_ids", ())
+        flushed = getattr(self, "_flushed_final_dump_req_ids", ())
         for request_id, request in metadata.request_meta.items():
-            if len(request.dump_block_ids[0]) == 0:
+            if (
+                request_id in failed_reqs
+                or len(request.dump_block_ids[0]) == 0
+                or (
+                    request_id not in target_req_ids
+                    if scoped
+                    else request_id in flushed
+                )
+            ):
                 continue
             dump_request_ids.add(request_id)
             n = getattr(request, "dump_full_attn_count", 0)
@@ -4139,20 +4747,24 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             scoped_ucm_ids.extend(s_ucm)
             scoped_vllm_ids.extend(s_vllm)
             scoped_group_ids.extend(s_groups)
-        self._dump_plan = (
+        plan = (
             scoped_ucm_ids,
             scoped_vllm_ids,
             scoped_group_ids,
             dump_request_ids,
             block_ids_by_request,
         )
-        return self._dump_plan
+        if not scoped:
+            self._dump_plan = plan
+        return plan
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         """Submit whole-block loads described by the scheduler."""
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, UCMConnectorMetadata)
         self._reset_transfer_state()
+        if not metadata.request_meta:
+            return
         self._prepare_load_plan(metadata)
 
         # The direct scheduler emits load-only metadata for async requests.
@@ -4402,18 +5014,67 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 )
         return finished
 
+    def handle_preemptions(
+        self, kv_connector_metadata: KVConnectorMetadata | set[str]
+    ) -> None:
+        # Worker side method: drain preempted requests, or all unpinned batches
+        # whose state blocks may be recycled silently on the next step.
+        self._handle_pinned_preemptions(kv_connector_metadata)
+
     def get_finished(
         self, finished_req_ids: set[str]
     ) -> tuple[set[str] | None, set[str] | None]:
+        if (
+            not finished_req_ids
+            and not getattr(self, "_pending_hla_loads", None)
+            and not getattr(self, "_finished_async_load_req_ids", None)
+            and not getattr(self, "_failed_hla_loads", None)
+            and not getattr(self, "_dump_batches", None)
+            and not getattr(self, "_finished_dumping_req_ids", None)
+            and not getattr(self, "_async_dump_req_ids", None)
+        ):
+            self._dump_batches_reaped_this_step = False
+            return None, None
+        if (
+            getattr(self, "use_decode_offload", False)
+            and not getattr(self, "_wait_for_save_called", True)
+            and getattr(self, "_connector_metadata", None) is not None
+            and finished_req_ids
+        ):
+            metadata = self._get_connector_metadata()
+            if isinstance(metadata, UCMConnectorMetadata):
+                flushed = getattr(self, "_flushed_final_dump_req_ids", ())
+                final_dump_req_ids = {
+                    req_id
+                    for req_id, req in metadata.request_meta.items()
+                    if req_id in finished_req_ids
+                    and req_id not in flushed
+                    and len(req.dump_block_ids[0]) > 0
+                }
+                if final_dump_req_ids:
+                    self._flush_finished_req_dumps(metadata, final_dump_req_ids)
+
         # A cancelled request's load may still be in flight; its blocks stay
         # held by the scheduler's delay_free until all Store tasks have
-        # drained and the poll reports finished_recving.
+        # drained and the poll reports finished_recving. Capture this before
+        # polling so a request completing load here does not also report send.
+        pending_async_loads = set(getattr(self, "_pending_hla_loads", {}))
         finished_recving = self._poll_pending_hla_loads()
         if KVConnectorTransferResults is None and self._failed_hla_loads:
             # Legacy engines lack failed_recving and cannot identify failed
             # multi-group requests; fail closed after draining.
             raise RuntimeError(f"Async load failed: {sorted(self._failed_hla_loads)}")
-        return None, finished_recving or None
+        skip_reap = (
+            getattr(self, "_dump_batches_reaped_this_step", False)
+            and not finished_req_ids
+            and not getattr(self, "_finished_dumping_req_ids", None)
+        )
+        self._dump_batches_reaped_this_step = False
+        finished_dumps = self._collect_finished_dump_reqs(
+            finished_req_ids, reap_batches=not skip_reap
+        )
+        finished_sending = finished_dumps - pending_async_loads - finished_recving
+        return finished_sending or None, finished_recving or None
 
     def get_transfer_results(self, finished_req_ids: set[str]):
         sending, recving = self.get_finished(finished_req_ids)
@@ -4438,27 +5099,24 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
     ) -> None:
         """No-op in direct mode: dumps happen in wait_for_save."""
 
-    def wait_for_save(self) -> None:
-        """Direct dump: ONE whole-block task for the whole batch, then finish.
+    def _submit_direct_dump_plan(
+        self,
+        plan,
+        dump_batch_id: Optional[int],
+        *,
+        has_unpinned_recyclable_blocks: Optional[bool] = None,
+        defer_batch_completion: bool = False,
+    ) -> None:
+        (
+            scoped_ucm_ids,
+            scoped_vllm_ids,
+            scoped_group_ids,
+            dump_request_ids,
+            block_ids_by_request,
+        ) = plan
 
-        Every block file has a single shard, so the commit fires when this
-        task's writes land — no deferred commit layers, no per-layer catch-up.
-        """
-        if not self._connector_metadata:
-            self._dump_plan = None
-            return
-        try:
-            plan = self._ensure_dump_plan()
-            (
-                scoped_ucm_ids,
-                scoped_vllm_ids,
-                scoped_group_ids,
-                dump_request_ids,
-                block_ids_by_request,
-            ) = plan
-            if not scoped_ucm_ids:
-                return
-
+        dump_tasks: list[DumpBatchTask] = []
+        if scoped_ucm_ids:
             layout = self.kv_cache_layout
             assert isinstance(layout, HybridLinearAttentionLayout)
             save_bytes = sum(
@@ -4468,7 +5126,6 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             try:
                 ptrs = layout.extract_block_addrs(scoped_vllm_ids, scoped_group_ids)
                 event_handle = self._get_event_handle()
-                save_start_time = time.perf_counter() * 1000
                 task = self._rank_consistency.submit_dump(
                     self.store,
                     block_ids_by_request,
@@ -4477,33 +5134,128 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     ptrs,
                     event_handle,
                 )
+                dump_tasks.append(
+                    DumpBatchTask(
+                        store=self.store,
+                        task=task,
+                        event_handle=event_handle,
+                        label="HLA",
+                        key_count=len(scoped_ucm_ids),
+                    )
+                )
+                ucmmetrics.update_stats({"save_bytes_total": save_bytes})
             except Exception as e:
                 logger.error(f"dump kv cache failed. {type(e).__name__}: {e}")
-                if self.enable_event_sync and event_handle and self.device is not None:
+                if event_handle and self.device is not None:
                     self.device.destroy_event_handle(event_handle)
-                self._rank_consistency.finish_dump(set(block_ids_by_request))
-                return
+                self._record_counter("connector_dump_submit_errors_total")
 
-            try:
-                self._rank_consistency.wait_dump(task)
-                save_end_time = time.perf_counter() * 1000
-            except Exception as e:
-                logger.error_limit(
-                    f"wait for dump kv cache failed. {type(e).__name__}: {e}"
-                )
-                self._rank_consistency.finish_dump(set(block_ids_by_request))
-                return
-            finally:
-                if self.enable_event_sync and event_handle and self.device is not None:
-                    self.device.destroy_event_handle(event_handle)
-
-            self._rank_consistency.finish_dump(set(block_ids_by_request))
-            ucmmetrics.update_stats(
-                {
-                    "save_duration": save_end_time - save_start_time,
-                    "save_bytes_total": save_bytes,
-                }
+        if has_unpinned_recyclable_blocks is not None:
+            self._register_dump_batch(
+                tuple(dump_request_ids),
+                dump_tasks,
+                dump_batch_id,
+                has_unpinned_recyclable_blocks=has_unpinned_recyclable_blocks,
+                defer_batch_completion=defer_batch_completion,
             )
+            return
+
+        state_gids = getattr(self, "_state_group_ids", None)
+        has_state_dumps = (
+            any(gid in state_gids for gid in scoped_group_ids)
+            if state_gids is not None
+            else True
+        )
+        if dump_tasks and dump_batch_id is None and not has_state_dumps:
+            self._register_dump_batch(
+                tuple(dump_request_ids),
+                dump_tasks,
+                dump_batch_id,
+                has_unpinned_recyclable_blocks=False,
+                defer_batch_completion=defer_batch_completion,
+            )
+        else:
+            self._register_dump_batch(
+                tuple(dump_request_ids),
+                dump_tasks,
+                dump_batch_id,
+                defer_batch_completion=defer_batch_completion,
+            )
+
+    def _flush_finished_req_dumps(
+        self,
+        metadata: "UCMConnectorMetadata",
+        target_req_ids: set[str],
+    ) -> None:
+        """Flush final dumps only for already-finished requests.
+
+        Leaves ``_wait_for_save_called`` False so active requests are not dumped
+        before ``speculator.propose()`` finishes under ``defer_kv_finalize=True``.
+        """
+        flushed = getattr(self, "_flushed_final_dump_req_ids", None)
+        if flushed is None:
+            flushed = self._flushed_final_dump_req_ids = set()
+        flushed.update(target_req_ids)
+        self._async_dump_req_ids.update(target_req_ids)
+        self._dump_plan = None
+        has_remaining_dumps = any(
+            req_id not in flushed and len(req.dump_block_ids[0]) > 0
+            for req_id, req in metadata.request_meta.items()
+        )
+        raw_batch_id = (
+            None
+            if getattr(self, "_reported_dump_batch_id", False)
+            else getattr(metadata, "dump_batch_id", None)
+        )
+        if raw_batch_id is not None and not has_remaining_dumps:
+            self._reported_dump_batch_id = True
+        plan = self._ensure_dump_plan(target_req_ids=target_req_ids)
+        self._submit_direct_dump_plan(
+            plan,
+            raw_batch_id,
+            has_unpinned_recyclable_blocks=False,
+            defer_batch_completion=has_remaining_dumps,
+        )
+
+    def wait_for_save(self) -> None:
+        """Direct dump: submit ONE whole-block async task for the batch.
+
+        Every block file has a single shard, so the commit fires when this
+        task's writes land — no deferred commit layers, no per-layer catch-up.
+        """
+        self._wait_for_save_called = True
+        if getattr(self, "_dump_batches", None):
+            self._reap_dump_batches()
+        self._dump_batches_reaped_this_step = True
+        metadata = self._connector_metadata
+        has_request_meta = (
+            bool(metadata.request_meta)
+            if hasattr(metadata, "request_meta")
+            else bool(metadata)
+        )
+        if not metadata or (
+            not has_request_meta and getattr(metadata, "dump_batch_id", None) is None
+        ):
+            self._dump_plan = None
+            return
+        try:
+            metadata = self._get_connector_metadata()
+            effective_batch_id = (
+                None
+                if getattr(self, "_reported_dump_batch_id", False)
+                else getattr(metadata, "dump_batch_id", None)
+            )
+            flushed = getattr(self, "_flushed_final_dump_req_ids", ())
+            scheduled_dump_req_ids = {
+                request_id
+                for request_id, request in metadata.request_meta.items()
+                if request_id not in flushed and len(request.dump_block_ids[0]) > 0
+            }
+            self._async_dump_req_ids.update(scheduled_dump_req_ids)
+            plan = self._ensure_dump_plan()
+            if effective_batch_id is not None:
+                self._reported_dump_batch_id = True
+            self._submit_direct_dump_plan(plan, effective_batch_id)
         finally:
             self._dump_tasks.clear()
             self._dump_plan = None
@@ -4519,11 +5271,173 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, object] | None]:
         self._clear_load_failure(request.request_id)
+        already_async = request.request_id in self._async_dump_req_ids
+        if already_async:
+            self._async_dump_req_ids.discard(request.request_id)
+
+        if (
+            getattr(self, "use_decode_offload", False)
+            and self.group_manager is not None
+        ):
+            req_meta = self.requests_meta.get(request.request_id)
+            if req_meta is not None and req_meta.request is not None:
+                groups_by_id = self.group_manager.groups_by_id
+                num_groups = self.group_manager.num_groups
+                lcm_block_size = self.group_manager.lcm_block_size
+                total_req_tokens = len(request.all_token_ids)
+                if any(
+                    (group.is_full_attention or group.is_state_hash)
+                    and total_req_tokens
+                    >= (len(req_meta.group_ucm_block_ids[gid]) + 1) * group.block_size
+                    for gid, group in enumerate(groups_by_id)
+                ):
+                    try:
+                        new_group_hashes = (
+                            self.group_manager.compute_all_group_block_ids(
+                                request, req_meta.group_ucm_block_ids
+                            )
+                        )
+                        for gid, new_hashes in enumerate(new_group_hashes):
+                            req_meta.group_ucm_block_ids[gid].extend(new_hashes)
+                    except Exception as e:
+                        logger.error(
+                            f"request {request.request_id} hash error, stop "
+                            f"offloading its decode blocks. {type(e).__name__}: {e}"
+                        )
+                        req_meta.request = None
+
+                prompt_tokens = getattr(
+                    request, "num_prompt_tokens", req_meta.num_token_ids
+                )
+                safe_tokens = _finished_decode_offload_tokens(
+                    request, prompt_tokens, req_meta.token_processed
+                )
+                if len(req_meta.group_next_dump_block) != num_groups:
+                    req_meta.group_next_dump_block = [
+                        req_meta.token_processed // group.block_size
+                        for group in groups_by_id
+                    ]
+
+                dump_ucm_block_ids: list[bytes] = []
+                dump_vllm_block_ids: list[int] = []
+                dump_group_ids: list[int] = []
+                for gid, group in enumerate(groups_by_id):
+                    if not group.is_full_attention:
+                        continue
+                    start_blk = req_meta.group_next_dump_block[gid]
+                    end_blk = min(
+                        safe_tokens // group.block_size,
+                        len(req_meta.group_ucm_block_ids[gid]),
+                    )
+                    if start_blk >= end_blk:
+                        continue
+                    source_blocks = (
+                        block_ids[gid]
+                        if gid < len(block_ids) and len(block_ids[gid]) >= end_blk
+                        else req_meta.group_vllm_block_ids[gid]
+                    )
+                    if len(source_blocks) < end_blk:
+                        continue
+                    extend_non_null(
+                        dump_ucm_block_ids,
+                        dump_vllm_block_ids,
+                        dump_group_ids,
+                        req_meta.group_ucm_block_ids[gid][start_blk:end_blk],
+                        source_blocks[start_blk:end_blk],
+                        gid,
+                    )
+                    req_meta.group_next_dump_block[gid] = end_blk
+                dump_full_attn_count = len(dump_ucm_block_ids) if self.is_mla else 0
+
+                latest_state_boundary = (
+                    (safe_tokens // lcm_block_size) * lcm_block_size
+                    if lcm_block_size > 0
+                    else 0
+                )
+                engine_keeps_decode = getattr(self, "_engine_keeps_decode_state", False)
+                if latest_state_boundary > 0:
+                    primary = self.group_manager.full_attn_groups[0]
+                    hashed_tokens = (
+                        len(req_meta.group_ucm_block_ids[primary.group_id])
+                        * primary.block_size
+                    )
+                    if hashed_tokens >= latest_state_boundary:
+                        for gid, group in enumerate(groups_by_id):
+                            if not group.is_state_hash:
+                                continue
+                            min_dumped = max(
+                                req_meta.last_dumped_state_boundary.get(gid, 0),
+                                req_meta.total_hit_block_num * lcm_block_size,
+                            )
+                            if latest_state_boundary <= min_dumped:
+                                continue
+                            state_idx = latest_state_boundary // group.block_size - 1
+                            can_dump_from_block_ids = (
+                                latest_state_boundary == safe_tokens
+                                or (
+                                    engine_keeps_decode
+                                    and group.is_mamba_align
+                                    and state_idx >= prompt_tokens // group.block_size
+                                )
+                                or (
+                                    latest_state_boundary
+                                    == req_meta.pending_state_boundary
+                                    and latest_state_boundary > prompt_tokens
+                                )
+                            )
+                            if not can_dump_from_block_ids:
+                                continue
+                            if (
+                                gid >= len(block_ids)
+                                or state_idx < 0
+                                or state_idx >= len(block_ids[gid])
+                            ):
+                                continue
+                            vllm_block_id = block_ids[gid][state_idx]
+                            if vllm_block_id <= 0:
+                                continue
+                            key = self.group_manager.compute_mamba_align_state_hash(
+                                group,
+                                latest_state_boundary,
+                                req_meta.group_ucm_block_ids,
+                            )
+                            if key is None:
+                                continue
+                            dump_ucm_block_ids.append(key)
+                            dump_vllm_block_ids.append(vllm_block_id)
+                            dump_group_ids.append(gid)
+                            req_meta.last_dumped_state_boundary[gid] = (
+                                latest_state_boundary
+                            )
+                            req_meta.next_dump_block = max(
+                                req_meta.next_dump_block,
+                                latest_state_boundary // lcm_block_size,
+                            )
+                req_meta.pending_state_boundary = 0
+
+                if dump_ucm_block_ids:
+                    self._queue_final_dump_dispatch(
+                        request.request_id,
+                        HLARequestDispatchMeta(
+                            load_block_ids=([], []),
+                            dump_block_ids=(dump_ucm_block_ids, dump_vllm_block_ids),
+                            load_full_attn_count=0,
+                            dump_full_attn_count=dump_full_attn_count,
+                            load_group_ids=[],
+                            dump_group_ids=dump_group_ids,
+                        ),
+                    )
+                    return True, None
+
+        if already_async:
+            self._queue_final_dump_dispatch(request.request_id)
+            return True, None
         return False, None
 
     def shutdown(self) -> None:
         if self._pending_hla_loads:
             self._poll_pending_hla_loads(wait_all=True)
+        self._reap_dump_batches(wait_all=True)
         self._release_bound_async_load_event()
         if self.group_manager is not None:
             self.group_manager.shutdown()
@@ -4609,8 +5523,16 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         specs = layer_name_to_kv_cache_spec(self._kv_cache_config)
         num_hidden_layers = getattr(layout, "num_hidden_layers", 0)
         eagle_layers: set[str] = set()
-        for cache_group in self._kv_cache_config.kv_cache_groups:
-            if not getattr(cache_group, "is_eagle_group", False):
+        compilation = getattr(
+            getattr(self, "_vllm_config", None), "compilation_config", None
+        )
+        modules = getattr(compilation, "static_forward_context", None) or {}
+        draft_groups = set(
+            getattr(self._kv_cache_config, "dspark_draft_only_group_ids", ()) or ()
+        )
+        for gid, cache_group in enumerate(self._kv_cache_config.kv_cache_groups):
+            if gid in draft_groups:
+                eagle_layers.update(cache_group.layer_names)
                 continue
             draft_layers = {
                 name
@@ -4620,11 +5542,14 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                     or getattr(spec, "non_causal_multi_token_decode", False)
                     for spec in specs.get(name, [])
                 )
+                or getattr(modules.get(name), "is_draft_layer", False)
                 or _is_embedded_mtp_layer(layout, name, num_hidden_layers)
             }
             if draft_layers:
                 eagle_layers |= draft_layers
-            elif not num_hidden_layers:
+            elif not num_hidden_layers and getattr(
+                cache_group, "is_eagle_group", False
+            ):
                 # Old-style flag-only draft group: the layout carries no draft
                 # metadata, so the whole group moves, as it did before.
                 eagle_layers |= set(cache_group.layer_names)
@@ -4660,7 +5585,10 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             name
             for name in self.layer_order
             if any(
-                isinstance(spec, FullAttentionSpec)
+                (
+                    isinstance(spec, FullAttentionSpec)
+                    or getattr(spec, "is_full_attention", False)
+                )
                 and participates_in_prefix_caching(spec)
                 and not is_mamba_align_kv_cache_spec(spec)
                 and (
@@ -4799,46 +5727,84 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             ucmmetrics.update_stats({"load_bytes_total": self._load_bytes_total})
         self._load_bytes_recorded = True
 
-    def _submit_layer_dump(self, layer_name: str) -> None:
+    def _acquire_dump_event_handle(self) -> tuple[int, bool]:
+        shared = getattr(self, "_shared_dump_event_handle", None)
+        if shared is not None:
+            return shared, True
+        return self._get_event_handle(), False
+
+    def _track_dump_event_ref(self, event_handle: int, is_shared: bool) -> None:
+        if is_shared and event_handle:
+            event_refs = getattr(self, "_dump_event_refs", None)
+            if event_refs is None:
+                event_refs = self._dump_event_refs = {}
+            event_refs[event_handle] = event_refs.get(event_handle, 0) + 1
+
+    def _submit_layer_dump(
+        self,
+        layer_name: str,
+        *,
+        plan=None,
+        dumped_group_slots: Optional[set[tuple[int, int]]] = None,
+        dump_tasks: Optional[list[DumpBatchTask]] = None,
+    ) -> None:
         """Dump one layer's group-owned blocks into its pair's shard.
 
         Multiple layers of one group can share a pair (GLM's MLA layer and
         indexer layer of the same repeating unit) and would dump identical
         bytes; only the first submission per (group, pair) goes through.
         """
-        self._dumped_layers.add(layer_name)
+        scoped = plan is not None
+        if not scoped:
+            self._dumped_layers.add(layer_name)
+        group_slots = (
+            self._dumped_group_slots
+            if dumped_group_slots is None
+            else dumped_group_slots
+        )
         pair_key = (
             self.layer_to_group[layer_name],
             self.layer_to_slot[layer_name],
         )
-        if pair_key in self._dumped_group_slots:
+        if pair_key in group_slots:
             return
-        plan = self._ensure_dump_plan()
+        active_plan = self._ensure_dump_plan() if plan is None else plan
         (
             scoped_ucm_ids,
             scoped_vllm_ids,
             scoped_group_ids,
             dump_request_ids,
             block_ids_by_request,
-        ) = plan
+        ) = active_plan
         if not scoped_ucm_ids:
-            self._dumped_group_slots.add(pair_key)
+            group_slots.add(pair_key)
             return
         gid = self.layer_to_group[layer_name]
         selected = [i for i, group_id in enumerate(scoped_group_ids) if group_id == gid]
         if not selected:
-            self._dumped_group_slots.add(pair_key)
+            group_slots.add(pair_key)
             return
         layout = self.kv_cache_layout
         assert isinstance(layout, HybridLinearAttentionLayout)
         sel_vllm = [scoped_vllm_ids[i] for i in selected]
         sel_ucm = [scoped_ucm_ids[i] for i in selected]
         slot = self.layer_to_slot[layer_name]
+        target_tasks = self._dump_tasks if dump_tasks is None else dump_tasks
+        event_handle = 0
+        is_shared_event = False
         try:
-            if layer_name == getattr(layout, "ple_layer_name", None):
+            ple_stage = (
                 layout.pack_ple_blocks(sel_vllm)
+                if layer_name == getattr(layout, "ple_layer_name", None)
+                else None
+            )
             ptrs = layout.extract_layer_addrs(layer_name, sel_vllm)
-            event_handle = self._get_event_handle()
+            # pack_ple_blocks enqueues zero_()/copy_() on the compute stream
+            # after any pre-loop shared event, so record a fresh event for PLE.
+            if ple_stage is not None:
+                event_handle, is_shared_event = self._get_event_handle(), False
+            else:
+                event_handle, is_shared_event = self._acquire_dump_event_handle()
             task = self._rank_consistency.submit_dump(
                 self.store,
                 block_ids_by_request,
@@ -4847,25 +5813,44 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 ptrs,
                 event_handle,
             )
-            self._dump_tasks.append(
-                PendingDumpTask(
+            self._track_dump_event_ref(event_handle, is_shared_event)
+            target_tasks.append(
+                DumpBatchTask(
+                    store=self.store,
                     task=task,
-                    request_ids=set(dump_request_ids),
                     event_handle=event_handle,
+                    label=layer_name,
+                    key_count=len(sel_ucm),
+                    keepalive=(ple_stage,) if ple_stage is not None else (),
                 )
             )
             self._save_bytes_total += (
                 len(sel_ucm) * layout.layer_column_bytes[layer_name]
             )
-            self.is_save = True
-            self._dumped_group_slots.add(pair_key)
+            if not scoped:
+                self.is_save = True
+                step_dumped = getattr(self, "_step_dumped_req_ids", None)
+                if step_dumped is not None:
+                    step_dumped.update(dump_request_ids)
+                state_gids = getattr(self, "_state_group_ids", None)
+                if state_gids is None or gid in state_gids:
+                    self._step_dumped_state = True
+            group_slots.add(pair_key)
         except Exception as e:
+            if event_handle and not is_shared_event and self.device is not None:
+                self.device.destroy_event_handle(event_handle)
+            self._record_counter("connector_dump_submit_errors_total")
             logger.error(
                 f"submit layer dump task for {layer_name} failed. "
                 f"{type(e).__name__}: {e}"
             )
 
-    def _submit_unowned_slot_dumps(self) -> None:
+    def _submit_unowned_slot_dumps(
+        self,
+        *,
+        plan=None,
+        dump_tasks: Optional[list[DumpBatchTask]] = None,
+    ) -> None:
         """Null-fill shard indexes a group never writes.
 
         Posix archives a block only after every shard is marked done.
@@ -4873,8 +5858,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         same block id with a zero address matrix. Slot ``num_slots-1``
         stays on the commit task.
         """
-        plan = self._dump_plan
-        if plan is None or self._max_slot <= 0:
+        scoped = plan is not None
+        active_plan = self._dump_plan if plan is None else plan
+        if active_plan is None or self._max_slot <= 0:
             return
         (
             scoped_ucm_ids,
@@ -4882,7 +5868,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             scoped_group_ids,
             dump_request_ids,
             block_ids_by_request,
-        ) = plan
+        ) = active_plan
         if not scoped_ucm_ids:
             return
         layout = self.kv_cache_layout
@@ -4907,8 +5893,11 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         if not hole_ids:
             return
         addrs = np.zeros((len(hole_ids), layout.width), dtype=np.uint64)
+        target_tasks = self._dump_tasks if dump_tasks is None else dump_tasks
+        event_handle = 0
+        is_shared_event = False
         try:
-            event_handle = self._get_event_handle()
+            event_handle, is_shared_event = self._acquire_dump_event_handle()
             task = self._rank_consistency.submit_dump(
                 self.store,
                 block_ids_by_request,
@@ -4917,20 +5906,35 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 addrs,
                 event_handle,
             )
-            self._dump_tasks.append(
-                PendingDumpTask(
+            self._track_dump_event_ref(event_handle, is_shared_event)
+            target_tasks.append(
+                DumpBatchTask(
+                    store=self.store,
                     task=task,
-                    request_ids=set(dump_request_ids),
                     event_handle=event_handle,
+                    label="HLA_UNOWNED",
+                    key_count=len(hole_ids),
                 )
             )
-            self.is_save = True
+            if not scoped:
+                self.is_save = True
+                step_dumped = getattr(self, "_step_dumped_req_ids", None)
+                if step_dumped is not None:
+                    step_dumped.update(dump_request_ids)
         except Exception as e:
+            if event_handle and not is_shared_event and self.device is not None:
+                self.device.destroy_event_handle(event_handle)
+            self._record_counter("connector_dump_submit_errors_total")
             logger.error(
                 f"submit unowned slot dump task failed. {type(e).__name__}: {e}"
             )
 
-    def _submit_commit_dump(self) -> None:
+    def _submit_commit_dump(
+        self,
+        *,
+        plan=None,
+        dump_tasks: Optional[list[DumpBatchTask]] = None,
+    ) -> None:
         """One ordered write of the max-pair shard for every dumped block.
 
         Blocks whose group owns a max-pair layer get that layer's real
@@ -4938,8 +5942,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         null rows. PLE's middle shards are padded first, so this shard is
         the last MarkDone the block needs.
         """
-        plan = self._dump_plan
-        if plan is None:
+        scoped = plan is not None
+        active_plan = self._dump_plan if plan is None else plan
+        if active_plan is None:
             return
         (
             scoped_ucm_ids,
@@ -4947,7 +5952,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             scoped_group_ids,
             dump_request_ids,
             block_ids_by_request,
-        ) = plan
+        ) = active_plan
         if not scoped_ucm_ids:
             return
         layout = self.kv_cache_layout
@@ -4963,8 +5968,11 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             sel_vllm = [scoped_vllm_ids[i] for i in selected]
             addrs[selected] = layout.extract_layer_addrs(commit_layer, sel_vllm)
             save_bytes += len(selected) * layout.layer_column_bytes[commit_layer]
+        target_tasks = self._dump_tasks if dump_tasks is None else dump_tasks
+        event_handle = 0
+        is_shared_event = False
         try:
-            event_handle = self._get_event_handle()
+            event_handle, is_shared_event = self._acquire_dump_event_handle()
             task = self._rank_consistency.submit_dump(
                 self.store,
                 block_ids_by_request,
@@ -4973,28 +5981,27 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 np.ascontiguousarray(addrs),
                 event_handle,
             )
-            self._dump_tasks.append(
-                PendingDumpTask(
+            self._track_dump_event_ref(event_handle, is_shared_event)
+            target_tasks.append(
+                DumpBatchTask(
+                    store=self.store,
                     task=task,
-                    request_ids=set(dump_request_ids),
                     event_handle=event_handle,
+                    label="HLA_COMMIT",
+                    key_count=len(scoped_ucm_ids),
                 )
             )
             self._save_bytes_total += save_bytes
-            self.is_save = True
+            if not scoped:
+                self.is_save = True
+                step_dumped = getattr(self, "_step_dumped_req_ids", None)
+                if step_dumped is not None:
+                    step_dumped.update(dump_request_ids)
         except Exception as e:
+            if event_handle and not is_shared_event and self.device is not None:
+                self.device.destroy_event_handle(event_handle)
+            self._record_counter("connector_dump_submit_errors_total")
             logger.error(f"submit commit dump task failed. {type(e).__name__}: {e}")
-
-    def _wait_dump_tasks(self) -> None:
-        """Wait and consume every pending dump task (each task waits once)."""
-        while self._dump_tasks:
-            pending_dump_task = self._dump_tasks.pop(0)
-            try:
-                self._rank_consistency.wait_dump(pending_dump_task.task)
-            except Exception as e:
-                logger.error_limit(
-                    f"wait for dump kv cache failed. {type(e).__name__}: {e}"
-                )
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         metadata = self._get_connector_metadata()
@@ -5105,64 +6112,247 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         attn_metadata: "AttentionMetadata",
         **kwargs,
     ) -> None:
-        if not self._connector_metadata or layer_name in self._dumped_layers:
+        metadata = self._connector_metadata
+        if (
+            not metadata
+            or (hasattr(metadata, "request_meta") and not metadata.request_meta)
+            or layer_name in self._dumped_layers
+        ):
             return
         window_id = getattr(self, "_checkpoint_to_window", {}).get(layer_name)
         if window_id is None:
             return
-        for name in self.checkpoint_windows[window_id]:
-            if name in self._dumped_layers or name in self._deferred_dump_layers:
-                continue
-            self._submit_layer_dump(name)
+        pending_layers = [
+            name
+            for name in self.checkpoint_windows[window_id]
+            if name not in self._dumped_layers
+            and name not in self._deferred_dump_layers
+        ]
+        if not pending_layers:
+            return
+        use_shared_event = (
+            len(pending_layers) > 1 and getattr(self, "device", None) is not None
+        )
+        shared_event = self._get_event_handle() if use_shared_event else 0
+        if use_shared_event:
+            self._shared_dump_event_handle = shared_event
+        try:
+            for name in pending_layers:
+                self._submit_layer_dump(name)
+        finally:
+            if use_shared_event:
+                self._shared_dump_event_handle = None
+                if shared_event and not getattr(self, "_dump_event_refs", {}).get(
+                    shared_event
+                ):
+                    self.device.destroy_event_handle(shared_event)
+
+    def _flush_finished_req_dumps(
+        self,
+        metadata: "UCMConnectorMetadata",
+        target_req_ids: set[str],
+    ) -> None:
+        """Flush undumped layers only for already-finished requests.
+
+        Leaves ``_wait_for_save_called``, ``_dumped_layers``,
+        ``_dumped_group_slots``, and ``_dump_tasks`` unchanged so active
+        requests still dump after ``speculator.propose()`` and already
+        submitted target-forward tasks finish before releasing HBM blocks.
+        """
+        flushed = getattr(self, "_flushed_final_dump_req_ids", None)
+        if flushed is None:
+            flushed = self._flushed_final_dump_req_ids = set()
+        flushed.update(target_req_ids)
+        self._async_dump_req_ids.update(target_req_ids)
+        self._dump_plan = None
+        has_remaining_dumps = any(
+            req_id not in flushed and len(req.dump_block_ids[0]) > 0
+            for req_id, req in metadata.request_meta.items()
+        )
+        has_remaining_work = has_remaining_dumps or bool(self._dump_tasks)
+        raw_batch_id = (
+            None
+            if getattr(self, "_reported_dump_batch_id", False)
+            else getattr(metadata, "dump_batch_id", None)
+        )
+        if raw_batch_id is not None and not has_remaining_work:
+            self._reported_dump_batch_id = True
+        flush_plan = self._ensure_dump_plan(target_req_ids=target_req_ids)
+        flush_tasks: list[DumpBatchTask] = []
+        bytes_before = getattr(self, "_save_bytes_total", 0)
+        if flush_plan[0]:
+            use_shared_event = getattr(self, "device", None) is not None
+            shared_event = self._get_event_handle() if use_shared_event else 0
+            if use_shared_event:
+                self._shared_dump_event_handle = shared_event
+            flush_group_slots = set(self._dumped_group_slots)
+            try:
+                for layer_name in self.layer_order:
+                    if (
+                        layer_name in self._dumped_layers
+                        or layer_name in self._deferred_dump_layers
+                    ):
+                        continue
+                    self._submit_layer_dump(
+                        layer_name,
+                        plan=flush_plan,
+                        dumped_group_slots=flush_group_slots,
+                        dump_tasks=flush_tasks,
+                    )
+                self._submit_unowned_slot_dumps(plan=flush_plan, dump_tasks=flush_tasks)
+                self._submit_commit_dump(plan=flush_plan, dump_tasks=flush_tasks)
+            finally:
+                if use_shared_event:
+                    self._shared_dump_event_handle = None
+                    if shared_event and not getattr(self, "_dump_event_refs", {}).get(
+                        shared_event
+                    ):
+                        self.device.destroy_event_handle(shared_event)
+        flush_bytes = getattr(self, "_save_bytes_total", 0) - bytes_before
+        if flush_bytes > 0:
+            ucmmetrics.update_stats({"save_bytes_total": flush_bytes})
+            self._save_bytes_total = bytes_before
+        self._register_dump_batch(
+            tuple(flush_plan[3]),
+            flush_tasks,
+            raw_batch_id,
+            has_unpinned_recyclable_blocks=False,
+            defer_batch_completion=has_remaining_work,
+        )
 
     def wait_for_save(self) -> None:
-        """Layerwise dump: catch up undumped layers, then the max-pair commit."""
-        if self.need_load:
+        """Layerwise dump: catch up undumped layers, submit commit, register batch."""
+        self._wait_for_save_called = True
+        self._reap_dump_batches()
+        self._dump_batches_reaped_this_step = True
+        if getattr(self, "need_load", False):
             self._drain_unwaited_loads()
-        if self._connector_metadata:
-            self._ensure_dump_plan()
-            # Dump every layer not yet dumped (hooks that never fired,
-            # e.g. full-graph decode steps).
-            for layer_name in self.layer_order:
-                if layer_name in self._dumped_layers:
-                    continue
-                if layer_name in self._deferred_dump_layers:
-                    self._dumped_layers.add(layer_name)
-                    continue
-                self._submit_layer_dump(layer_name)
+        metadata = self._connector_metadata
+        has_request_meta = (
+            bool(metadata.request_meta)
+            if hasattr(metadata, "request_meta")
+            else bool(metadata)
+        )
+        effective_batch_id = (
+            None
+            if getattr(self, "_reported_dump_batch_id", False)
+            else getattr(metadata, "dump_batch_id", None)
+        )
+        has_dump_batch = effective_batch_id is not None
+        if not metadata or (
+            not has_request_meta
+            and not has_dump_batch
+            and self._dump_plan is None
+            and not self._dump_tasks
+        ):
+            if hasattr(self, "_record_load_bytes"):
+                self._record_load_bytes()
+            if (
+                getattr(self, "is_save", False)
+                and getattr(self, "_save_bytes_total", 0) > 0
+            ):
+                ucmmetrics.update_stats({"save_bytes_total": self._save_bytes_total})
+                self._save_bytes_total = 0
+            if getattr(self, "_dump_tasks", None):
+                self._dump_tasks.clear()
+            step_dumped = getattr(self, "_step_dumped_req_ids", None)
+            if step_dumped is not None:
+                step_dumped.clear()
+            self._step_dumped_state = False
+            self._dump_plan = None
+            if getattr(self, "_dumped_layers", None):
+                self._dumped_layers.clear()
+            if getattr(self, "_dumped_group_slots", None):
+                self._dumped_group_slots.clear()
+            if getattr(self, "_submitted_group_slots", None):
+                self._submitted_group_slots.clear()
+            if getattr(self, "_waited_group_slots", None):
+                self._waited_group_slots.clear()
+            self.is_save = False
+            return
+        has_dump_work = False
+        if has_request_meta or self._dump_plan is not None:
+            plan = self._ensure_dump_plan()
+            has_dump_work = plan is None or bool(plan[0])
+        if has_dump_work:
+            use_shared_event = getattr(self, "device", None) is not None
+            shared_event = self._get_event_handle() if use_shared_event else 0
+            if use_shared_event:
+                self._shared_dump_event_handle = shared_event
+            try:
+                # Dump every layer not yet dumped (hooks that never fired,
+                # e.g. full-graph decode steps).
+                for layer_name in self.layer_order:
+                    if layer_name in self._dumped_layers:
+                        continue
+                    if layer_name in self._deferred_dump_layers:
+                        self._dumped_layers.add(layer_name)
+                        continue
+                    self._submit_layer_dump(layer_name)
+                if self._dump_plan is not None and self._dump_plan[0]:
+                    self._submit_unowned_slot_dumps()
+                    self._submit_commit_dump()
+            finally:
+                if use_shared_event:
+                    self._shared_dump_event_handle = None
+                    if shared_event and not getattr(self, "_dump_event_refs", {}).get(
+                        shared_event
+                    ):
+                        self.device.destroy_event_handle(shared_event)
 
-        if self._dump_plan is not None:
-            self._submit_unowned_slot_dumps()
-            self._submit_commit_dump()
-        self._wait_dump_tasks()
+        if hasattr(metadata, "request_meta"):
+            flushed = getattr(self, "_flushed_final_dump_req_ids", ())
+            self._async_dump_req_ids.update(
+                request_id
+                for request_id, request in metadata.request_meta.items()
+                if request_id not in flushed and len(request.dump_block_ids[0]) > 0
+            )
+        step_dumped = getattr(self, "_step_dumped_req_ids", None)
+        if step_dumped:
+            dump_request_ids = tuple(step_dumped)
+        elif self._dump_tasks and self._dump_plan is not None:
+            dump_request_ids = tuple(self._dump_plan[3])
+        else:
+            dump_request_ids = ()
+        state_gids = getattr(self, "_state_group_ids", None)
+        scoped_group_ids = self._dump_plan[2] if self._dump_plan is not None else ()
+        has_state_dumps = getattr(self, "_step_dumped_state", False) or (
+            any(gid in state_gids for gid in scoped_group_ids)
+            if state_gids is not None
+            else True
+        )
+        if effective_batch_id is not None:
+            self._reported_dump_batch_id = True
+        if self._dump_tasks and effective_batch_id is None and not has_state_dumps:
+            self._register_dump_batch(
+                dump_request_ids,
+                list(self._dump_tasks),
+                effective_batch_id,
+                has_unpinned_recyclable_blocks=False,
+            )
+        else:
+            self._register_dump_batch(
+                dump_request_ids, list(self._dump_tasks), effective_batch_id
+            )
 
         self._record_load_bytes()
-        if not self.is_save:
-            self._dump_tasks.clear()
-            self._dump_plan = None
-            self._dumped_layers.clear()
-            self._dumped_group_slots.clear()
-            self._submitted_group_slots.clear()
-            self._waited_group_slots.clear()
-            return
-
-        dump_request_ids = self._dump_plan[3] if self._dump_plan is not None else set()
-        self._rank_consistency.finish_dump(dump_request_ids)
-        if self._save_bytes_total > 0:
+        if self.is_save and self._save_bytes_total > 0:
             ucmmetrics.update_stats({"save_bytes_total": self._save_bytes_total})
             self._save_bytes_total = 0
+
         # Clear the per-step dedup sets here (mirroring direct mode): with
         # the post-forward load order, start_load_kv no longer clears them
         # between steps.
         self._dump_tasks.clear()
+        if step_dumped is not None:
+            step_dumped.clear()
+        self._step_dumped_state = False
         self._dump_plan = None
         self._dumped_layers.clear()
         self._dumped_group_slots.clear()
         self._submitted_group_slots.clear()
         self._waited_group_slots.clear()
         self.is_save = False
-        if self.enable_event_sync:
-            self.device.destroy_event_handles()
 
 
 class UCMHLALiteConnector(UCMLiteConnector, SupportsHMA):

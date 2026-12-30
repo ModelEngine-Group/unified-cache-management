@@ -34,6 +34,7 @@
 #include <vector>
 #include "key_resolver.h"
 #include "kv_client.h"
+#include "kv_offset_map.h"
 #include "kv_types.h"
 #include "spsc_ring_queue.h"
 #include "task/task_manager.h"
@@ -79,28 +80,35 @@ public:
     Status Shutdown() override;
 
     // Submits query operations to routed transports.
-    Status QueryAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                      const IoOptions& options = {}) override;
+    Status QueryAsync(std::string kvns, const std::vector<CacheKey>& keys, TaskId& taskId,
+                      const IoContext& context = {},
+                      QueryMode queryMode = QueryMode::PREFIX) override;
     // Submits load operations to routed transports.
-    Status LoadAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                     const IoOptions& options = {}) override;
+    Status LoadAsync(std::string kvns, const std::vector<KVBuffer>& entries, TaskId& taskId,
+                     const IoContext& context = {}) override;
+    // Submits consistent load operations to routed transports. Not implemented yet.
+    Status LoadAsyncWithConsistence(std::string kvns, const std::vector<KVBuffer>& entries,
+                                    TaskId& taskId, const IoContext& context = {}) override;
     // Submits store operations to routed transports.
-    Status StoreAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                      const IoOptions& options = {}) override;
+    Status StoreAsync(std::string kvns, const std::vector<KVBuffer>& entries, TaskId& taskId,
+                      const IoContext& context = {}) override;
     // Submits delete operations to routed transports.
-    Status DeleteAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                       const IoOptions& options = {}) override;
+    Status DeleteAsync(std::string kvns, const std::vector<CacheKey>& keys, TaskId& taskId,
+                       const IoContext& context = {}) override;
 
     // Checks an aggregate task.
     bool Check(TaskId taskId) override;
     // Waits for an aggregate task.
     Status Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult& result) override;
+    // Retrieves results for completed aggregate tasks.
+    Status GetFinished(const std::vector<TaskId>& taskIds,
+                       std::vector<TaskResult>& results) override;
 
     // Registers regions and remembers successful resources for future views.
     Status RegisterRegions(const std::vector<MemoryRegion>& regions,
                            std::vector<RegisteredMemory>& registeredRegions) override;
     // Unregisters regions and forgets successful resources.
-    Status UnregisterRegions(const std::vector<MRHandle>& handles) override;
+    Status UnregisterRegions(const std::vector<RegisteredMemory>& registeredRegions) override;
 
 private:
     struct ProviderMemoryState {
@@ -109,11 +117,12 @@ private:
     };
 
     // Creates and queues one entry-based client task.
-    Status SubmitAsync(AsuOpType opType, const std::vector<KVBuffer>& entries, TaskId& taskId,
-                       const IoOptions& options);
+    Status SubmitAsync(AsuOpType opType, const std::string& kvns,
+                       const std::vector<KVBuffer>& entries, TaskId& taskId,
+                       const IoContext& context);
     // Creates and queues one key-based client task.
-    Status SubmitAsync(AsuOpType opType, const std::vector<CacheKey>& keys, TaskId& taskId,
-                       const IoOptions& options);
+    Status SubmitAsync(AsuOpType opType, const std::string& kvns, const std::vector<CacheKey>& keys,
+                       TaskId& taskId, const IoContext& context);
 
     // Runs queued tasks until shutdown and the queue are both complete.
     void WorkerLoop();
@@ -180,6 +189,8 @@ private:
     // Last accepted initialization config.
     KvClientConfig config_;
     std::unordered_map<std::uint32_t, std::size_t> valueSizesByGnsid_;
+    NamespaceRemapper namespaceRemapper_;
+    std::unordered_map<std::uint32_t, NamespaceOffsetMap> offsetMaps_;
     // Source for dynamic global views; may be backed by viewServiceAddrs.
     std::shared_ptr<ViewServer> viewServer_;
     // Transport configs indexed by ASU id for snapshot construction.

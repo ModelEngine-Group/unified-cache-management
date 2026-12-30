@@ -232,6 +232,9 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     transportConfig.providerType = config.transProviderType;
 
     if (!config.localIp.empty()) { transportConfig.attrs["localIp"] = config.localIp; }
+    if (!config.namespaceValueSizes.empty()) {
+        transportConfig.attrs["namespace_value_sizes"] = config.namespaceValueSizes;
+    }
     transportConfig.attrs["sc"] = config.sc ? "true" : "false";
 
     if (config.transProviderType == kv::TransProviderType::AICPU) {
@@ -404,12 +407,12 @@ private:
             LogAsuStatus("prefix query", status);
             return ConvertStatus(status);
         }
-        if (queryResult.prefixHitKeys > keys.size()) {
+        if (queryResult.matchedKeyCount > keys.size()) {
             return Status::Error("ASU prefix hit keys out of range");
         }
 
-        if (queryResult.prefixHitKeys == 0) { return static_cast<ssize_t>(-1); }
-        return static_cast<ssize_t>(queryResult.prefixHitKeys - 1);
+        if (queryResult.matchedKeyCount == 0) { return static_cast<ssize_t>(-1); }
+        return static_cast<ssize_t>(queryResult.matchedKeyCount - 1);
     }
 
     Expected<ssize_t> QueryReverse(const Detail::BlockId* blocks, size_t num)
@@ -585,9 +588,9 @@ private:
                                                "prerequisite event synchronization failed");
             };
         }
-        const kv::IoOptions options{kvns_, std::move(prerequisite)};
-        auto status = store ? client_->StoreAsync(entries.Value(), taskId, options)
-                            : client_->LoadAsync(entries.Value(), taskId, options);
+        const kv::IoContext context{std::move(prerequisite)};
+        auto status = store ? client_->StoreAsync(kvns_, entries.Value(), taskId, context)
+                            : client_->LoadAsync(kvns_, entries.Value(), taskId, context);
         if (!status.ok()) {
             LogAsuStatus("submit task", status);
             return ConvertStatus(status);
@@ -610,6 +613,7 @@ private:
         inConfig.Get("asu_config_path", config.configPath);
         inConfig.Get("asu_client_id", config.clientId);
         inConfig.Get("unique_id", config.uniqueId);
+        inConfig.Get("namespace_value_sizes", config.namespaceValueSizes);
         inConfig.Get("asu_view_service_addrs", config.viewServiceAddrs);
         inConfig.GetNumbers("asu_ids", config.asuIds);
         inConfig.Get("asu_ips", config.asuIps);
@@ -927,7 +931,7 @@ private:
     AsuStatus Query(const std::vector<kv::CacheKey>& keys, kv::QueryResult& result) const
     {
         kv::TaskId taskId = kv::kInvalidTaskId;
-        auto status = client_->QueryAsync(keys, taskId, kv::IoOptions{kvns_, {}});
+        auto status = client_->QueryAsync(kvns_, keys, taskId);
         if (!status.ok()) { return status; }
 
         kv::TaskResult taskResult;

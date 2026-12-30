@@ -64,10 +64,23 @@
   }
 
   function selectableProduct(artifact) {
-    return ["vllm", "vllm-ascend", "sglang"].includes(artifact.product) &&
-      ![artifact.accelerator.variant, artifact.accelerator.soc_version].some(function (value) {
-        return /(^|[-_.])a5($|[-_.])/i.test(String(value));
-      });
+    if (!["vllm", "vllm-ascend", "sglang"].includes(artifact.product)) return false;
+    if (artifact.product === "vllm-ascend") return true;
+    return ![artifact.accelerator.variant, artifact.accelerator.soc_version].some(function (value) {
+      return /(^|[-_.])a5($|[-_.])/i.test(String(value));
+    });
+  }
+
+  function sourcePlatform(combination, engine) {
+    if (combination) {
+      if (combination.runtime.indexOf("cann-") === 0) {
+        if (combination.variant === "a5") return "ascend-a5";
+        if (combination.variant === "a3") return "ascend-a3";
+        return "ascend";
+      }
+      return "cuda";
+    }
+    return engine === "vllm-ascend" ? "ascend" : "cuda";
   }
 
   function wheelInstallCommand(wheel, manifest) {
@@ -198,7 +211,9 @@
       wheel: combination ? combination.wheel : null,
       imageReference: combination ? combination.imageReference : null,
       standardImageReference: combination ? combination.standardImageReference : null,
+      standardImage: !!(combination && combination.standardImageReference),
       standard: !!(combination && combination.standardImageReference && combination.wheel),
+      sourcePlatform: sourcePlatform(combination, state.engine),
       toolkit: !!(combination && model.manifest.toolkit),
       pipCommand: combination ? wheelInstallCommand(combination.wheel, model.manifest) : null,
     };
@@ -249,24 +264,25 @@
     if (!row.visible) wrapper.hidden = true;
     wrapper.appendChild(element("div", "ucm-selector__label", messages[name]));
     var options = element("div", "ucm-selector__options");
-    options.setAttribute("role", "radiogroup");
+    options.setAttribute("role", row.multiple ? "group" : "radiogroup");
     options.setAttribute("aria-label", messages[name]);
     row.options.forEach(function (option) {
       var labelText = option.label;
       var optionLabel = element("label", "ucm-selector__option");
       var input = element("input", "ucm-selector__input");
-      input.type = "radio";
+      input.type = row.multiple ? "checkbox" : "radio";
       input.name = "ucm-selector-" + name;
       input.value = option.value;
       input.dataset.selectorOption = option.value;
       input.setAttribute("aria-label", labelText);
-      input.checked = option.value === selected;
+      input.checked = row.multiple ? selected.includes(option.value) : option.value === selected;
       input.disabled = option.disabled;
-      optionLabel.title = labelText;
+      optionLabel.title = option.title || labelText;
       if (input.checked) optionLabel.classList.add("ucm-selector__option--selected");
       if (input.disabled) optionLabel.classList.add("ucm-selector__option--disabled");
       input.addEventListener("change", function () {
-        if (input.checked) onSelect(name, option.value);
+        if (row.multiple) onSelect(name, option.value, input.checked);
+        else if (input.checked) onSelect(name, option.value);
       });
       optionLabel.appendChild(input);
       var optionText = element("span", "ucm-selector__option-text", labelText);
@@ -348,10 +364,12 @@
     TEXT: TEXT,
     ROW_ORDER: ROW_ORDER.slice(),
     architectureLabel: architectureLabel,
+    sourcePlatform: sourcePlatform,
     toolkitInstallCommands: toolkitInstallCommands,
     chartDownloadCommand: chartDownloadCommand,
     buildSelectorModel: buildSelectorModel,
     deriveSelection: deriveSelection,
+    renderRow: renderRow,
     renderSelector: renderSelector,
     commandBlock: commandBlock,
     initialize: initialize,

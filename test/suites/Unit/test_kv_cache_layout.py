@@ -883,7 +883,7 @@ class KVCacheLayoutTest(unittest.TestCase):
         )
 
     def test_minimax_m3_1_cuda_layout_handles_four_dimensional_index_cache(self):
-        # M3.1: every layer is sparse and the Indexer keeps a head axis,
+        # MiniMax-M3.1-Flash: every layer is sparse and the Indexer keeps a head axis,
         # e.g. [num_blocks, 1, 128, 128].
         next_ptr = 0x100000
         kvcaches = {}

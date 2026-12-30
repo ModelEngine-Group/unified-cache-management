@@ -56,6 +56,7 @@ KVClient 通过 Provider 适配不同的通信后端。`FAKE` 使用本地文件
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 client.client_id=local-demo
 wait_timeout_ms=5000
+client.namespace_value_sizes=kv_test:4096
 client.hash_table.type=RING_HASH
 client.asu_shared_provider=0
 transport.asu_ids=1
@@ -147,7 +148,7 @@ kv-test retrieve --count 1 --check
 | 查询缓存块 | `QueryAsync()` |
 | 保存或加载缓存块 | `StoreAsync()` / `LoadAsync()` |
 | 删除缓存块 | `DeleteAsync()` |
-| 检查完成状态、获取任务结果 | `Check()` / `Wait()` |
+| 检查完成状态、获取任务结果 | `Check()` / `Wait()` / `GetFinished()` |
 | 注册或注销数据缓冲区 | `RegisterRegions()` / `UnregisterRegions()` |
 
 ### 查询示例
@@ -168,15 +169,13 @@ int main(int argc, char** argv)
     status = client->Init(config);
     if (!status.ok()) { std::cerr << status.message << '\n'; return 1; }
 
-    kv::IoOptions options;
-    options.kvns = "demo";
     kv::TaskId taskId = kv::kInvalidTaskId;
-    status = client->QueryAsync({kv::CacheKey::FromString("block-1")}, taskId, options);
+    status = client->QueryAsync("demo", {kv::CacheKey::FromString("block-1")}, taskId);
     if (status.ok()) {
         kv::TaskResult result;
         status = client->Wait(taskId, 5000, result);
         if (status.ok() && result.queryResult) {
-            std::cout << "prefix hits: " << result.queryResult->prefixHitKeys << '\n';
+            std::cout << "prefix hits: " << result.queryResult->matchedKeyCount << '\n';
         }
     }
     if (!status.ok()) { std::cerr << status.message << '\n'; }
@@ -205,16 +204,14 @@ entry.buffer.region = registered.front().region;
 entry.buffer.handle = registered.front().handle;
 entry.offset = 0;
 
-kv::IoOptions options;
-options.kvns = "demo";
 kv::TaskId taskId = kv::kInvalidTaskId;
-status = client->StoreAsync({entry}, taskId, options);
+status = client->StoreAsync("demo", {entry}, taskId);
 if (status.ok()) {
     kv::TaskResult result;
     status = client->Wait(taskId, 5000, result);
     // PARTIAL_FAILED 时按原输入下标检查 result.entryStatus。
 }
-auto cleanupStatus = client->UnregisterRegions({registered.front().handle});
+auto cleanupStatus = client->UnregisterRegions(registered);
 return status.ok() ? cleanupStatus : status;
 ```
 
@@ -222,14 +219,15 @@ return status.ok() ? cleanupStatus : status;
 
 ### 任务状态与结果处理
 
-一次批量操作对应一个 TaskId。`Wait()` 返回总体状态，`TaskResult.entryStatus[i]` 对应原输入的第 `i` 项。Query 的 `queryResult.exists[i]` 对应第 `i` 个 key，`prefixHitKeys` 表示从第一项开始的连续命中数。先检查操作状态，再解释命中信息；查询命中后，还需等待 Load 完成才能使用数据。
+一次批量操作对应一个 TaskId。`Wait()` 返回总体状态，`TaskResult.entryStatus[i]` 对应原输入的第 `i` 项。Query 的 `queryResult.exists[i]` 对应第 `i` 个 key，`matchedKeyCount` 表示从第一项开始的连续命中数。先检查操作状态，再解释命中信息；查询命中后，还需等待 Load 完成才能使用数据。
 
 `QueryResult.valueSizes[i]` 可选地按输入顺序提供配置的逻辑字节数。通过 `client.namespace_value_sizes`（或 `KvClientConfig::namespaceValueSizes`）配置解析后的完整 namespace，例如 `demo:4096,tenant_group0_pp0:8192`；namespace 名求哈希生成 GNSID，再匹配解析后的 key。未配置任何长度时，该向量为空；配置后，未匹配的 namespace 对应 0。只在成功命中时读取长度。这是本地配置元数据，不是服务端查询出的实际长度，也不约束 Store/Load 长度或 offset。
 
 | 接口或资源 | 约定 |
 | --- | --- |
 | `*Async()` | 成功只代表提交成功；失败后不使用输出 TaskId |
-| `Check()` | 任务存在且未完成时返回 false；任务已完成或 TaskId 不存在时返回 true。操作结果需通过 `Wait()` 获取 |
+| `Check()` | 任务存在且未完成时返回 false。任务已完成或 TaskId 不存在时返回 true。此调用不消费任务 |
+| `GetFinished(taskIds, results)` | 按输入顺序非阻塞检查，`results[i].status` 对应 `taskIds[i]`。已完成的任务返回实际结果并移除，未完成的返回 `IN_PROGRESS` 并保留，未知或已消费的 ID 返回 `TASK_NOT_FOUND`。函数返回值仅表示批量检查是否成功 |
 | `Wait()` | `timeoutMs=0` 使用默认超时；返回后移除任务记录，无论结果如何都不能再次等待同一 TaskId |
 
 ### 内存管理与并发约束
@@ -238,22 +236,24 @@ return status.ok() ? cleanupStatus : status;
 
 1. 分配缓冲区并调用 `RegisterRegions()`。
 2. 使用返回的注册句柄提交 Store 或 Load。
-3. 调用 `Wait()` 获取结果，读取加载的数据前确认加载成功。
-4. 所有引用任务完成或已超时返回后，调用 `UnregisterRegions()`，再释放内存。
+3. 调用 `Wait()` 或 `GetFinished()` 获取结果，读取加载的数据前确认加载成功。
+4. 所有引用任务完成或已超时返回后，将注册时返回的 `std::vector<kv::RegisteredMemory>` 传给 `UnregisterRegions()`，注销成功后再释放内存。
 
 | 接口或资源 | 约束 |
 | --- | --- |
 | `KVBuffer.offset` | ASU value 内的远端偏移，不是本地 region 内偏移 |
 | `KVBuffer.mrKey` | 客户端根据注册句柄填充，调用方不应手动设置 |
 | 内存范围 | 每项数据的地址范围必须完整位于对应注册区域内；注册句柄不能跨客户端使用 |
-| 对齐 | 设备数据地址、长度和 offset 按协议保持 512 字节对齐，长度非零且实际分配容量足够 |
+| 对齐 | 只有发送给 ASU 的远端偏移（`KVBuffer.offset`，启用模型偏移映射时以映射后的值为准）必须按 512 字节对齐。本地缓冲区地址（`buffer.region.addr`）和传输长度（`buffer.region.size`）无需按 512 字节对齐。传输长度必须非零且不能超过缓冲区的实际容量。 |
 | 注销 | `UnregisterRegions()` 不等待其他在途任务，调用前需确认所有引用任务已结束 |
 
 **超时返回后的缓冲区可以回收或复用。** Client/Server 协议保证底层不再对该任务内存进行远端读写，无需额外轮询，也无需保留到客户端关闭。如果同一内存区域还被其他任务引用，仍须等待那些任务结束后才能注销。
 
-多个业务线程可以向同一客户端提交请求，同一个 TaskId 只由一个线程调用 `Wait()`。由统一的生命周期管理者负责初始化、内存注册和关闭，避免在任务仍引用缓冲区时注销内存。
+多个业务线程可以向同一客户端提交请求。**同一个 TaskId 只能由一个线程调用 `Wait()` 或 `GetFinished()`。** 不同线程传给 `GetFinished()` 的任务列表不能包含相同的 TaskId。`GetFinished()` 返回的某项状态为 `IN_PROGRESS` 时，同一线程可以继续轮询该任务，也可以改用 `Wait()` 等待结果。任务结果只能取一次。
 
-设备计算尚未完成时，通过 `IoOptions.prerequisite` 设置发送前的同步回调，确保待保存的数据已经就绪。回调在客户端工作线程执行，长时间阻塞会使后续任务等待；回调引用的事件和其他资源必须保持有效。回调返回错误时不发送 IO，抛出异常时任务返回 `INTERNAL_ERROR`。
+由统一的生命周期管理者负责初始化、内存注册和关闭，避免在任务仍引用缓冲区时注销内存。
+
+设备计算尚未完成时，通过 `IoContext.prerequisite` 设置发送前的同步回调，确保待保存的数据已经就绪。回调在客户端工作线程执行，长时间阻塞会使后续任务等待；回调引用的事件和其他资源必须保持有效。回调返回错误时不发送 IO，抛出异常时任务返回 `INTERNAL_ERROR`。
 
 关闭时先停止提交新请求，等待并取得需要保留的任务结果，再调用 `Shutdown()`。不要将客户端关闭代替正常的结果获取流程。
 
@@ -272,7 +272,7 @@ return status.ok() ? cleanupStatus : status;
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `client.client_id` | 空 | 客户端标识 |
-| `client.namespace_value_sizes` | 空 | 逗号分隔的 `解析后namespace:正整数字节数`；重复名称或无效长度报错，提供可选 Query 长度元数据 |
+| `client.namespace_value_sizes` | 空 | 逗号分隔的 `解析后namespace:正整数字节数`；重复名称或无效长度报错，提供可选 Query 长度元数据。文件模式 FAKE 使用该配置判断写入是否完整。 |
 | `client.max_inflight_tasks` | 1024 | Client 提交队列容量 |
 | `wait_timeout_ms` | 100 ms | 默认任务等待和传输超时；关闭时等待剩余任务也使用此值 |
 | `client.use_batch_io_for_single_key` | true | 单条 Load/Store 仍走 batch 协议 |
@@ -315,7 +315,7 @@ asu_info.2=protocol=TCP,local.comm_id=10.0.0.12,port=19001
 | `transport.delete_io_num` / `transport.query_io_num` | 254 / 256 | Delete / Query 子批次上限 |
 | `transport.send_buffer_slot_size` / `transport.send_buffer_slot_num` | 4160 B / 128 | send slot 可用容量与数量 |
 | `transport.flag_buffer_slot_size` / `transport.flag_buffer_slot_num` | 71 B / 4096 | flag slot 可用容量与数量 |
-| `transport.kv_ns_id` | 0 | 二进制 key 的 namespace ID 来源；字符串 key 由解析规则生成 ID |
+| `transport.kv_ns_id` | 0 | KV 命名空间 ID，与服务端配置保持一致 |
 
 缓冲池用于发送请求和接收完成结果，与应用注册的数据缓冲区不同。首次接入可保留默认值；调整批量大小时，应同时检查服务端限制及日志中的 `effective batch limits`。
 
@@ -327,8 +327,8 @@ asu_info.2=protocol=TCP,local.comm_id=10.0.0.12,port=19001
 
 | key 类型 | 处理方式 |
 | --- | --- |
-| `CacheKey::FromString()` | 根据 `inference.engine` 解析字符串，以 `IoOptions.kvns` 为基础确定 namespace，并生成 key 和 namespace ID |
-| `CacheKey::FromBytes()` | 直接使用 8 字节 key，采用首个节点配置中的 `transport.kv_ns_id`，未设置时为 0 |
+| `CacheKey::FromString()` | 根据 `inference.engine` 解析字符串，以 `kvns` 为基础确定 namespace，并生成 key 和 namespace ID |
+| `CacheKey::FromBytes()` | 保留 8 字节 key，使用 `kvns` 的哈希值作为命名空间 ID。 |
 
 `generic` 使用完整字符串作为 key。`vllm_ascend` 提取 `@group:<rank>` 和 `@pp_rank:<rank>` 字段，`sglang` 解析 `_cp<rank>_pp<rank>_<pool>` 后缀；这些字段会影响最终 namespace。接入其他框架时，如果使用自己定义的字符串 key，可以选择 `generic` 并显式设置基础 namespace。
 
@@ -361,7 +361,7 @@ asu_info.2=protocol=TCP,local.comm_id=10.0.0.12,port=19001
 
 | 字段 | 默认值或用途 |
 | --- | --- |
-| `fake_backend.path` | 默认 `./kv-test-fake-backend-store`，按 ASU ID 分目录 |
+| `fake_backend.path` | 默认 `./kv-test-fake-backend-store`，按 `asu-<nodeId>/ns-<gnsid>/` 分目录 |
 | `fake_backend.latency_us` | 默认 1000，模拟延迟，单位微秒 |
 | `fake_backend.worker_threads` | 默认 4，必须大于 0 |
 | `fake_backend.complete_immediately` | 默认 false；true 跳过文件 IO，读取和查询按 miss 处理 |
@@ -561,13 +561,13 @@ export UC_LOGGER_LEVEL=debug
 | `TIMEOUT` | 任务等待、传输处理或发送阶段的超时 | 检查服务端是否收到请求、客户端是否收到完成结果；TaskId 已移除，不要再次等待 |
 | `PARTIAL_FAILED` | `entryStatus[i]` 与原始输入 | 区分实际失败、服务端结果和后续未派发的 `CANCELED` |
 | `BUFFER_NOT_REGISTERED` | 注册句柄所属客户端、地址覆盖范围 | 确认内存由当前客户端注册，设备 ID 正确，且未提前注销 |
-| `BUFFER_NOT_SUPPORTED` / `INVALID_ARGUMENT` | 内存类型、长度、512 字节对齐、非零 key | 按协议修正参数，声明的内存长度不能超过实际分配容量 |
+| `BUFFER_NOT_SUPPORTED` / `INVALID_ARGUMENT` | 内存类型、传输长度、远端偏移（`KVBuffer.offset`）是否按 512 字节对齐、非零 key | 按协议修正参数，声明的长度不能超过缓冲区的实际容量 |
 | 写入后读取 miss | key、namespace、路由成员及参数 | 检查所有 worker 的一致性；注意字符串和二进制 key 的 namespace 来源不同 |
 | FAKE 一致性失败 | `complete_immediately`、目录、seed、长度 | 关闭立即完成，读写使用同一数据目录和生成参数 |
 | 视图未生效 | 刷新日志、版本号和新节点配置 | 编辑视图文件不会主动触发刷新；同一节点 ID 的地址变化需重新初始化客户端 |
 | Shutdown 耗时长 | 前置回调、发送阻塞和积压请求 | 停止提交新请求，获取任务结果，再检查尚未返回的阶段 |
 
-Query 的 `exists` 在任务创建时全部初始化为 0，子任务返回有效查询结果后才更新对应位置。子任务未返回有效查询结果时，其对应位置保留 0，因此不能将失败请求中的 0 直接解释为 key 不存在。应先检查总体状态和逐项状态，再使用命中结果。`prefixHitKeys` 是连续前缀长度，首项未命中时即为 0，与后续命中数量无关。
+Query 的 `exists` 在任务创建时全部初始化为 0，子任务返回有效查询结果后才更新对应位置。子任务未返回有效查询结果时，其对应位置保留 0，因此不能将失败请求中的 0 直接解释为 key 不存在。应先检查总体状态和逐项状态，再使用命中结果。`matchedKeyCount` 是连续前缀长度，首项未命中时即为 0，与后续命中数量无关。
 
 ### 推理框架集成故障
 

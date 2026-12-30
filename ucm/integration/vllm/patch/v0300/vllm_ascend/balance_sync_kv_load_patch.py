@@ -14,11 +14,19 @@ def _has_ucm_sync_load(metadata):
         MultiKVConnectorMetadata,
     )
 
+    from ucm.integration.vllm.hma_connector import UCMFAWAConnectorMetadata
     from ucm.integration.vllm.ucm_connector import UCMConnectorMetadata
 
     if isinstance(metadata, UCMConnectorMetadata):
         return any(
             bool(request.load_block_ids[0]) and not request.load_async
+            for request in metadata.request_meta.values()
+        )
+    if isinstance(metadata, UCMFAWAConnectorMetadata):
+        # FAWA dispatch plans carry load_keys instead of load_block_ids;
+        # a plan with keys and load_async=False loads synchronously.
+        return any(
+            request.load_keys and not request.load_async
             for request in metadata.request_meta.values()
         )
     if isinstance(metadata, MultiKVConnectorMetadata):

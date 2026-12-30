@@ -23,47 +23,81 @@
  * */
 #include <cstdint>
 #include <cstring>
-#include <functional>
-#include <optional>
-#include <pybind11/operators.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
+#include "proxy_assembler.h"
+#include "proxy_interface.h"
 #include "status/status.h"
-#include "store_assembler.h"
-#include "store_scheduler.h"
-#include "store_worker.h"
 #include "type/block.h"
-#include "type/dictionary.h"
-#include "type/request.h"
-#include "type/token.h"
 
 namespace py = pybind11;
 
-using namespace UC;
-using namespace UC::Proxy;
+namespace UC::Proxy {
 
 namespace {
 
 class UcmError : public std::runtime_error {
 public:
-    using std::runtime_error::runtime_error;
+    explicit UcmError(const Status& status)
+        : std::runtime_error(status.ToString()), code_{status.Underlying()}
+    {
+    }
+
+    int32_t Code() const noexcept { return code_; }
+
+private:
+    int32_t code_;
 };
 
-template <typename T>
-T Unwrap(Expected<T> result)
+py::object ErrorCodeAttr(const py::handle& errorCodeType, std::int32_t code)
 {
-    if (!result) { throw UcmError(result.Error().ToString()); }
-    return std::move(result).Value();
+    for (const auto& entry : Status::kErrorEntries) {
+        if (static_cast<std::int32_t>(entry.code) == code) {
+            return errorCodeType.attr(entry.name);
+        }
+    }
+    return py::int_(code);  // unreachable: every Status code has a table row
 }
 
-void CheckStatus(const Status& status)
+/* The two class objects the translator below needs, parked here at
+ * module init: pybind11's translators are plain function pointers,
+ * so the translator cannot capture. Raw pointers on purpose -- the
+ * objects live in the module's namespace for as long as the module
+ * does, and plain pointers keep the static(s) free of reference
+ * counting. */
+PyObject* g_ucmErrorType = nullptr;
+PyObject* g_errorCodeType = nullptr;
+
+/* Raises a UcmError instance carrying its status code as the `code`
+ * attribute. Message and args stay the status text, so string-based
+ * handling is unchanged. */
+void TranslateUcmError(std::exception_ptr p)
 {
-    if (status.Failure()) { throw UcmError(status.ToString()); }
+    try {
+        if (p) { std::rethrow_exception(p); }
+    } catch (const UcmError& e) {
+        py::object type = py::reinterpret_borrow<py::object>(g_ucmErrorType);
+        py::object value = type(py::str(e.what()));
+        value.attr("code") = ErrorCodeAttr(g_errorCodeType, e.Code());
+        py::set_error(type, value);
+    }
+}
+
+std::vector<bool> ToBoolVector(const py::sequence& sequence, const std::string& key)
+{
+    std::vector<bool> values;
+    values.reserve(sequence.size());
+    for (auto element : sequence) {
+        if (!py::isinstance<py::bool_>(element)) {
+            throw py::type_error("expected bool elements for key '" + key + "'");
+        }
+        values.push_back(element.cast<bool>());
+    }
+    return values;
 }
 
 std::vector<std::int64_t> ToInt64Vector(const py::sequence& sequence, const std::string& key)
@@ -71,10 +105,23 @@ std::vector<std::int64_t> ToInt64Vector(const py::sequence& sequence, const std:
     std::vector<std::int64_t> values;
     values.reserve(sequence.size());
     for (auto element : sequence) {
-        if (!py::isinstance<py::int_>(element)) {
+        if (!py::isinstance<py::int_>(element) || py::isinstance<py::bool_>(element)) {
             throw py::type_error("expected int elements for key '" + key + "'");
         }
         values.push_back(element.cast<std::int64_t>());
+    }
+    return values;
+}
+
+std::vector<double> ToDoubleVector(const py::sequence& sequence, const std::string& key)
+{
+    std::vector<double> values;
+    values.reserve(sequence.size());
+    for (auto element : sequence) {
+        if (!py::isinstance<py::float_>(element)) {
+            throw py::type_error("expected float elements for key '" + key + "'");
+        }
+        values.push_back(element.cast<double>());
     }
     return values;
 }
@@ -92,39 +139,9 @@ std::vector<std::string> ToStringVector(const py::sequence& sequence, const std:
     return values;
 }
 
-Dictionary ToDictionary(const py::dict& source);
-
-std::vector<Dictionary> ToDictionaryVector(const py::sequence& sequence, const std::string& key)
+Dict ToDict(const py::dict& source)
 {
-    std::vector<Dictionary> values;
-    values.reserve(sequence.size());
-    for (auto element : sequence) {
-        if (!py::isinstance<py::dict>(element)) {
-            throw py::type_error("expected dict elements for key '" + key + "'");
-        }
-        values.push_back(ToDictionary(py::reinterpret_borrow<py::dict>(element)));
-    }
-    return values;
-}
-
-void SetSequence(Dictionary& target, const std::string& key, const py::sequence& sequence)
-{
-    if (sequence.empty()) {
-        target.SetNumbers(key, std::vector<std::int64_t>{});
-    } else if (py::isinstance<py::dict>(sequence[0])) {
-        target.Set(key, ToDictionaryVector(sequence, key));
-    } else if (py::isinstance<py::int_>(sequence[0])) {
-        target.SetNumbers(key, ToInt64Vector(sequence, key));
-    } else if (py::isinstance<py::str>(sequence[0])) {
-        target.Set(key, ToStringVector(sequence, key));
-    } else {
-        throw py::type_error("unsupported element type for key '" + key + "'");
-    }
-}
-
-Dictionary ToDictionary(const py::dict& source)
-{
-    Dictionary target;
+    Dict target;
     for (auto item : source) {
         if (!py::isinstance<py::str>(item.first)) {
             throw py::type_error("configuration keys must be str");
@@ -132,17 +149,32 @@ Dictionary ToDictionary(const py::dict& source)
         const std::string key = item.first.cast<std::string>();
         const py::handle value = item.second;
         if (py::isinstance<py::dict>(value)) {
-            target.Set(key, ToDictionary(py::reinterpret_borrow<py::dict>(value)));
+            target.Set(key, ToDict(py::reinterpret_borrow<py::dict>(value)));
         } else if (py::isinstance<py::str>(value)) {
             target.Set(key, value.cast<std::string>());
+        } else if (py::isinstance<py::bool_>(value)) {
+            target.Set(key, value.cast<bool>());
         } else if (py::isinstance<py::int_>(value)) {
-            target.SetInt64(key, value.cast<std::int64_t>());
+            target.Set(key, value.cast<std::int64_t>());
         } else if (py::isinstance<py::float_>(value)) {
-            target.SetDouble(key, value.cast<double>());
+            target.Set(key, value.cast<double>());
         } else if (py::isinstance<py::bytes>(value)) {
             throw py::type_error("unsupported value type for key '" + key + "'");
         } else if (py::isinstance<py::sequence>(value)) {
-            SetSequence(target, key, py::reinterpret_borrow<py::sequence>(value));
+            auto sequence = py::reinterpret_borrow<py::sequence>(value);
+            if (sequence.empty()) {
+                throw py::type_error("unsupported empty sequence for key '" + key + "'");
+            } else if (py::isinstance<py::bool_>(sequence[0])) {
+                target.Set(key, ToBoolVector(sequence, key));
+            } else if (py::isinstance<py::int_>(sequence[0])) {
+                target.Set(key, ToInt64Vector(sequence, key));
+            } else if (py::isinstance<py::float_>(sequence[0])) {
+                target.Set(key, ToDoubleVector(sequence, key));
+            } else if (py::isinstance<py::str>(sequence[0])) {
+                target.Set(key, ToStringVector(sequence, key));
+            } else {
+                throw py::type_error("unsupported element type for key '" + key + "'");
+            }
         } else {
             throw py::type_error("unsupported value type for key '" + key + "'");
         }
@@ -150,245 +182,326 @@ Dictionary ToDictionary(const py::dict& source)
     return target;
 }
 
-std::string_view AsStringView(const py::bytes& bytes) { return bytes; }
-
-std::vector<BlockId> ToBlockIdVector(const py::bytes& keys)
+/* Releases the GIL around one C++ call: the Python-side argument and
+ * result conversions stay under the GIL, the call itself -- which may
+ * write the shared metadata channels or wait on the layers below --
+ * does not. A C++ exception unwinds through this scope, so the GIL is
+ * back before pybind turns it into a Python error. */
+template <typename Call>
+decltype(auto) WithoutGil(Call&& call)
 {
-    const std::string_view data = AsStringView(keys);
-    if (data.size() % sizeof(BlockId) != 0) {
-        throw py::value_error("keys byte length must be a multiple of " +
-                              std::to_string(sizeof(BlockId)));
+    py::gil_scoped_release release;
+    return std::forward<Call>(call)();
+}
+
+class BlobView {
+public:
+    BlobView(const py::handle& values, const char* what)
+    {
+        if (::PyObject_GetBuffer(values.ptr(), &buffer_, PyBUF_SIMPLE) != 0) {
+            throw py::type_error(std::string(what) +
+                                 " must be bytes or a C-contiguous numpy array" + FailureReason());
+        }
     }
-    std::vector<BlockId> result(data.size() / sizeof(BlockId));
-    std::memcpy(result.data(), data.data(), data.size());
-    return result;
+    ~BlobView() { ::PyBuffer_Release(&buffer_); }
+    BlobView(const BlobView&) = delete;
+    BlobView& operator=(const BlobView&) = delete;
+
+    const char* data() const { return static_cast<const char*>(buffer_.buf); }
+    std::size_t size() const { return static_cast<std::size_t>(buffer_.len); }
+
+private:
+    static std::string FailureReason()
+    {
+        PyObject* type = nullptr;
+        PyObject* value = nullptr;
+        PyObject* trace = nullptr;
+        ::PyErr_Fetch(&type, &value, &trace);
+        std::string reason;
+        if (value != nullptr) {
+            if (PyObject* text = ::PyObject_Str(value)) {
+                if (const char* utf8 = ::PyUnicode_AsUTF8(text)) { reason = utf8; }
+                ::Py_DECREF(text);
+            }
+        }
+        ::Py_XDECREF(type);
+        ::Py_XDECREF(value);
+        ::Py_XDECREF(trace);
+        return reason.empty() ? reason : ": " + reason;
+    }
+
+    Py_buffer buffer_{};
+};
+
+std::vector<BlockId> ToBlockIdVector(const py::handle& ids)
+{
+    static_assert(sizeof(BlockId) == 16, "the packed fast path copies raw 16-byte blocks");
+
+    const BlobView data(ids, "block ids");
+    if (data.size() % sizeof(BlockId) != 0) {
+        throw py::value_error("packed block ids: length must be a multiple of 16 bytes");
+    }
+    std::vector<BlockId> blockIds(data.size() / sizeof(BlockId));
+    std::memcpy(blockIds.data(), data.data(), data.size());
+    return blockIds;
+}
+
+/* The accepted keys answer as one packed blob; empty means nothing to do. */
+py::bytes ToBlockIdBytes(const std::vector<BlockId>& ids)
+{
+    static_assert(sizeof(BlockId) == 16, "the packed fast path copies raw 16-byte blocks");
+    return py::bytes(reinterpret_cast<const char*>(ids.data()), ids.size() * sizeof(BlockId));
+}
+
+/* Builds one JobDescriptor from the packed calling form: a block-id
+ * blob plus three flat uint64 blobs (pointers, sizes, offsets) holding
+ * the same number of values, a whole number of rows per block. The row
+ * length follows from the blob lengths -- nothing is passed in -- and
+ * each row is copied straight out of its blob: no intermediate flat
+ * arrays. */
+JobDescriptor PackedJob(const py::handle& blockIds, const py::handle& pointers,
+                        const py::handle& sizes, const py::handle& offsets, std::string description,
+                        std::uintptr_t prerequisiteHandle)
+{
+    static_assert(sizeof(void*) == sizeof(std::uint64_t), "pointer rows copy as 8-byte words");
+    static_assert(sizeof(std::size_t) == sizeof(std::uint64_t), "size rows copy as 8-byte words");
+
+    std::vector<BlockId> ids = ToBlockIdVector(blockIds);
+    const std::size_t n = ids.size();
+
+    const BlobView pointerData(pointers, "pointers");
+    const BlobView sizeData(sizes, "sizes");
+    const BlobView offsetData(offsets, "offsets");
+    if (pointerData.size() % sizeof(std::uint64_t) != 0 ||
+        sizeData.size() % sizeof(std::uint64_t) != 0 ||
+        offsetData.size() % sizeof(std::uint64_t) != 0) {
+        throw py::value_error(
+            "packed job: pointers, sizes, and offsets must each hold a multiple of 8 bytes");
+    }
+    if (sizeData.size() != pointerData.size() || offsetData.size() != pointerData.size()) {
+        throw py::value_error(
+            "packed job: pointers, sizes, and offsets must hold the same number of uint64 values");
+    }
+    const std::size_t words = pointerData.size() / sizeof(std::uint64_t);
+
+    std::size_t rows = 0;
+    if (n == 0) {
+        if (words != 0) {
+            throw py::value_error("packed job: an empty job takes empty payload blobs");
+        }
+    } else {
+        if (words % n != 0) {
+            throw py::value_error(
+                "packed job: pointers, sizes, and offsets must hold a whole number of rows per "
+                "block");
+        }
+        rows = words / n;
+        if (rows == 0) {
+            throw py::value_error("packed job: every block needs at least one pointer");
+        }
+    }
+
+    JobDescriptor job;
+    job.blockIds = std::move(ids);
+    job.description = std::move(description);
+    job.prerequisiteHandle = prerequisiteHandle;
+    job.payloads.reserve(n);
+    const std::size_t rowBytes = rows * sizeof(std::uint64_t);
+    for (std::size_t i = 0; i < n; ++i) {
+        BlockPayload payload;
+        payload.pointers.resize(rows);
+        std::memcpy(payload.pointers.data(), pointerData.data() + i * rowBytes, rowBytes);
+        payload.sizes.resize(rows);
+        std::memcpy(payload.sizes.data(), sizeData.data() + i * rowBytes, rowBytes);
+        payload.offsets.resize(rows);
+        std::memcpy(payload.offsets.data(), offsetData.data() + i * rowBytes, rowBytes);
+        job.payloads.push_back(std::move(payload));
+    }
+    return job;
 }
 
 }  // namespace
 
+}  // namespace UC::Proxy
+
 PYBIND11_MODULE(ucm_proxy, m)
 {
-    py::register_exception<UcmError>(m, "UcmError", PyExc_RuntimeError);
+    using namespace UC;
+    using namespace UC::Proxy;
 
-    py::class_<BlockId>(m, "BlockId")
-        .def(py::init([](const py::bytes& bytes) {
-                 const std::string_view data = AsStringView(bytes);
-                 BlockId id;
-                 if (data.size() != id.bytes.size()) {
-                     throw py::value_error("BlockId requires exactly 16 bytes");
-                 }
-                 std::memcpy(id.bytes.data(), data.data(), data.size());
-                 return id;
-             }),
-             py::arg("bytes"))
-        .def("to_bytes",
-             [](const BlockId& id) {
-                 return py::bytes(reinterpret_cast<const char*>(id.bytes.data()), id.bytes.size());
-             })
-        .def(py::self == py::self)
-        .def("__hash__", [](const BlockId& id) { return std::hash<BlockId>{}(id); });
+    py::exception<UcmError> ucmError(m, "UcmError", PyExc_RuntimeError);
+    g_ucmErrorType = ucmError.ptr();
 
-    py::class_<RequestContext>(m, "RequestContext")
-        .def(py::init<>())
-        .def_readwrite("request_id", &RequestContext::requestId)
-        .def_property(
-            "ttl_ms",
-            [](const RequestContext& context) -> std::optional<std::int64_t> {
-                if (!context.ttl.has_value()) { return std::nullopt; }
-                return context.ttl->count();
-            },
-            [](RequestContext& context, const std::optional<std::int64_t>& value) {
-                if (value.has_value()) {
-                    context.ttl = std::chrono::milliseconds(*value);
-                } else {
-                    context.ttl = std::nullopt;
-                }
-            })
-        .def_readwrite("total_block_count", &RequestContext::totalBlockCount);
+    /* The table in Status as Python enum members: the values callers branch on. */
+    py::enum_<Status::Error> errorCode(m, "ErrorCode", "status error codes carried by UcmError");
+    for (const auto& entry : Status::kErrorEntries) { errorCode.value(entry.name, entry.code); }
+    g_errorCodeType = errorCode.ptr();
 
-    py::class_<AddressedToken>(m, "AddressedToken")
-        .def(py::init<>())
-        .def_readwrite("keys", &AddressedToken::keys)
-        .def_property(
-            "payload",
-            [](const AddressedToken& token) {
-                return py::bytes(reinterpret_cast<const char*>(token.payload.data()),
-                                 token.payload.size());
-            },
-            [](AddressedToken& token, const py::bytes& bytes) {
-                const std::string_view data = AsStringView(bytes);
-                const auto* first = reinterpret_cast<const std::byte*>(data.data());
-                token.payload.assign(first, first + data.size());
-            });
+    /* Registered after the two classes above, so it runs first --
+     * pybind11 tries translators most-recent-first: TranslateUcmError
+     * handles every UcmError, and the string-only translator that
+     * py::exception registered never gets a turn. */
+    py::register_exception_translator(&TranslateUcmError);
 
-    py::class_<BlockPayload>(m, "BlockPayload")
-        .def(py::init<>())
-        .def_property(
-            "pointers",
-            [](const BlockPayload& payload) {
-                std::vector<std::uintptr_t> pointers;
-                pointers.reserve(payload.pointers.size());
-                for (void* pointer : payload.pointers) {
-                    pointers.push_back(reinterpret_cast<std::uintptr_t>(pointer));
-                }
-                return pointers;
-            },
-            [](BlockPayload& payload, const std::vector<std::uintptr_t>& pointers) {
-                payload.pointers.clear();
-                payload.pointers.reserve(pointers.size());
-                for (std::uintptr_t pointer : pointers) {
-                    payload.pointers.push_back(reinterpret_cast<void*>(pointer));
-                }
-            })
-        .def_readwrite("sizes", &BlockPayload::sizes)
-        .def_readwrite("memory_region_indices", &BlockPayload::memoryRegionIndices)
-        .def_readwrite("group_sizes", &BlockPayload::groupSizes);
-
-    py::class_<IoContext>(m, "IoContext")
-        .def(py::init<>())
-        .def_readwrite("prerequisite_handle", &IoContext::prerequisiteHandle);
-
-    py::class_<IoResult>(m, "IoResult")
-        .def(py::init<>())
-        .def_readwrite("job_id", &IoResult::jobId)
-        .def_readwrite("success", &IoResult::success);
-
-    py::class_<StoreScheduler>(m, "StoreScheduler")
+    py::class_<Scheduler>(m, "Scheduler")
         .def(
-            "on_new_request",
-            [](StoreScheduler& scheduler, const RequestContext& request) {
-                CheckStatus(scheduler.OnNewRequest(request));
+            "lookup",
+            [](Scheduler& self, const py::object& blockIds) {
+                const std::vector<BlockId> ids = ToBlockIdVector(blockIds);
+                const auto result = WithoutGil([&] { return self.Lookup(ids); });
+                /* The hit array as one bytes object: no per-element
+                 * Python integers on the hot path. */
+                return std::make_pair(py::bytes(reinterpret_cast<const char*>(result.first.data()),
+                                                result.first.size()),
+                                      result.second);
             },
-            py::call_guard<py::gil_scoped_release>())
+            py::arg("block_ids"))
         .def(
-            "on_request_finished",
-            [](StoreScheduler& scheduler, const RequestId& requestId) {
-                scheduler.OnRequestFinished(requestId);
+            "lookup_on_prefix",
+            [](Scheduler& self, const py::object& blockIds) {
+                const std::vector<BlockId> ids = ToBlockIdVector(blockIds);
+                return WithoutGil([&] { return self.LookupOnPrefix(ids); });
             },
-            py::call_guard<py::gil_scoped_release>())
-        .def("lookup",
-             [](StoreScheduler& scheduler, const RequestId& requestId,
-                const py::bytes& keys) -> py::object {
-                 const std::vector<BlockId> blockIds = ToBlockIdVector(keys);
-                 auto result = [&] {
-                     py::gil_scoped_release release;
-                     return scheduler.Lookup(requestId, blockIds);
-                 }();
-                 if (!result) { throw UcmError(result.Error().ToString()); }
-                 auto hits = std::move(result).Value();
-                 if (!hits.has_value()) { return py::none(); }
-                 return py::bytes(reinterpret_cast<const char*>(hits->data()), hits->size());
-             })
-        .def("lookup_on_prefix",
-             [](StoreScheduler& scheduler, const RequestId& requestId, const py::bytes& keys) {
-                 const std::vector<BlockId> blockIds = ToBlockIdVector(keys);
-                 auto result = [&] {
-                     py::gil_scoped_release release;
-                     return scheduler.LookupOnPrefix(requestId, blockIds);
-                 }();
-                 return Unwrap(std::move(result));
-             })
-        .def("lookup_on_reverse",
-             [](StoreScheduler& scheduler, const RequestId& requestId, const py::bytes& keys) {
-                 const std::vector<BlockId> blockIds = ToBlockIdVector(keys);
-                 auto result = [&] {
-                     py::gil_scoped_release release;
-                     return scheduler.LookupOnReverse(requestId, blockIds);
-                 }();
-                 return Unwrap(std::move(result));
-             })
-        .def("touch",
-             [](StoreScheduler& scheduler, const RequestId& requestId, const py::bytes& keys) {
-                 const std::vector<BlockId> blockIds = ToBlockIdVector(keys);
-                 py::gil_scoped_release release;
-                 scheduler.Touch(requestId, blockIds);
-             })
+            py::arg("block_ids"))
+        .def(
+            "lookup_on_reverse",
+            [](Scheduler& self, const py::object& blockIds) {
+                const std::vector<BlockId> ids = ToBlockIdVector(blockIds);
+                return WithoutGil([&] { return self.LookupOnReverse(ids); });
+            },
+            py::arg("block_ids"))
+        .def(
+            "touch",
+            [](Scheduler& self, const py::object& blockIds) {
+                const std::vector<BlockId> ids = ToBlockIdVector(blockIds);
+                WithoutGil([&] { self.Touch(ids); });
+            },
+            py::arg("block_ids"))
+        .def(
+            "prepare_load",
+            [](Scheduler& self, const py::object& blockIds) {
+                const std::vector<BlockId> ids = ToBlockIdVector(blockIds);
+                const Status st = WithoutGil([&] { return self.PrepareLoad(ids); });
+                if (st.Failure()) { throw UcmError(st); }
+            },
+            py::arg("block_ids"))
+        .def(
+            "finish_load",
+            [](Scheduler& self, const py::object& blockIds, bool success) {
+                const std::vector<BlockId> ids = ToBlockIdVector(blockIds);
+                WithoutGil([&] { self.FinishLoad(ids, success); });
+            },
+            py::arg("block_ids"), py::arg("success"))
+        .def(
+            "prepare_dump",
+            [](Scheduler& self, const py::object& blockIds) {
+                const std::vector<BlockId> ids = ToBlockIdVector(blockIds);
+                auto result = WithoutGil([&] { return self.PrepareDump(ids); });
+                if (!result) { throw UcmError(result.Error()); }
+                return py::bytes(reinterpret_cast<const char*>(result.Value().data()),
+                                 result.Value().size());
+            },
+            py::arg("block_ids"))
+        .def(
+            "finish_dump",
+            [](Scheduler& self, const py::object& blockIds, bool success) {
+                const std::vector<BlockId> ids = ToBlockIdVector(blockIds);
+                WithoutGil([&] { self.FinishDump(ids, success); });
+            },
+            py::arg("block_ids"), py::arg("success"))
         .def(
             "prepare_prefetch",
-            [](StoreScheduler& scheduler, const RequestId& requestId) {
-                return Unwrap(scheduler.PreparePrefetch(requestId));
+            [](Scheduler& self, const py::object& blockIds) {
+                const std::vector<BlockId> candidates = ToBlockIdVector(blockIds);
+                auto result = WithoutGil([&] { return self.PreparePrefetch(candidates); });
+                if (!result) { throw UcmError(result.Error()); }
+                return ToBlockIdBytes(result.Value());
             },
-            py::call_guard<py::gil_scoped_release>())
+            py::arg("block_ids"))
         .def(
-            "complete_prefetch",
-            [](StoreScheduler& scheduler, const RequestId& requestId, bool success) {
-                scheduler.CompletePrefetch(requestId, success);
+            "finish_prefetch",
+            [](Scheduler& self, const py::object& blockIds, bool success) {
+                const std::vector<BlockId> ids = ToBlockIdVector(blockIds);
+                WithoutGil([&] { self.FinishPrefetch(ids, success); });
             },
-            py::call_guard<py::gil_scoped_release>())
-        .def("prepare_get",
-             [](StoreScheduler& scheduler, const RequestId& requestId, const py::bytes& keys) {
-                 const std::vector<BlockId> blockIds = ToBlockIdVector(keys);
-                 auto result = [&] {
-                     py::gil_scoped_release release;
-                     return scheduler.PrepareGet(requestId, blockIds);
-                 }();
-                 return Unwrap(std::move(result));
+            py::arg("block_ids"), py::arg("success"))
+        .def("prepare_offload",
+             [](Scheduler& self) {
+                 auto result = WithoutGil([&] { return self.PrepareOffload(); });
+                 if (!result) { throw UcmError(result.Error()); }
+                 return ToBlockIdBytes(result.Value());
              })
         .def(
-            "complete_get",
-            [](StoreScheduler& scheduler, const RequestId& requestId) {
-                scheduler.CompleteGet(requestId);
+            "finish_offload",
+            [](Scheduler& self, const py::object& blockIds, bool success) {
+                const std::vector<BlockId> ids = ToBlockIdVector(blockIds);
+                WithoutGil([&] { self.FinishOffload(ids, success); });
             },
-            py::call_guard<py::gil_scoped_release>())
-        .def("prepare_put",
-             [](StoreScheduler& scheduler, const RequestId& requestId, const py::bytes& keys) {
-                 const std::vector<BlockId> blockIds = ToBlockIdVector(keys);
-                 auto result = [&] {
-                     py::gil_scoped_release release;
-                     return scheduler.PreparePut(requestId, blockIds);
-                 }();
-                 return Unwrap(std::move(result));
-             })
-        .def(
-            "complete_put",
-            [](StoreScheduler& scheduler, const RequestId& requestId, bool success) {
-                scheduler.CompletePut(requestId, success);
-            },
-            py::call_guard<py::gil_scoped_release>());
+            py::arg("block_ids"), py::arg("success"));
 
-    py::class_<StoreWorker>(m, "StoreWorker")
+    py::class_<Worker>(m, "Worker")
         .def(
-            "submit_prefetch",
-            [](StoreWorker& worker, std::size_t jobId, AddressedToken token) {
-                CheckStatus(worker.SubmitPrefetch(jobId, std::move(token)));
+            "load",
+            [](Worker& self, std::size_t jobId, const py::object& blockIds,
+               const py::object& pointers, const py::object& sizes, const py::object& offsets,
+               const std::string& description, std::uintptr_t prerequisiteHandle) {
+                JobDescriptor job =
+                    PackedJob(blockIds, pointers, sizes, offsets, description, prerequisiteHandle);
+                const Status st = WithoutGil([&] { return self.Load(jobId, std::move(job)); });
+                if (st.Failure()) { throw UcmError(st); }
             },
-            py::call_guard<py::gil_scoped_release>())
+            py::arg("job_id"), py::arg("block_ids"), py::arg("pointers"), py::arg("sizes"),
+            py::arg("offsets"), py::arg("description") = std::string(),
+            py::arg("prerequisite_handle") = std::uintptr_t{0})
         .def(
-            "submit_get",
-            [](StoreWorker& worker, std::size_t jobId, std::vector<BlockPayload> payloads,
-               AddressedToken token, const IoContext& context) {
-                CheckStatus(
-                    worker.SubmitGet(jobId, std::move(payloads), std::move(token), context));
+            "dump",
+            [](Worker& self, std::size_t jobId, const py::object& blockIds,
+               const py::object& pointers, const py::object& sizes, const py::object& offsets,
+               const std::string& description, std::uintptr_t prerequisiteHandle) {
+                JobDescriptor job =
+                    PackedJob(blockIds, pointers, sizes, offsets, description, prerequisiteHandle);
+                const Status st = WithoutGil([&] { return self.Dump(jobId, std::move(job)); });
+                if (st.Failure()) { throw UcmError(st); }
             },
-            py::call_guard<py::gil_scoped_release>())
+            py::arg("job_id"), py::arg("block_ids"), py::arg("pointers"), py::arg("sizes"),
+            py::arg("offsets"), py::arg("description") = std::string(),
+            py::arg("prerequisite_handle") = std::uintptr_t{0})
         .def(
-            "submit_put",
-            [](StoreWorker& worker, std::size_t jobId, std::vector<BlockPayload> payloads,
-               AddressedToken token, const IoContext& context) {
-                CheckStatus(
-                    worker.SubmitPut(jobId, std::move(payloads), std::move(token), context));
+            "prefetch",
+            [](Worker& self, std::size_t jobId, const py::object& blockIds) {
+                std::vector<BlockId> ids = ToBlockIdVector(blockIds);
+                const Status st = WithoutGil([&] { return self.Prefetch(jobId, std::move(ids)); });
+                if (st.Failure()) { throw UcmError(st); }
             },
-            py::call_guard<py::gil_scoped_release>())
+            py::arg("job_id"), py::arg("block_ids"))
         .def(
-            "get_finished", [](StoreWorker& worker) { return worker.GetFinished(); },
-            py::call_guard<py::gil_scoped_release>())
+            "offload",
+            [](Worker& self, std::size_t jobId, const py::object& blockIds) {
+                std::vector<BlockId> ids = ToBlockIdVector(blockIds);
+                const Status st = WithoutGil([&] { return self.Offload(jobId, std::move(ids)); });
+                if (st.Failure()) { throw UcmError(st); }
+            },
+            py::arg("job_id"), py::arg("block_ids"))
+        .def("get_finished",
+             [](Worker& self) { return WithoutGil([&] { return self.GetFinished(); }); })
         .def(
             "wait",
-            [](StoreWorker& worker, const std::vector<std::size_t>& jobIds) {
-                return worker.Wait(jobIds);
+            [](Worker& self, std::size_t jobId) {
+                const Status st = WithoutGil([&] { return self.Wait(jobId); });
+                if (st.Failure()) { throw UcmError(st); }
             },
-            py::call_guard<py::gil_scoped_release>());
+            py::arg("job_id"));
 
-    py::class_<StoreAssembler>(m, "StoreAssembler")
-        .def(py::init([](const py::dict& config) {
-                 const Dictionary dictionary = ToDictionary(config);
+    py::class_<Assembler>(m, "Assembler")
+        .def(py::init([](const py::dict& config, const py::dict& runtime) {
+                 const Dict cfg = ToDict(config);
+                 const Dict rt = ToDict(runtime);
                  py::gil_scoped_release release;
-                 auto result = StoreAssembler::Create(dictionary);
-                 if (!result) { throw UcmError(result.Error().ToString()); }
+                 auto result = Assembler::Create(cfg, rt);
+                 if (!result) { throw UcmError(result.Error()); }
                  return std::move(result.Value());
              }),
-             py::arg("config"))
-        .def("get_scheduler", &StoreAssembler::GetScheduler,
-             py::return_value_policy::reference_internal)
-        .def("get_worker", &StoreAssembler::GetWorker, py::return_value_policy::reference_internal);
+             py::arg("config"), py::arg("runtime") = py::dict())
+        .def("get_scheduler", &Assembler::GetScheduler, py::return_value_policy::reference_internal)
+        .def("get_worker", &Assembler::GetWorker, py::return_value_policy::reference_internal);
 }

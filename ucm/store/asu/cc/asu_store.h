@@ -20,6 +20,7 @@ struct Config {
     std::string configPath;
     std::string clientId{"ucm-asu-store"};
     std::string uniqueId;
+    std::string namespaceValueSizes;
     std::vector<std::string> viewServiceAddrs;
     std::vector<ssize_t> asuIds;
     std::vector<std::string> asuIps;

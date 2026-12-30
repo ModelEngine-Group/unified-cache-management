@@ -24,9 +24,7 @@
 #include "config_utils.h"
 #include <algorithm>
 #include <cctype>
-#include <charconv>
 #include <fstream>
-#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -41,13 +39,6 @@ bool ParseClientBool(const std::string& value)
 {
     const auto normalized = ToLower(value);
     return normalized == "1" || normalized == "true";
-}
-
-bool ParseValueSize(std::string_view text, std::size_t& value)
-{
-    const auto end = text.data() + text.size();
-    const auto [rest, error] = std::from_chars(text.data(), end, value);
-    return error == std::errc{} && rest == end && value != 0;
 }
 
 void ApplyClientViewEndpointField(NodeEndpoint& endpoint, const std::string& key,
@@ -138,6 +129,11 @@ NodeEndpoint ParseClientViewEndpoint(const std::string& value)
     return endpoint;
 }
 
+Status Init(const std::string&, const std::string&)
+{
+    return Status::Error(StatusCode::UNSUPPORTED, "merging client config files is not supported");
+}
+
 Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfig& config)
 {
     std::ifstream configFile{configPath};
@@ -173,33 +169,20 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
             config.defaultWaitTimeoutMs = waitTimeoutMs;
             config.timeoutMs = waitTimeoutMs;
         } else if (key == "client.namespace_value_sizes") {
-            for (const auto& entry : SplitConfigValue(value, ',')) {
-                const auto pos = entry.rfind(':');
-                const auto namespaceName = TrimConfigValue(entry.substr(0, pos));
-                std::size_t bytes;
-                if (pos == std::string::npos || namespaceName.empty() ||
-                    !ParseValueSize(TrimConfigValue(entry.substr(pos + 1)), bytes)) {
-                    return Status::Error(StatusCode::INVALID_ARGUMENT,
-                                         "invalid namespace size: " + entry);
-                }
-                if (!config.namespaceValueSizes.emplace(namespaceName, bytes).second) {
-                    return Status::Error(StatusCode::INVALID_ARGUMENT,
-                                         "duplicate namespace: " + namespaceName);
-                }
+            auto status = ParseNamespaceValueSizes(value, config.namespaceValueSizes);
+            if (!status.ok()) { return status; }
+            transportFields.emplace_back("namespace_value_sizes", value);
+        } else if (key == "client.enable_offset_mapping") {
+            if (!TryParseConfigBool(value, config.enableOffsetMapping)) {
+                return Status::Error(StatusCode::INVALID_ARGUMENT,
+                                     "invalid client.enable_offset_mapping: " + value);
             }
         } else if (key == "inference.engine") {
-            if (value == "vllm_ascend") {
-                config.keyResolution.engine = InferenceEngine::VLLM_ASCEND;
-            } else if (value == "sglang") {
-                config.keyResolution.engine = InferenceEngine::SGLANG;
-            } else {
+            auto status = ParseInferenceEngine(value, config.keyResolution.engine);
+            if (!status.ok()) {
                 config.keyResolution.engine = InferenceEngine::GENERIC;
-                if (value != "generic") {
-                    KV_WARN(
-                        "Unrecognized inference.engine='{}'; using generic key handling "
-                        "without namespace field extraction",
-                        value);
-                }
+                KV_WARN("{}; using generic key handling without namespace field extraction",
+                        status.message);
             }
         } else if (key.rfind("model.", 0) == 0) {
             config.attrs[key] = value;

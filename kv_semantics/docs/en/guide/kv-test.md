@@ -207,6 +207,7 @@ fake_backend.worker_threads=4
 fake_backend.complete_immediately=false
 
 view.config_path=./kv_semantics/kv_test/kv_client_view.conf
+client.namespace_value_sizes=tenant-a:4096,tenant-b:8192
 client.use_batch_io_for_single_key=true
 client.hash_table.type=RING_HASH
 client.ring_hash.virtual_node_count=128
@@ -248,7 +249,7 @@ standalone file keys. Compatibility aliases are omitted.
 | Field | Description |
 | --- | --- |
 | `client.client_id` | Client identifier. |
-| `client.namespace_value_sizes` | Optional comma-separated `resolved_namespace:positive_bytes` entries. Supplies Query size metadata; duplicate namespace names are rejected. Does not set Store/Load sizes or offsets. |
+| `client.namespace_value_sizes` | Comma-separated `namespace:bytes` entries for Query size metadata. Required for file-backed FAKE. Exactly one namespace must match `kv.value_size` (`bench.io_size` for benchmarks). Use the write size for queries and deletes. |
 | `client.max_inflight_tasks` | Client submission queue capacity; not the total number of unfinished tasks. |
 | `client.use_batch_io_for_single_key` | Use batch Load/Store protocol for one entry; defaults to true. |
 | `client.asu_shared_provider` | 0: independent provider per transport; 1: shared provider. |
@@ -282,8 +283,9 @@ standalone file keys. Compatibility aliases are omitted.
 | `model.*` | Raw entries retained in `KvClientConfig::attrs` for the internal model layout parser. Not applied by Client initialization or `config check`; see the [model layout configuration](kv-client-user-guide.md#model-layout-configuration) boundary. |
 
 `inference.engine` selects how `CacheKey::FromString` inputs are normalized
-before routing. `CacheKey::FromBytes` preserves the eight encoded bytes without engine-specific
-parsing and uses `transport.kv_ns_id` from the first node configuration (0 if absent).
+before routing. The `kvns` argument supplies the base namespace for string keys.
+`CacheKey::FromBytes` preserves the eight encoded bytes without engine-specific
+parsing. The client hashes `kvns` to obtain the namespace ID.
 
 - `generic` hashes the complete string key and uses the supplied namespace.
 - `vllm_ascend` extracts named `@group:<id>` and `@pp_rank:<id>` fields. For
@@ -477,7 +479,7 @@ phase.
 The fake backend stores each key under:
 
 ```text
-<fake_backend.path>/asu-<kv_ns_id>/<fnv64-key-hash>.bin
+<fake_backend.path>/asu-<nodeId>/ns-<gnsid>/<fnv64-key-hash>.bin
 ```
 
 If `fake_backend.path` is empty, fake backend uses:
@@ -486,12 +488,8 @@ If `fake_backend.path` is empty, fake backend uses:
 ./kv-test-fake-backend-store
 ```
 
-During this temporary integration stage, fake backend maps each
-`TransportConfig.nodeId` into `TransportConfig.attrs["kv_ns_id"]` before
-`Transport::Init`. The packed SQE carries `kv_ns_id`, so the mock backend can
-recover a per-ASU namespace from the send buffer without changing the Transport
-`Send` interface. This is a kv-test-only temporary semantic mapping, not a
-long-term protocol statement that KVNS_ID is ASU ID.
+FAKE reads the routed ASU ID from `SendIoBatch.nodeId` and the global namespace ID
+(GNSID) from the `kv_ns_id` field in the SQE.
 
 The fake backend copies and queues each SQE before `Send` returns. Dedicated IO
 workers process queued requests in parallel and publish the CQE/flag buffer when

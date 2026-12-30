@@ -113,9 +113,17 @@ class RankConsistencyManager:
         ] = {}
         self._dump_blocks_by_request: dict[str, set[bytes]] = {}
         self._dump_failed_blocks_by_request: dict[str, set[bytes]] = {}
+        self._failed_dump_keys = None
+
+    def bind_failed_dump_keys(self, failed_dump_keys) -> None:
+        self._failed_dump_keys = failed_dump_keys
 
     def lookup_on_prefix(self, store: UcmKVStoreBaseV1, block_ids: list[bytes]) -> int:
         """Exclude known-missing blocks before forwarding a prefix lookup."""
+        if self._failed_dump_keys is not None:
+            block_ids = self._failed_dump_keys.valid_prefix(block_ids)
+            if not block_ids:
+                return -1
         if not self.enabled:
             return store.lookup_on_prefix(block_ids)
         if self._tracker is not None:
@@ -130,13 +138,17 @@ class RankConsistencyManager:
         A known-missing block is treated as a miss so the reverse scan
         continues to the left.  At most one re-query per known-missing hit
         is issued; in practice the inconsistent set is small.
+        Failed dump keys are treated as unavailable even when consistency
+        filtering is disabled.
         """
-        if not self.enabled:
-            return store.lookup_on_reverse(block_ids)
-        if self._tracker is None or not block_ids:
+        use_failed = self._failed_dump_keys is not None
+        use_tracker = self.enabled and self._tracker is not None
+        if (not use_failed and not use_tracker) or not block_ids:
             return store.lookup_on_reverse(block_ids)
         result = store.lookup_on_reverse(block_ids)
-        while result >= 0 and block_ids[result] in self._tracker:
+        while result >= 0 and self._reverse_hit_unavailable(
+            block_ids[result], use_failed, use_tracker
+        ):
             if result == 0:
                 return -1
             result = store.lookup_on_reverse(block_ids[:result])
@@ -145,12 +157,24 @@ class RankConsistencyManager:
     def lookup_all(self, store: UcmKVStoreBaseV1, block_ids: list[bytes]) -> list[bool]:
         """Mask known-missing blocks after forwarding an exact lookup."""
         results = store.lookup(block_ids)
+        if self._failed_dump_keys is not None:
+            results = [
+                False if block_id in self._failed_dump_keys else result
+                for block_id, result in zip(block_ids, results)
+            ]
         if self._tracker is None:
             return results
         return [
             False if block_id in self._tracker else result
             for block_id, result in zip(block_ids, results)
         ]
+
+    def _reverse_hit_unavailable(
+        self, block_id: bytes, use_failed: bool, use_tracker: bool
+    ) -> bool:
+        if use_failed and block_id in self._failed_dump_keys:
+            return True
+        return use_tracker and block_id in self._tracker
 
     def submit_load(
         self,
@@ -288,6 +312,12 @@ class RankConsistencyManager:
                 request_id, set()
             )
             self._dump_succeeded_blocks.update(block_ids - failed_block_ids)
+
+    def has_pending_updates(self) -> bool:
+        """Return whether this worker has consistency events waiting for the scheduler."""
+        return self.enabled and bool(
+            self._missing_reqs or self._missing_blocks or self._dump_succeeded_blocks
+        )
 
     def update_worker_meta(self, worker_meta: Any) -> None:
         """Move worker events into metadata that will be sent to scheduler."""

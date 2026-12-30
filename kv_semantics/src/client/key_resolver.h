@@ -27,11 +27,14 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <vector>
 #include "kv_types.h"
 
 namespace kv {
 
-std::uint32_t HashNamespace(std::string_view kvns);
+std::string FormatNamespaceName(std::string_view baseKvns, std::string_view component,
+                                std::optional<std::uint32_t> ppRank);
 
 // Internal storage identity, normalized before routing.
 struct ResolvedCacheKey {
@@ -46,14 +49,24 @@ struct ResolvedKVBuffer {
     std::optional<std::uint32_t> mrKey;
 };
 
+// Source ranges use logical offsets before ASU alignment.
+class NamespaceRemapper {
+public:
+    struct NamespaceRemapEntry {
+        std::uint32_t targetGnsid;
+        std::uint32_t targetBaseOffset;
+        std::uint32_t sourceValueSize;
+    };
+    std::unordered_map<std::uint32_t, NamespaceRemapEntry> remapBySourceGnsid;
+
+    Status RemapGnsidAndOffset(ResolvedKVBuffer& entry) const;
+    void RemapGnsids(std::vector<ResolvedCacheKey>& keys) const;
+};
+
 // Resolves namespace and storage identity before routing. Input buffers and offsets
 // remain unchanged. Implementations must be deterministic and thread-safe.
 class KeyResolver {
 public:
-    explicit KeyResolver(std::uint32_t configuredNamespaceId)
-        : configuredNamespaceId_(configuredNamespaceId)
-    {
-    }
     virtual ~KeyResolver() = default;
     Status Resolve(const CacheKey& input, std::string_view baseKvns,
                    ResolvedCacheKey& result) const;
@@ -66,12 +79,8 @@ protected:
     };
 
     virtual Status ParseEngineKey(std::string_view input, ParsedKey& result) const = 0;
-
-private:
-    const std::uint32_t configuredNamespaceId_;
 };
 
-std::unique_ptr<KeyResolver> CreateDefaultKeyResolver(const KeyResolutionConfig& config,
-                                                      std::uint32_t configuredNamespaceId);
+std::unique_ptr<KeyResolver> CreateDefaultKeyResolver(const KeyResolutionConfig& config);
 
 }  // namespace kv

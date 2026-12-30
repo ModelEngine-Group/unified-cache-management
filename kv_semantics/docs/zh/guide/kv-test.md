@@ -165,6 +165,7 @@ fake_backend.worker_threads=4
 fake_backend.complete_immediately=false
 
 view.config_path=./kv_semantics/kv_test/kv_client_view.conf
+client.namespace_value_sizes=tenant-a:4096,tenant-b:8192
 client.use_batch_io_for_single_key=true
 client.hash_table.type=RING_HASH
 client.ring_hash.virtual_node_count=128
@@ -204,7 +205,7 @@ output.realtime_file_max_bytes=104857600
 | 字段 | 说明 |
 | --- | --- |
 | `client.client_id` | 客户端标识 |
-| `client.namespace_value_sizes` | 可选的逗号分隔 `解析后namespace:正整数字节数`，提供 Query 长度元数据；重复 namespace 名报错，不设置 Store/Load 长度或 offset |
+| `client.namespace_value_sizes` | 逗号分隔的 `命名空间:字节数` 列表，提供 Query 长度元数据。文件模式 FAKE 必填，按 `kv.value_size`（压测用 `bench.io_size`）选择唯一匹配的命名空间。查询、删除时使用与写入相同的大小。 |
 | `client.max_inflight_tasks` | 客户端提交队列容量，并非全部未完成任务总数 |
 | `client.use_batch_io_for_single_key` | 单条 Load/Store 使用 batch 协议，默认 true |
 | `client.asu_shared_provider` | 0：每个 Transport 独立 Provider；1：共享 Provider |
@@ -237,7 +238,7 @@ output.realtime_file_max_bytes=104857600
 | `inference.engine` | key 和 namespace 解析规则，默认 `generic`；支持区分大小写的 `generic`、`vllm_ascend`、`sglang`，其他值打印警告并采用 generic |
 | `model.*` | 原样保存在 KvClientConfig::attrs 中，供内部模型布局解析器使用；Client 初始化和 config check 尚未应用，见[模型布局配置](kv-client-user-guide.md#模型布局配置) |
 
-`inference.engine` 控制 `CacheKey::FromString` 在路由前如何规范化。`CacheKey::FromBytes` 保留原始八字节，不执行引擎解析，使用首个节点配置中的 `transport.kv_ns_id`（未配置时为 0）。
+`inference.engine` 控制 `CacheKey::FromString` 在路由前如何规范化，`kvns` 参数指定基础命名空间。`CacheKey::FromBytes` 保留原始八字节，不执行引擎解析。对于二进制 key，客户端使用 `kvns` 的哈希值作为命名空间 ID。
 
 - `generic` 对完整字符串求哈希，并使用传入的 namespace。
 - `vllm_ascend` 提取 `@group:<id>` 和 `@pp_rank:<id>`。例如基础 namespace `tenant` 和 `model@group:2@pp_rank:1@hash` 生成 namespace `tenant_group2_pp1` 和 key 身份 `model@hash`。其他字段（包括 layer 后缀）保留在身份中，不增加 layer offset。
@@ -383,7 +384,7 @@ AICPU 兼容以下去掉 `aicpu_` 的别名（仍保留 `transport.` 前缀）�
 每个 key 的文件路径：
 
 ```text
-<fake_backend.path>/asu-<kv_ns_id>/<fnv64-key-hash>.bin
+<fake_backend.path>/asu-<nodeId>/ns-<gnsid>/<fnv64-key-hash>.bin
 ```
 
 `fake_backend.path` 为空时使用：
@@ -392,7 +393,7 @@ AICPU 兼容以下去掉 `aicpu_` 的别名（仍保留 `transport.` 前缀）�
 ./kv-test-fake-backend-store
 ```
 
-当前临时集成阶段，工具在 `Transport::Init` 前将 `TransportConfig.nodeId` 映射到 `TransportConfig.attrs["kv_ns_id"]`。SQE 携带 kv_ns_id，使模拟后端无需修改 Send 接口即可从发送缓冲区恢复逐 ASU namespace。这只是工具的临时语义映射，不表示长期协议中 KVNS_ID 等于 ASU ID。
+FAKE 从 `SendIoBatch.nodeId` 读取路由选中的 ASU ID，从 SQE 的 `kv_ns_id` 字段读取请求的全局命名空间 ID（GNSID）。
 
 模拟后端在 Send 返回前复制 SQE 并入队。专用 IO 线程并行处理队列，在文件操作完成后发布 CQE/flag。全部 key 存在时 Query 返回 CQE 状态 0；部分存在时返回 `0x732` 和结果缓冲区。Delete 将不存在的 key 视为成功；结果字节 0 表示成功，1 表示删除失败。
 
