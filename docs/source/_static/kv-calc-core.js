@@ -172,11 +172,20 @@
         }
     };
 
+    function resolveDSv4DraftLayers(draftSpec) {
+        if (draftSpec === 'dspark') return 3;
+        if (draftSpec === 'mtp' || draftSpec === true) return 1;
+        if (draftSpec === 'off' || draftSpec === false || draftSpec === null || draftSpec === undefined) return 0;
+        const n = Number(draftSpec);
+        return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    }
+
     function deriveDSv4Params(config, bs, hardwareId, kvDtype, mtp) {
         const platform = getPlatform(hardwareId);
         const isAscend = platform.isAscend;
         const isA5 = platform.isA5;
         const requestedDtype = kvDtype || 'auto';
+        const draftLayers = resolveDSv4DraftLayers(mtp);
         const dtypeSizes = { 'float32': 4, 'float16': 2, 'bfloat16': 2, 'int8': 1 };
         const modelDtype = config.dtype || 'bfloat16';
         const modelDt = dtypeSizes[modelDtype] || 2;
@@ -191,7 +200,7 @@
             if (r === 4) numC4a++; else if (r === 128) numC128a++; else numSwaOnly++;
         }
         const numTotalDecoder = decoderRatios.length;
-        const numTotalLayers = numTotalDecoder + (mtp ? 1 : 0);
+        const numTotalLayers = numTotalDecoder + draftLayers;
 
         let effectiveDtype, mlaRow, swaRow, indexRow;
         if (!isAscend) {
@@ -244,12 +253,13 @@
             hbmBlockDataSize = Math.max(g0Mla, g1Swa, g3C4comp, g4C128comp);
             hbmFormula = `max(G0_MLA=${g0Mla.toLocaleString()}, G1_SWA=${g1Swa.toLocaleString()}, G3_C4comp=${g3C4comp.toLocaleString()}, G4_C128comp=${g4C128comp.toLocaleString()})`;
         } else {
-            // vllm-ascend deepseek_v4/cache_config.py: MTP layers occupy a full
-            // trailing tuple slot (unused page buckets remain padding).
+            // vllm-ascend deepseek_v4/cache_config.py: each draft layer (DSpark=3,
+            // legacy MTP=1) occupies a full trailing tuple slot.
             const tupleBytes = bs * (mlaRow + indexRow);
-            const totalTuples = numLayerTuples + (mtp ? 1 : 0);
+            const totalTuples = numLayerTuples + draftLayers;
+            const draftTag = draftLayers === 3 ? 'DSpark' : 'MTP';
             hbmBlockDataSize = totalTuples * tupleBytes;
-            hbmFormula = `${totalTuples} × ${bs} × (${mlaRow} + ${indexRow})` + (mtp ? ' (incl. +1 MTP tuple)' : '');
+            hbmFormula = `${totalTuples} × ${bs} × (${mlaRow} + ${indexRow})` + (draftLayers > 0 ? ` (incl. +${draftLayers} ${draftTag})` : '');
         }
 
         const c4StateDim = 4 * headDim;
@@ -296,7 +306,7 @@
 
         return {
             bs: bs, isAscend: isAscend, isA5: isA5, platformId: platform.id, platformLabel: platform.label,
-            kvDtype: effectiveDtype, requestedKvDtype: requestedDtype, mtp: mtp, modelDtype: modelDtype,
+            kvDtype: effectiveDtype, requestedKvDtype: requestedDtype, mtp: draftLayers > 0, draftLayers: draftLayers, modelDtype: modelDtype,
             hashBlockSize: hashBlockSize, headDim: headDim, indexHeadDim: indexHeadDim, windowSize: windowSize,
             numC4a: numC4a, numC128a: numC128a, numSwaOnly: numSwaOnly, numTotalDecoder: numTotalDecoder,
             numTotalLayers: numTotalLayers, numLayerTuples: numLayerTuples,

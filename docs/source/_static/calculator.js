@@ -616,7 +616,8 @@ function updateModelInputsVisibility() {
     const showV41PageLayout = !!(config && config.is_dsv41 && platform.isAscend);
     setGroupVisible('hybrid-vllm-block-size-group', !!(config && (config.is_dsv4 || showV41PageLayout)));
     setGroupVisible('hybrid-chunk-prefill-group', !!(config && (config.is_linear_hybrid || config.is_dsv4)));
-    setGroupVisible('hybrid-mtp-group', !!(config && config.mtp_supported));
+    setGroupVisible('dsv4-draft-group', !!(config && config.is_dsv4));
+    setGroupVisible('hybrid-mtp-group', !!(config && config.mtp_supported && !config.is_dsv4));
     updateHybridBlockSizeOptions();
     updateHybridDtypeOptions();
     updateModelSummary(config);
@@ -747,11 +748,11 @@ function updateHybridFormulaReference(modelName) {
         const bs = bsEl ? (parseInt(bsEl.value) || (platform.isAscend ? 128 : 256)) : (platform.isAscend ? 128 : 256);
         const kvDtypeEl = document.getElementById('hybrid-kv-dtype');
         const kvDtype = platform.isAscend ? (kvDtypeEl ? kvDtypeEl.value : 'auto') : 'auto';
-        const mtpEl = document.getElementById('hybrid-mtp');
-        const mtp = mtpEl ? mtpEl.checked : false;
+        const draftEl = document.getElementById('dsv4-draft-mode');
+        const draftMode = draftEl ? draftEl.value : 'dspark';
         let p;
         try {
-            p = deriveDSv4Params(config, bs, platform.id, kvDtype, mtp);
+            p = deriveDSv4Params(config, bs, platform.id, kvDtype, draftMode);
         } catch (e) {
             container.innerHTML = '<div class="warning-box"><strong>Unsupported combination:</strong> ' + e.message + '</div>';
             return;
@@ -1577,7 +1578,8 @@ function calculateDSv4() {
     const platform = getHybridPlatform();
     const isAscend = platform.isAscend;
     let bs = parseInt(document.getElementById('hybrid-base-block-size').value) || (platform.isAscend ? 128 : 256);
-    const mtp = document.getElementById('hybrid-mtp').checked;
+    const draftEl = document.getElementById('dsv4-draft-mode');
+    const draftMode = draftEl ? draftEl.value : 'dspark';
     const tokens = parseInt(document.getElementById('token-input').value) || 4096;
     const batchSize = parseInt(document.getElementById('batch-size').value) || 1;
     const chunkPrefill = parseInt(document.getElementById('hybrid-chunk-prefill').value) || 2048;
@@ -1594,7 +1596,7 @@ function calculateDSv4() {
     }
 
     let p;
-    try { p = deriveDSv4Params(config, bs, platform.id, kvDtype, mtp); } catch (e) { displayError('Unsupported Configuration', e.message); return; }
+    try { p = deriveDSv4Params(config, bs, platform.id, kvDtype, draftMode); } catch (e) { displayError('Unsupported Configuration', e.message); return; }
 
     // UCM dump (0-hit), TP-partitioned → ×1. FA is dumped every hash block in
     // both modes; WA differs:
@@ -1677,7 +1679,7 @@ function calculateDSv4() {
                     <div style="color: var(--text-secondary);">Layers (C4A/C128A/SWA-only):</div>
                     <div style="color: var(--text-primary); font-weight: 500;">${p.numC4a} / ${p.numC128a} / ${p.numSwaOnly} (decoder ${p.numTotalDecoder})</div>
                     <div style="color: var(--text-secondary);">num_layer_tuples:</div>
-                    <div style="color: var(--text-primary); font-weight: 500;">${p.numLayerTuples} (MTP ${p.mtp ? 'on' : 'off'})</div>
+                    <div style="color: var(--text-primary); font-weight: 500;">${p.numLayerTuples}${p.draftLayers > 0 ? ' + ' + p.draftLayers + (p.draftLayers === 3 ? ' DSpark' : ' MTP') : ' (draft off)'}</div>
                     <div style="color: var(--text-secondary);">Base block size:</div>
                     <div style="color: var(--text-primary); font-weight: 500;">${p.bs}</div>
                     <div style="color: var(--text-secondary);">hash_block_size:</div>
@@ -1766,7 +1768,8 @@ function calculateDSv4MaxTokens() {
     const platform = getHybridPlatform();
     const isAscend = platform.isAscend;
     let bs = parseInt(document.getElementById('hybrid-base-block-size').value) || (platform.isAscend ? 128 : 256);
-    const mtp = document.getElementById('hybrid-mtp').checked;
+    const draftEl = document.getElementById('dsv4-draft-mode');
+    const draftMode = draftEl ? draftEl.value : 'dspark';
     const gpuMemoryGiB = parseFloat(document.getElementById('gpu-memory-input').value) || 42;
     const chunkPrefill = parseInt(document.getElementById('hybrid-chunk-prefill').value) || 2048;
 
@@ -1782,7 +1785,7 @@ function calculateDSv4MaxTokens() {
     }
 
     let p;
-    try { p = deriveDSv4Params(config, bs, platform.id, kvDtype, mtp); } catch (e) { displayError('Unsupported Configuration', e.message); return; }
+    try { p = deriveDSv4Params(config, bs, platform.id, kvDtype, draftMode); } catch (e) { displayError('Unsupported Configuration', e.message); return; }
     const totalMemoryBytes = gpuMemoryGiB * Math.pow(1024, 3);
     const hbmBlocks = Math.floor(totalMemoryBytes / p.hbmBlockDataSize);
 
@@ -1841,7 +1844,7 @@ function calculateDSv4MaxTokens() {
                     <div style="color: var(--text-secondary);">Model:</div>
                     <div style="color: var(--text-primary); font-weight: 500;">${modelName.split('/')[1] || modelName}</div>
                     <div style="color: var(--text-secondary);">vLLM block size:</div>
-                    <div style="color: var(--text-primary); font-weight: 500;">${bs} (MTP ${mtp ? 'on' : 'off'})</div>
+                    <div style="color: var(--text-primary); font-weight: 500;">${bs} (${p.draftLayers === 3 ? 'DSpark 3L' : (p.draftLayers > 0 ? 'MTP ' + p.draftLayers + 'L' : 'draft off')})</div>
                     <div style="color: var(--text-secondary);">GPU memory:</div>
                     <div style="color: var(--text-primary); font-weight: 500;">${gpuMemoryGiB} GiB</div>
                     <div style="color: var(--text-secondary);">chunk prefill:</div>
@@ -2572,7 +2575,7 @@ function initializeEventListeners() {
             if (lastCalcMode === 'maxTokens') scheduleRecalculate(false, 'maxTokens');
         });
     }
-    ['dtype-select', 'indexer-precision', 'hybrid-base-block-size', 'hybrid-kv-dtype', 'hybrid-mtp'].forEach(function(id) {
+    ['dtype-select', 'indexer-precision', 'hybrid-base-block-size', 'hybrid-kv-dtype', 'dsv4-draft-mode', 'hybrid-mtp'].forEach(function(id) {
         const el = document.getElementById(id);
         if (el) el.addEventListener('change', function() {
             updateModelInputsVisibility();

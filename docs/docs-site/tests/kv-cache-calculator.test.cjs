@@ -121,8 +121,13 @@ test('DeepSeek V4 A2/A3 vs A5 page tables and row widths', () => {
     assert.equal(a5fp8.waFile, 4206592);
 
     const a5mtp = CORE.deriveDSv4Params(cfg, 128, 'vllm-ascend-a5', 'fp8', true);
-    // vllm-ascend deepseek_v4/cache_config.py: MTP takes a full trailing tuple slot.
+    // vllm-ascend deepseek_v4/cache_config.py: each draft layer takes a full trailing tuple slot.
+    assert.equal(a5mtp.draftLayers, 1);
     assert.equal(a5mtp.hbmBlockDataSize - a5fp8.hbmBlockDataSize, 128 * (608 + 132));
+    const a5dspark = CORE.deriveDSv4Params(cfg, 128, 'vllm-ascend-a5', 'fp8', 'dspark');
+    assert.equal(a5dspark.draftLayers, 3);
+    assert.equal(a5dspark.numTotalLayers, a5fp8.numTotalLayers + 3);
+    assert.equal(a5dspark.hbmBlockDataSize - a5fp8.hbmBlockDataSize, 3 * 128 * (608 + 132));
 });
 
 test('DeepSeek V4 rejects unsupported platform/dtype/block combinations', () => {
