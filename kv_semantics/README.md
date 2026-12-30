@@ -1,0 +1,132 @@
+<!-- Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved. -->
+
+# KVClient
+
+[简体中文](README-zn.md) · [User guide](docs/en/guide/kv-client-user-guide.md) · [Architecture](docs/en/guide/kv-client-design.md) · [Tests](tests/README.md)
+
+KVClient provides asynchronous store, query, load and delete operations for registered memory.
+Start in `kv_semantics/`. This directory builds and runs on its own. The in-memory provider
+requires no storage service. The CPU provider uses libibverbs and a compatible RoCE peer.
+
+## Run a local round trip
+
+Use Linux, a C++17 compiler, CMake 3.18 or newer, POSIX threads, fmt, spdlog and zlib.
+CMake looks for installed development packages first. To use local packages without
+fetching dependencies, set `-DDOWNLOAD_DEPENDENCE=OFF` and supply `CMAKE_PREFIX_PATH`
+if needed. Static dependencies linked into shared libraries must support PIC.
+
+```sh
+cmake -S . -B build/host -DCMAKE_BUILD_TYPE=Release -DBUILD_UNIT_TESTS=ON
+cmake --build build/host --parallel 8
+./build/host/kvclient_roundtrip examples/host.cfg
+./build/host/kvclient_roundtrip examples/host-flat.conf
+./build/host/kvclient_roundtrip
+(cd build/host && ctest --output-on-failure)
+```
+
+The [sample](examples/roundtrip.cc) registers memory, writes a value, queries the key, reads
+the value back under the query epoch, checks it and deletes the key. Each run prints
+`round trip OK` on success. Choose a [sectioned file](examples/host.cfg), a [flat file](examples/host-flat.conf)
+or omit the argument to build `kv::KvClientConfig` in C++. Each instance has its own in-memory data.
+
+The tests include module contracts, links, failure injection and concurrent workloads.
+An installed GoogleTest CMake package enables additional component and metrics tests.
+See [module testing](tests/README.md) to select an individual target.
+
+## Link an application
+
+```sh
+cmake --install build/host --prefix "$PWD/build/sdk"
+```
+
+Include [kv_client.h](include/kv_client.h) and [kv_types.h](include/kv_types.h). Link with
+`kv_client` and deploy `libkv_client.so` and `libkv_metrics.so` together. The public API starts
+at `kv::CreateKvClient()`. The CMake target for applications built in the same project is
+`kvclient::kvclient`.
+
+- Call `Init` with a populated configuration. For files, check the result of
+  `kv::KvClientConfig::LoadFromFile` before calling `Init`.
+- Keep registered buffers valid through completion. A submitted task ID identifies an
+  asynchronous operation. Check both the task result and individual entry results.
+- A caller-side `Wait` timeout consumes the ID and leaves device I/O in progress.
+  Retain the buffers until the outstanding work has drained. Call `Shutdown` before
+  releasing storage that could still be accessed by the device.
+
+## Configure the instance
+
+Sectioned files use source and destination groups. Flat files use `transport.asu_ids` and
+`asu_info.<id>` or `view.config_path`. Set namespace membership explicitly. If a model
+maps keys to derived namespaces, include those names. The [user guide](docs/en/guide/kv-client-user-guide.md)
+covers both file formats, routing and offset mapping.
+Relative `view.config_path` values resolve from the working directory. When adapting a
+`kv-test` file, update this path and select a backend enabled in the current build.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `provider.type` | `FAKE` | Use `FAKE` for in-memory storage or `cpu_roce` for a verbs build. Device backends are disabled. |
+| `io.send.core.num`, `io.prepare.cores.per.send.core`, `io.response.core.num` | 1, 2, 1 | Send threads, workers per sender and response threads. |
+| `batch.io.num`, `sge.group.capacity` | 16, 1024 | Entries per command and slots per group. Group capacity ranges from 32 to 1024. |
+| `max.inflight.wqe`, `max.inflight.node` | 8192, 32 | Shared command and node credits. Use -1 for unlimited nodes. |
+| `qp.num`, `qp.max.inflight.io` | 8, 256 | Data QPs and per-QP entry credits. M900 can use a separate AdminQP with `admin.qp=1`. |
+| `keepalive.timeout.s`, `keepalive.interval.ms` | 5, 100 | Timeout and probe interval. The timeout must exceed the interval to enable probes. |
+| `reconnection.interval.s` | 5,10,30,60 | Reconnect backoff. Subsequent attempts use the last delay. |
+| `io.send.timeout.ms` | 1000 | Time a subtask can wait for a usable route after entering the error queue. |
+| `busy.duration.s` | 1 | Delay before one retry after the peer explicitly rejects a command as busy. |
+| `wait_timeout_ms` | 100 | Caller wait limit when the timeout argument is zero. |
+
+For a file-backed view, use `view.mode=1` and `view.file`. Publish a complete snapshot by
+atomic replacement and increase the epoch on each update.
+
+```text
+epoch 101
+node 7 127.0.0.1 8001
+node 8 127.0.0.1 8002
+kvns demo 7 8
+```
+
+The default `snapshot.capacity` is four versions. Local processes can share the view via
+`view.exchange.name`, and processes on separate hosts can use `view.master.file` on a shared
+file system with atomic replacement. Sharing a view does not share in-memory values.
+
+## Providers
+
+The [provider directory](src/provider/) separates implementations by device and transport.
+
+| Module | Current support |
+| --- | --- |
+| [fake](src/provider/fake/) | In-memory backend for local tests. |
+| [cpu_roce](src/provider/cpu_roce/) | Host RoCE implementation using libibverbs. |
+| [aiv_roce](src/provider/aiv_roce/) | AIV RoCE contracts and device declarations. |
+| [aiv_ub](src/provider/aiv_ub/) and [aicpu_ub](src/provider/aicpu_ub/) | UB sources kept outside the host build. Both use [ub_common](src/provider/ub_common/). |
+
+Configuration accepts `CPU-RoCE` and `NPU-RoCE` as aliases for `cpu_roce` and `aiv_roce`.
+The names `AIV` and `AICPU` refer to the UB backends. Selecting a disabled backend returns
+`UNSUPPORTED`. C++ callers can select `kv::TransProviderType::CPU_ROCE` in each transport
+entry. Use the same provider across the instance.
+
+## CPU-RoCE
+
+Install the libibverbs development package and a driver for the selected RDMA device.
+
+```sh
+cmake -S . -B build/roce -DCMAKE_BUILD_TYPE=Release \
+  -DKVCLIENT_ENABLE_CPU_ROCE=ON -DBUILD_UNIT_TESTS=ON
+cmake --build build/roce --parallel 8
+(cd build/roce && ctest --output-on-failure)
+```
+
+For local protocol testing, follow the [Soft-RoCE guide](tests/rxe/README.md). For a physical
+peer, copy [cpu_roce.cfg](examples/cpu_roce.cfg) and set the source IP, GID index, device port,
+peer endpoint and node ID. Use only an isolated test namespace. The sample writes and deletes
+`demo/example-key`. Run `./build/roce/kvclient_roundtrip` with that copy as its argument.
+
+The [control channel](src/provider/cpu_roce/connection.cc) requires an 8-byte key capability matching
+the SDK. The [encoder](src/buffer/kv_protocol.cc) clears the remaining eight bytes in each
+16-byte protocol slot. The CPU path rejects all-zero keys. The sender chains SEND requests
+per QP and sets `rflag`. The peer uses RDMA WRITE for responses. Local CQEs reclaim send
+resources. The response loop settles commands and returns credits. An explicit busy rejection
+can return the original slices to the same worker. A timeout alone never authorizes replaying a write.
+
+For physical deployment, verify device and GID selection, negotiated limits, memory registration,
+DMA visibility, QP drain and reconnection with the target peer. Software RoCE exercises a software
+device and a test appliance.
