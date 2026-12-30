@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 set(KVCLIENT_MODULE "all" CACHE STRING "Module to check or all")
-set(modules common view router scheduler connection buffer cpu_roce fake pipeline transport worker completion)
+set(modules common view router scheduler connection buffer cpu_roce aiv_roce fake pipeline transport worker completion)
 if(NOT KVCLIENT_MODULE STREQUAL "all" AND NOT KVCLIENT_MODULE IN_LIST modules)
     message(FATAL_ERROR "Unknown KVCLIENT_MODULE: ${KVCLIENT_MODULE}")
 endif()
@@ -56,6 +56,7 @@ kvclient_module(scheduler scheduler.h scheduler/scheduler_impl.h)
 kvclient_module(connection connection_manager.h connection/connection_manager_impl.h)
 kvclient_module(buffer buffer_manager.h buffer/buffer_manager_impl.h)
 kvclient_module(cpu_roce cpu_roce_provider.h provider/cpu_roce/cpu_roce_provider_impl.h)
+kvclient_module(aiv_roce aiv_roce_provider.h provider/aiv_roce/aiv_roce_provider_impl.h provider/aiv_roce/device.h)
 if("fake" IN_LIST selected_modules)
     kvclient_probe(kvclient_fake kvclient/fake_provider.h)
 endif()
