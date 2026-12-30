@@ -56,7 +56,30 @@ if(NOT KVCLIENT_MODULE STREQUAL "all")
     return()
 endif()
 
-add_subdirectory(src)
+if(BUILD_MOONCAKE_PLUGIN)
+    # find_path skips the prefix search when its cache entry is empty.
+    if(MOONCAKE_PLUGIN_INCLUDE_DIR STREQUAL "")
+        unset(MOONCAKE_PLUGIN_INCLUDE_DIR CACHE)
+    endif()
+    find_path(MOONCAKE_PLUGIN_INCLUDE_DIR
+        NAMES external_store_plugin.h
+        PATH_SUFFIXES storage/external mooncake_store mooncake_store/storage/external
+        DOC "Directory containing Mooncake's external_store_plugin.h")
+    if(NOT EXISTS "${MOONCAKE_PLUGIN_INCLUDE_DIR}/external_store_plugin.h")
+        message(FATAL_ERROR
+            "The Mooncake plugin requires external_store_plugin.h. "
+            "Set MOONCAKE_PLUGIN_INCLUDE_DIR to its directory or set BUILD_MOONCAKE_PLUGIN=OFF.")
+    endif()
+
+    add_library(kvclient_mooncake_plugin SHARED src/mooncake/kvclient_plugin.cc)
+    target_include_directories(kvclient_mooncake_plugin PRIVATE "${MOONCAKE_PLUGIN_INCLUDE_DIR}")
+    target_link_libraries(kvclient_mooncake_plugin PRIVATE kv_client)
+    set_target_properties(kvclient_mooncake_plugin PROPERTIES INSTALL_RPATH "$ORIGIN")
+    install(TARGETS kvclient_mooncake_plugin
+            LIBRARY DESTINATION "${KV_CLIENT_INSTALL_LIBDIR}" COMPONENT ucm)
+    install(FILES kv_test/mooncake.env.example
+            DESTINATION "${KV_CLIENT_INSTALL_LIBDIR}" COMPONENT ucm)
+endif()
 
 if(BUILD_UNIT_TESTS)
     if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
@@ -64,5 +87,15 @@ if(BUILD_UNIT_TESTS)
     endif()
     if(TARGET GTest::gtest_main)
         add_subdirectory(tests)
+    endif()
+    if(BUILD_MOONCAKE_PLUGIN)
+        set(KVCLIENT_CONFIG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
+        configure_file(tests/mooncake/provider.conf.in mooncake-test.conf @ONLY)
+        add_executable(kvclient_mooncake_abi tests/mooncake/plugin_abi.cc)
+        target_include_directories(kvclient_mooncake_abi PRIVATE tests "${MOONCAKE_PLUGIN_INCLUDE_DIR}")
+        target_link_libraries(kvclient_mooncake_abi PRIVATE kvclient_mooncake_plugin)
+        add_test(NAME kvclient_mooncake_abi
+                 COMMAND kvclient_mooncake_abi "${CMAKE_CURRENT_BINARY_DIR}/mooncake-test.conf")
+        set_tests_properties(kvclient_mooncake_abi PROPERTIES TIMEOUT 45)
     endif()
 endif()

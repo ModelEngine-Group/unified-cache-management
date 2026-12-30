@@ -32,6 +32,24 @@ cmake --build "$build" -j8
 - `KVCLIENT_MODULE=transport` 同时构建 Worker、Pipeline、Completion。单跑一个模块可以用 `ctest -L '^worker$'` 这样的精确标签。
 - `BUILD_UNIT_TESTS=OFF` 排除桩和可执行测试。默认的 `all` 还保留独立的静态契约和头文件检查。
 
+## Mooncake 插件 ABI
+
+将 `MOONCAKE_PLUGIN_INCLUDE_DIR` 设为 Mooncake 公共头文件 `external_store_plugin.h` 所在目录。
+[ABI 测试](mooncake/plugin_abi.cc) 通过共享库导出的函数表调用插件，使用内存中的 Provider，
+只依赖 Mooncake 的这个头文件。
+
+```sh
+cmake -S . -B build/kvclient-mooncake -DKVCLIENT_MODULE=all \
+    -DBUILD_UNIT_TESTS=ON -DBUILD_MOONCAKE_PLUGIN=ON \
+    -DMOONCAKE_PLUGIN_INCLUDE_DIR="$MOONCAKE_PLUGIN_INCLUDE_DIR"
+cmake --build build/kvclient-mooncake --target kvclient_mooncake_abi -j8
+(cd build/kvclient-mooncake && ctest -R '^kvclient_mooncake_abi$' --output-on-failure)
+```
+
+测试注册主机内存，读写完整对象和指定区间，检查混合查询结果与输入的对应关系，删除已存对象后再次查询并确认未命中。
+测试还将 SDK 默认等待时间设为 1 毫秒并提交大批量查询。插件等待任务完成后才允许调用方释放已注册的缓冲区。
+如果 Provider 对删除不存在的键也返回成功，插件无法区分该情况和实际删除成功，也就无法为该键返回 `MC_STORE_MISSING`。
+
 ## 验证清单
 
 | 模块 | 主要行为 |

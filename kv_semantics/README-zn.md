@@ -114,4 +114,4 @@ cmake --build build/roce --parallel 8
 仅凭超时不会自动重放写入请求。
 
 真实部署需在目标环境核验网卡与 GID 选择、能力协商、内存注册、DMA 可见性、QP 排空和重连。
-Soft-RoCE 使用软件设备和模拟盘框。
+Soft-RoCE 使用软件设备和模拟盘框。可选存储插件见 [Mooncake 部署指南](docs/zh/guide/mooncake-deployment-zn.md)。

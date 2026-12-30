@@ -11,6 +11,7 @@ operation and returns per-entry results in input order, even when nodes finish o
 ![KVClient in the data path between an application and storage](../../assets/kv-client-architecture-en.svg)
 
 The diagram shows potential callers. The client can run independently of a framework or ASUStore.
+The [Mooncake plugin](mooncake-deployment.md) is an optional adapter.
 
 ## From a request to a result
 

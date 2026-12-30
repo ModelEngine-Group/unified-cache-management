@@ -129,4 +129,4 @@ can return the original slices to the same worker. A timeout alone never authori
 
 For physical deployment, verify device and GID selection, negotiated limits, memory registration,
 DMA visibility, QP drain and reconnection with the target peer. Software RoCE exercises a software
-device and a test appliance.
+device and a test appliance. For the optional store plugin see [Mooncake deployment](docs/en/guide/mooncake-deployment.md).

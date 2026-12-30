@@ -12,6 +12,7 @@ find_library(mooncake_test_store NAMES mooncake_store
 find_path(mooncake_test_ylt NAMES ylt/util/tl/expected.hpp HINTS "${host_yaLanTingLibs_SOURCE_DIR}/include" REQUIRED)
 find_package(glog REQUIRED)
 
+set(KVCLIENT_CONFIG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 configure_file(provider.conf.in provider.conf @ONLY)
 add_executable(kvclient_mooncake_plugin_test plugin_round_trip_test.cc)
 target_compile_features(kvclient_mooncake_plugin_test PRIVATE cxx_std_20)
@@ -23,7 +24,7 @@ target_include_directories(kvclient_mooncake_plugin_test SYSTEM PRIVATE
     "${mooncake_test_ylt}"
     "${mooncake_test_ylt}/ylt/thirdparty"
     "${mooncake_test_ylt}/ylt/standalone")
-target_link_libraries(kvclient_mooncake_plugin_test PRIVATE "${mooncake_test_store}" gtest_main glog::glog ${CMAKE_DL_LIBS})
+target_link_libraries(kvclient_mooncake_plugin_test PRIVATE "${mooncake_test_store}" GTest::gtest_main glog::glog ${CMAKE_DL_LIBS})
 target_compile_definitions(kvclient_mooncake_plugin_test PRIVATE
     KVCLIENT_MOONCAKE_PLUGIN="$<TARGET_FILE:kvclient_mooncake_plugin>"
     KVCLIENT_TEST_CONFIG="${CMAKE_CURRENT_BINARY_DIR}/provider.conf")

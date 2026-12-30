@@ -10,6 +10,7 @@ KVClient 在调用方进程内执行请求。应用提供键、命名空间和�
 ![KVClient 在应用和存储节点之间的数据通路](../../assets/kv-client-architecture.svg)
 
 图中列出了可能的调用方。客户端可独立于推理框架和 ASUStore 运行。
+[Mooncake 插件](mooncake-deployment-zn.md) 是可选的适配器。
 
 ## 从请求到结果
 

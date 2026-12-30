@@ -20,9 +20,10 @@ target_link_libraries(kvclient_metrics_gtest PRIVATE
 add_test(NAME kvclient_metrics_gtest COMMAND kvclient_metrics_gtest)
 set_tests_properties(kvclient_metrics_gtest PROPERTIES LABELS "metrics;ut" TIMEOUT 90)
 
-if(TARGET kvclient_mooncake_plugin AND BUILD_KV_CLIENT_PROVIDER_FAKE AND RUNTIME_ENVIRONMENT STREQUAL "simu")
+if(TARGET kvclient_mooncake_plugin)
     set(MOONCAKE_BUILD_DIR "" CACHE PATH "Matching Mooncake Store build for the plugin integration test")
     if(MOONCAKE_BUILD_DIR)
+        include(GoogleTest)
         add_subdirectory(mooncake)
     endif()
 endif()

@@ -41,6 +41,28 @@ cmake --build "$build" -j8
 - `BUILD_UNIT_TESTS=OFF` excludes stubs and executable tests. The default `all`
   selection retains compile-time contracts and standalone header checks.
 
+## Mooncake plugin ABI
+
+Set `MOONCAKE_PLUGIN_INCLUDE_DIR` to the directory containing Mooncake's
+`external_store_plugin.h`. The [ABI test](mooncake/plugin_abi.cc) calls the
+shared plugin through its exported function table. It uses the in-memory provider
+and requires only the public header from Mooncake.
+
+```sh
+cmake -S . -B build/kvclient-mooncake -DKVCLIENT_MODULE=all \
+    -DBUILD_UNIT_TESTS=ON -DBUILD_MOONCAKE_PLUGIN=ON \
+    -DMOONCAKE_PLUGIN_INCLUDE_DIR="$MOONCAKE_PLUGIN_INCLUDE_DIR"
+cmake --build build/kvclient-mooncake --target kvclient_mooncake_abi -j8
+(cd build/kvclient-mooncake && ctest -R '^kvclient_mooncake_abi$' --output-on-failure)
+```
+
+The test registers host memory, writes and reads whole objects and ranges, checks
+mixed query results in input order, removes a stored object and verifies the miss.
+It also submits a large batch with a 1 ms SDK wait default. The plugin waits for
+task completion before the caller can release buffers. If the provider returns success for an
+already absent key, the plugin cannot distinguish that removal from a successful
+deletion or report `MC_STORE_MISSING` for it.
+
 ## Coverage
 
 | Module | What the tests check |
