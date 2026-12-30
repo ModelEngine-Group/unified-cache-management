@@ -55,7 +55,6 @@
     </style>
   {% endif %}
   <link rel="stylesheet" href="https://unpkg.com/katex@0.16.11/dist/katex.min.css">
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Jost:wght@300;400;500;600;700&display=swap">
   <style>
     /* Light-mode header: white background with dark text and dark logo.
        Dark mode keeps the slate header untouched. */
@@ -89,20 +88,16 @@
     [data-md-color-scheme="default"] .md-tabs__link { color: rgba(0,0,0,.65); }
     [data-md-color-scheme="default"] .md-tabs__link--active,
     [data-md-color-scheme="default"] .md-tabs__link:hover { color: rgba(0,0,0,.9); }
-    /* Sidebars and header use Jost; body content uses the theme font (Inter) */
-    .md-header, .md-nav, .md-sidebar, .md-toc, .md-tabs {
-      --md-text-font-family: "Jost", system-ui, -apple-system, "Segoe UI",
-        Roboto, "Noto Sans", "Liberation Sans", Arial, sans-serif;
-      font-family: var(--md-text-font-family);
+    /* Header and top tabs share the Inter + CJK stack from extra.css. */
+    .md-header, .md-tabs {
       font-size: 0.85rem;
     }
     /* Slightly smaller body content */
     .md-typeset { font-size: 0.72rem; line-height: 1.55; }
-    /* Bolder and larger top bar; sidebar sub-navs get progressively smaller */
+    /* Bolder and larger top bar; sidebar nav keeps the theme size per level */
     .md-header { font-weight: 700; font-size: 0.92rem; }
     .md-header .md-header__topic,
     .md-header .md-tabs__link { font-weight: 700; }
-    .md-nav .md-nav { font-size: 0.9em; }
   </style>
 {% endblock %}
 

@@ -30,6 +30,7 @@ extra_javascript:
   - assets/tabs-toc.js
   - assets/model_tour_toc.js
   - assets/model-tour-selector.js
+  - assets/nav_expand.js
 
 theme:
   name: material
@@ -50,9 +51,7 @@ theme:
     - content.tabs.link
     - content.action.edit
     - content.action.view
-  font:
-    text: Inter
-    code: JetBrains Mono
+  font: false
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
