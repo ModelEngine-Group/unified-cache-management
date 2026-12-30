@@ -21,29 +21,24 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
-#ifndef KV_SEMANTICS_RUNTIME_ASCEND_BUFFER_H
-#define KV_SEMANTICS_RUNTIME_ASCEND_BUFFER_H
+#ifndef KV_SEMANTICS_RUNTIME_ASCEND_TRANS_H
+#define KV_SEMANTICS_RUNTIME_ASCEND_TRANS_H
 
-#include "buffer.h"
+#include "common/runtime/trans.h"
 
 namespace kv::runtime {
 
-Status RegisterHostBuffer(void* host, size_t size, void** pDevice);
-void UnregisterHostBuffer(void* host);
-
-class AscendBuffer : public Buffer {
+class AscendTrans : public Trans {
 public:
-    std::shared_ptr<void> MakeDeviceBuffer(size_t size) override;
-    std::shared_ptr<void> MakeHostBuffer(size_t size) override;
+    Status DeviceToHost(void* device, void* host, size_t size) override;
+    Status DeviceToHost(void* device[], void* host[], size_t size, size_t number) override;
+    Status DeviceToHost(void* device[], void* host, size_t size, size_t number) override;
 
-    bool SupportsDeviceMappedHostBuffer() const override { return true; }
-    std::shared_ptr<void> MakeDeviceMappedHostBuffer(size_t size) override;
-
-    bool SupportsHostMappedDeviceBuffer() const override { return true; }
-    std::shared_ptr<void> MakeHostMappedDeviceBuffer(size_t size,
-                                                     void** pDevice = nullptr) override;
+    Status HostToDevice(void* host, void* device, size_t size) override;
+    Status HostToDevice(void* host[], void* device[], size_t size, size_t number) override;
+    Status HostToDevice(void* host, void* device[], size_t size, size_t number) override;
 };
 
 }  // namespace kv::runtime
 
-#endif  // KV_SEMANTICS_RUNTIME_ASCEND_BUFFER_H
+#endif  // KV_SEMANTICS_RUNTIME_ASCEND_TRANS_H

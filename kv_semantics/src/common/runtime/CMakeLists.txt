@@ -1,7 +1,7 @@
 if(RUNTIME_ENVIRONMENT STREQUAL "simu")
     add_subdirectory(simu)
 elseif(RUNTIME_ENVIRONMENT STREQUAL "ascend")
-    add_subdirectory(ascend)
+    add_subdirectory(../../provider/ub_common/ascend ascend)
 elseif(RUNTIME_ENVIRONMENT STREQUAL "cuda")
     add_subdirectory(cuda)
 else()

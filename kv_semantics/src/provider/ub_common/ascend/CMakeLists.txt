@@ -21,8 +21,8 @@ target_link_libraries(kv_buffer_runtime
 )
 target_include_directories(kv_buffer_runtime
     PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/..
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../..
         ${CMAKE_CURRENT_SOURCE_DIR}/../../../../include
-        ${CMAKE_CURRENT_SOURCE_DIR}/../../logger
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../common/logger
 )
 target_compile_definitions(kv_buffer_runtime PRIVATE SPDLOG_FMT_EXTERNAL)

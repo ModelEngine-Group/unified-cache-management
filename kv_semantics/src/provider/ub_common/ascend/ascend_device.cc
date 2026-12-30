@@ -27,8 +27,8 @@
 #include <string>
 #include "ascend_buffer.h"
 #include "ascend_trans.h"
-#include "device.h"
-#include "event.h"
+#include "common/runtime/device.h"
+#include "common/runtime/event.h"
 #include "kv_types.h"
 
 namespace kv::runtime {
