@@ -254,12 +254,13 @@ client.namespace_value_sizes=default:4096
 Mooncake Master 可沿用原有的启动方式、监听地址和端口。
 将以下环境变量加入**创建进程内 Mooncake Client（`RealClient`）的推理进程启动脚本**中；多节点部署时须传递给每个 worker（若采用独立 Store Client 守护进程配合 IPC `DummyClient` 的部署形态，则须配置在独立 Store Client 守护进程侧）：
 
-第 2.2 节将插件和三个 SDK 依赖库一起安装到 `$CODE_ROOT/install/` 下的平台库目录。将 `MC_EXTERNAL_STORE_PLUGIN` 设为插件在该 worker 上的实际绝对路径。下例的 `CMAKE_INSTALL_LIBDIR` 为 `lib`，若配置为 `lib64` 等其他目录，请使用对应路径。
+第 2.2 节将插件和三个 SDK 依赖库一起安装到 `$CODE_ROOT/install/` 下的平台库目录。在各 worker 上将 `MC_EXTERNAL_STORE_BACKEND` 设为 `plugin`，并在 `MC_EXTERNAL_STORE_OPTIONS` 中传入 `plugin_path`（须包含 `/`）和 `config_path`；不设置 `MC_EXTERNAL_STORE_BACKEND` 时仅使用 Mooncake 原生存储。下例的 `CMAKE_INSTALL_LIBDIR` 为 `lib`，若配置为 `lib64` 等其他目录，请使用对应路径。
 
 ```bash
 export SDK_CONFIG="${SDK_CONFIG:-$HOME/kvclient-mooncake/run/kvclient.conf}"  # 替换为该 worker 上的实际路径
-export MC_EXTERNAL_STORE_PLUGIN="${CODE_ROOT:-$HOME/kvclient-mooncake}/install/lib/libkvclient_mooncake_plugin.so"
-export MC_EXTERNAL_STORE_OPTIONS="{\"config_path\":\"$SDK_CONFIG\"}"
+export PLUGIN_PATH="${CODE_ROOT:-$HOME/kvclient-mooncake}/install/lib/libkvclient_mooncake_plugin.so"
+export MC_EXTERNAL_STORE_BACKEND=plugin
+export MC_EXTERNAL_STORE_OPTIONS="{\"plugin_path\":\"$PLUGIN_PATH\",\"config_path\":\"$SDK_CONFIG\"}"
 ```
 
 引擎原有的 Mooncake 配置保持不变，继续提供 Master 地址、传输协议与本地缓冲区参数。若需隔离验证 KVClient 外部读回（避免读请求直接命中 Mooncake 内存池），可在启动服务前将各节点 Mooncake 配置中的 `global_segment_size` 设为 `0`，同时保持 `local_buffer_size` 非 `0`。

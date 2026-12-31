@@ -194,7 +194,10 @@ if(BUILD_MOONCAKE_PLUGIN)
     add_library(kvclient_mooncake_plugin SHARED mooncake/kvclient_plugin.cc)
     target_include_directories(kvclient_mooncake_plugin PRIVATE "${MOONCAKE_PLUGIN_INCLUDE_DIR}")
     target_link_libraries(kvclient_mooncake_plugin PRIVATE kv_client)
-    set_target_properties(kvclient_mooncake_plugin PROPERTIES INSTALL_RPATH "$ORIGIN")
+    set_target_properties(kvclient_mooncake_plugin PROPERTIES
+        INSTALL_RPATH "$ORIGIN"
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN YES)
     install(TARGETS kvclient_mooncake_plugin
             LIBRARY DESTINATION "${KV_CLIENT_INSTALL_LIBDIR}" COMPONENT ucm)
     install(FILES ../kv_test/mooncake.env.example
