@@ -218,7 +218,13 @@ def _apply_summary(states: list[Any]) -> dict[str, Any]:
 
 
 def _aggregate_states(states: list[Any]) -> dict[str, Any]:
-    """Normalize per-EngineCore switch state and aggregate it for the API."""
+    """Normalize per-EngineCore switch state and aggregate it for the API.
+
+    ``enabled`` and ``mode`` are two views of one enum value, so a reply that
+    carries both but disagrees is a connector bug and is rejected instead of
+    being silently resolved in favour of ``enabled``. A reply that carries
+    only one of the two is accepted and completed from the other.
+    """
     if not states:
         raise ValueError("no EngineCore returned UCM runtime mode state")
 
@@ -228,18 +234,24 @@ def _aggregate_states(states: list[Any]) -> dict[str, Any]:
             raise ValueError("unexpected UCM runtime mode state from EngineCore")
         enabled = raw.get("enabled")
         mode = raw.get("mode")
-        if not isinstance(enabled, bool) and isinstance(mode, str):
-            parsed = parse_runtime_mode(mode)
-            if parsed is not None:
-                enabled = parsed is UCMRuntimeMode.ENABLED
-        if isinstance(enabled, bool):
-            mode = (
-                UCMRuntimeMode.ENABLED.value
-                if enabled
-                else UCMRuntimeMode.DISABLED.value
+        parsed = parse_runtime_mode(mode) if isinstance(mode, str) else None
+        if isinstance(mode, str) and parsed is None:
+            raise ValueError(
+                "EngineCore reported an unknown runtime mode state: " f"mode={mode!r}"
             )
-        if not isinstance(enabled, bool) or not isinstance(mode, str):
+        if isinstance(enabled, bool):
+            if parsed is not None and enabled is not (parsed is UCMRuntimeMode.ENABLED):
+                raise ValueError(
+                    "EngineCore reported a conflicting runtime mode state: "
+                    f"enabled={enabled!r}, mode={mode!r}"
+                )
+        elif parsed is not None:
+            enabled = parsed is UCMRuntimeMode.ENABLED
+        else:
             raise ValueError("unexpected UCM runtime mode state from EngineCore")
+        mode = (
+            UCMRuntimeMode.ENABLED.value if enabled else UCMRuntimeMode.DISABLED.value
+        )
         engines.append(
             {
                 "engine_id": raw.get("engine_id"),

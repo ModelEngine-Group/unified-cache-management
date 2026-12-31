@@ -334,6 +334,36 @@ class TestRuntimeModeHttpService:
             {"index": 0, "error": "RuntimeError: engine core is dead"}
         ]
 
+    def test_conflicting_enabled_and_mode_state_returns_500(self):
+        core = FakeEngineCore(_enabled_state(mode="disabled", enabled=True))
+        service = RuntimeModeHttpService(FakeEngineClient(core))
+        status, body = asyncio.run(service.get_state())
+        assert status == 500
+        assert "conflicting runtime mode state" in body["detail"]
+        assert "enabled=True" in body["detail"] and "mode='disabled'" in body["detail"]
+
+    def test_unknown_mode_string_returns_500(self):
+        core = FakeEngineCore(_enabled_state(mode="lite", enabled=True))
+        service = RuntimeModeHttpService(FakeEngineClient(core))
+        status, body = asyncio.run(service.get_state())
+        assert status == 500
+        assert "unknown runtime mode state" in body["detail"]
+
+    def test_single_view_of_state_is_completed_from_the_other(self):
+        only_mode = FakeEngineCore(_enabled_state(enabled=None, mode="disabled"))
+        status, body = asyncio.run(
+            RuntimeModeHttpService(FakeEngineClient(only_mode)).get_state()
+        )
+        assert status == 200
+        assert body["mode"] == "disabled"
+
+        only_enabled = FakeEngineCore(_enabled_state(mode=None, enabled=False))
+        status, body = asyncio.run(
+            RuntimeModeHttpService(FakeEngineClient(only_enabled)).get_state()
+        )
+        assert status == 200
+        assert body["mode"] == "disabled"
+
     def test_unsupported_connector_get_ok_and_post_409(self):
         core = FakeEngineCore(
             _enabled_state(supported=False, connector="UCMLiteConnector")
