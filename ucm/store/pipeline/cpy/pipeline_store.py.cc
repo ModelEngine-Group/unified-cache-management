@@ -314,6 +314,7 @@ PYBIND11_MODULE(ucmpipelinestore, m)
     m.attr("version") = UCM_PROJECT_VERSION;
     m.attr("commit_id") = UCM_COMMIT_ID;
     m.attr("build_type") = UCM_BUILD_TYPE;
+    m.attr("runtime_environment") = UCM_RUNTIME_ENVIRONMENT;
     auto errors = py::module_::import("ucm.store.pipeline.errors");
     py::register_exception<StoreNotFoundError>(m, "StoreNotFoundError",
                                                errors.attr("StoreNotFoundError").ptr());

@@ -24,6 +24,14 @@ Use `--mode inspect` for structure checks or `--mode roundtrip` for storage IO.
 See the [sglang-model-check README](ucm_toolkit/tools/sglang_model_check/README.md)
 for usage and validation scope.
 
+`vllm-model-check` checks MRV2 parallel KV layout and UCM cache roundtrips
+through vLLM 0.34.0 EngineCore using local model metadata. Fixed Ascend
+and CUDA deployments use the native v1 UcmPipelineStore. Set
+`--kv-device cpu` with a `simu` build to keep KV on the host.
+See the
+[vllm-model-check README](ucm_toolkit/tools/vllm_model_check/README.md)
+for setup and matrix commands.
+
 ## KV cache inspection
 
 `kv-cache-check` uses the versioned JSON exported by a serving Connector to
