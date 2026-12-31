@@ -168,5 +168,6 @@ EngineCore / Scheduler 进程
 | GET 返回 503 | 确认 vLLM API Server 使用标准 engine client，且其 `engine_client.engine_core` 可达、EngineCore 正在运行。 |
 | GET 返回 404 | 路由未挂载；确认 `ENABLE_UCM_PATCH=1`，且 vLLM API Server 布局属于上述支持的模块路径。 |
 | `supported: false` / POST 返回 409 | 所选内部连接器未实现调度侧门控（见“范围与限制”）；请使用标准 `UCMConnector` direct/layer-wise 部署。 |
-| POST 返回 503 | EngineCore RPC 失败或超时；检查 API Server 日志及 EngineCore 是否仍在运行。 |
+| POST 返回 415 | 使用 `Content-Type: application/json` 发送 JSON 对象请求体。 |
+| POST 返回 503 | EngineCore RPC 失败或超时；检查 `failed_engines`、API Server 日志及 EngineCore 是否仍在运行。若 `engines` 中列出了 core，说明切换已部分生效：先 `GET` 核对状态，或用相同请求体重试，再考虑切换为其他目标值。 |
 | 重启后模式恢复旧值 | 符合预期：开关只在内存中，启动值来自 `runtime_mode`。 |

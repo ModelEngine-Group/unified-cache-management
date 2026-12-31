@@ -57,6 +57,11 @@ _PATCH_MARK = "_ucm_runtime_mode_http_patched"
 _ENGINE_CORE_PATCH_MARK = "_ucm_runtime_mode_engine_core_patched"
 
 
+def _is_json_content_type(request: Any) -> bool:
+    content_type = request.headers.get("content-type", "")
+    return content_type.split(";", 1)[0].strip().lower() == "application/json"
+
+
 def install_runtime_mode_http_routes(app: Any, service: Any = None):
     """Attach GET/POST ``/v1/ucm/runtime_mode`` to a FastAPI app.
 
@@ -83,9 +88,14 @@ def install_runtime_mode_http_routes(app: Any, service: Any = None):
 
     @router.post(ROUTE_PATH)
     async def set_runtime_mode(request: Request):
+        if not _is_json_content_type(request):
+            return JSONResponse(
+                status_code=415,
+                content={"detail": "Content-Type must be application/json"},
+            )
         try:
             payload = await request.json()
-        except Exception:
+        except ValueError:
             return JSONResponse(
                 status_code=400,
                 content={"detail": "request body must be valid JSON"},

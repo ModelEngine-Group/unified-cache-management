@@ -792,6 +792,21 @@ def _fastapi_deps():
     return FastAPI, TestClient
 
 
+def test_json_content_type_helper():
+    from ucm.integration.vllm.patch.runtime_mode_http_patch import (
+        _is_json_content_type,
+    )
+
+    request = SimpleNamespace(
+        headers={"content-type": "application/json; charset=utf-8"}
+    )
+    assert _is_json_content_type(request)
+    assert not _is_json_content_type(
+        SimpleNamespace(headers={"content-type": "text/plain"})
+    )
+    assert not _is_json_content_type(SimpleNamespace(headers={}))
+
+
 class TestRuntimeModeHttpRoutes:
     def test_routes_get_post_and_idempotent(self):
         FastAPI, TestClient = _fastapi_deps()
@@ -834,6 +849,32 @@ class TestRuntimeModeHttpRoutes:
             headers={"content-type": "application/json"},
         )
         assert response.status_code == 400
+
+    def test_post_requires_json_content_type(self):
+        FastAPI, TestClient = _fastapi_deps()
+        from ucm.integration.vllm.patch.runtime_mode_http_patch import (
+            install_runtime_mode_http_routes,
+        )
+
+        core = FakeEngineCore()
+        app = FastAPI()
+        app.state.engine_client = FakeEngineClient(core)
+        install_runtime_mode_http_routes(app)
+        client = TestClient(app)
+        response = client.post(
+            ROUTE_PATH,
+            content='{"enabled": false}',
+            headers={"content-type": "text/plain"},
+        )
+        assert response.status_code == 415
+        assert core.state["mode"] == "enabled"
+        response = client.post(
+            ROUTE_PATH,
+            content='{"enabled": false}',
+            headers={"content-type": "application/json; charset=utf-8"},
+        )
+        assert response.status_code == 200
+        assert core.state["mode"] == "disabled"
 
     def test_route_without_engine_client_returns_503(self):
         FastAPI, TestClient = _fastapi_deps()

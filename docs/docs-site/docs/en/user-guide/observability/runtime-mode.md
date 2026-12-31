@@ -168,5 +168,6 @@ The scheduler also logs each transition (`UCM runtime mode switched ENABLED -> D
 | GET returns 503 | Confirm the vLLM API server is using the standard engine client with a live EngineCore (`engine_client.engine_core`). |
 | GET returns 404 | The route was not mounted; confirm `ENABLE_UCM_PATCH=1` and that the engine uses a supported vLLM API-server layout. |
 | `supported: false` / POST returns 409 | The selected inner connector does not implement the scheduler gate (see "Scope and limitations"). Use a standard `UCMConnector` direct/layer-wise deployment. |
-| POST returns 503 | The EngineCore RPC failed or timed out; check the API-server log and whether EngineCore is still running. |
+| POST returns 415 | Send `Content-Type: application/json` with a JSON object body. |
+| POST returns 503 | The EngineCore RPC failed or timed out; check `failed_engines`, the API-server log, and whether EngineCore is still running. If any core is listed in `engines`, the switch partially applied: `GET` the state or retry the same payload before issuing a different one. |
 | Mode returns to the old value after restart | Expected: the switch is in memory only; the startup value comes from `runtime_mode`. |

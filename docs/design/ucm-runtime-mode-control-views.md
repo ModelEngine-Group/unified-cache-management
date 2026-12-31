@@ -18,8 +18,8 @@
 
 | 接口/配置 | 关键输入 | 关键输出 / 约束 |
 | --- | --- | --- |
-| `GET /v1/ucm/runtime_mode` | 无业务参数；复用 vLLM API Key 鉴权 | `200`：`mode`、`supported`、`engines`；`503`：engine client/RPC 不可用或超时；`404`：路由未安装 |
-| `POST /v1/ucm/runtime_mode` | `{"enabled": bool}` 或 `{"mode": "enabled\|disabled"}` | `200`：状态 + `applied`、`changed`、`previous_mode`；`400`：非法/冲突；`409`：不支持；`503`：RPC 失败/超时（10 秒） |
+| `GET /v1/ucm/runtime_mode` | 无业务参数；复用 vLLM API Key 鉴权 | `200`：`mode`、`supported`、`engines`；`503`：engine client/RPC 不可用或超时（多 core 部分失败时带成功 `engines` 与 `failed_engines`）；`404`：路由未安装 |
+| `POST /v1/ucm/runtime_mode` | `{"enabled": bool}` 或 `{"mode": "enabled\|disabled"}`（`mode` 另接受 `enable/on/true/1/full/disable/off/false/0/bypass` 别名） | `200`：状态 + `applied`、`changed`、`previous_mode`；`400`：非法/冲突；`409`：不支持；`415`：`Content-Type` 非 `application/json`；`503`：RPC 失败/超时（10 秒；多 core 部分失败时带 `partial_applied`、成功 `engines`、`failed_engines`） |
 | UCM 配置 `runtime_mode` | `enabled`（默认）或 `disabled` | 仅初始化调度侧状态；不是持久状态 |
 | Prometheus | — | gauge `connector_runtime_mode`（0=enabled，1=disabled）；counter `connector_runtime_mode_bypassed_requests_total`、`connector_runtime_mode_transitions_total` |
 
@@ -125,8 +125,8 @@
 | 重新开启 / 幂等 | 新请求恢复原 lookup/load/dump；幂等 POST 返回 `applied=true changed=false`，不增加 transitions |
 | 在途请求 | 已下发 metadata 的 load/dump 继续；Store health、GC 继续；不删除缓存、不修改拓扑 |
 | 不支持的 connector | GET `supported=false`；POST `409 applied=false`，模式不变 |
-| 多 EngineCore 部分失败 | 某个 RPC 失败/超时返回 `503`，不自动回滚；随后 GET 可看各 `engines[].mode`，不一致时顶层 `mode=null` |
-| 非法请求 / 不可达 | 非法 body `400`（不调用 RPC）；engine client 缺失或超时 `503` |
+| 多 EngineCore 部分失败 | 某个 RPC 失败/超时返回 `503`，不自动回滚；响应体带 `failed_engines`、成功回复的 `engines`、`applied=false` 与 `partial_applied/changed/previous_mode`（至少一个 core 回复时）；先 GET 核对或用同一请求体重试；随后 GET 可看各 `engines[].mode`，不一致时顶层 `mode=null` |
+| 非法请求 / 不可达 | 非法 body `400`（不调用 RPC）；非 `application/json` 的 `Content-Type` `415`；engine client 缺失或超时 `503` |
 | 以 disabled 启动 | 引擎启动即返回未命中；POST 仍可在线开启；无文件读写 |
 
 ![关键用例交互时序图](svg/09-key-use-case-sequence.svg)
@@ -143,7 +143,7 @@
 | 多 DP | 内部 LB 的一次 POST 扇出到该 client 的全部 DP EngineCore；hybrid/external LB 只影响本 API Server 的局部子集，需逐 API Server 调用；多 core fan-out 非事务，可能部分生效、不自动回滚 |
 | 支持范围 | direct、layer-wise、CP（含 PCP/DCP）、mock、FAWA、HLA 支持；`use_lite`、inference duration monitor、`UCMPDConnector` 返回 `supported=false`，POST 409 |
 | disabled 语义 | 只绕过之后新进入 `get_num_new_matched_tokens()` 的外部 lookup；已经进入调度流程的活跃请求仍可能继续 dump，已规划/已下发的在途 load/dump 继续执行；Store health 探针/health breaker 和 GC 继续按原配置运行；不清空缓存、不关闭 Store、不改并行拓扑/KV 布局 |
-| 接口 | 路由在 `/v1` 下，复用 vLLM API Key 鉴权；HTTP 处理同步调用 EngineCore RPC，超时 10 秒；非法 body 400、不支持 409、engine client/RPC 不可用或超时 503；无 `wait`/`engine_id` 查询参数 |
+| 接口 | 路由在 `/v1` 下，复用 vLLM API Key 鉴权；HTTP 处理同步调用 EngineCore RPC，超时 10 秒；非法 body 400、不支持 409、`Content-Type` 非 `application/json` 415、engine client/RPC 不可用或超时 503；无 `wait`/`engine_id` 查询参数 |
 | 性能 | 调度热路径只增加每个新请求一次布尔判断；无后台轮询/心跳/文件 IO；一次 GET/POST 对每个被管理的 EngineCore 发起一次 utility RPC；切换后新请求才按新模式决策 |
 | 兼容性与验证 | API-Server hook 依赖 vLLM `build_app` 模块路径（≤0.27 / ≥0.30）；EngineCore 方法由 `when_imported` 注入；依赖 `core_engines`、`_call_utility_async` 等 vLLM 内部属性（带兼容判断）；已完成 CPU 单测与 vLLM 0.11/0.30 源码路径分析，**未做真实多卡/多机端到端验证** |
 | 不支持项 | 不提供 lite/shadow 模式、不清缓存、不停止 GC/health、不中断已开始请求、不保证多 EngineCore 原子切换、不跨 API Server/集群发现 |
