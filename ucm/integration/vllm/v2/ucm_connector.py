@@ -13,6 +13,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     SupportsHMA,
 )
 
+from ucm.logger import init_logger
+
 from .connector_scheduler import UCMConnectorScheduler
 from .connector_worker import UCMConnectorWorker
 from .protocol import UCMConnectorMetadata, UCMWorkerMetadata
@@ -25,6 +27,8 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
+
+logger = init_logger(__name__)
 
 
 def _timed(callback):
@@ -179,6 +183,24 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_scheduler is not None
             and self.connector_scheduler.has_pending_push_work()
         )
+
+    def reset_cache(self) -> bool:
+        """Report the KV connector reset as failed: the Store keeps its entries.
+
+        vLLM calls this from ``reset_prefix_cache(reset_connector=True)``, for
+        example around a weight update. The Store cannot delete entries, so KV
+        written before the reset would still be loaded, and vLLM counts the base
+        class's ``None`` as a successful reset.
+        """
+        logger.warning(
+            "UCM cannot clear its KV store, so the KV connector reset is reported "
+            "as failed. If the model weights did not change, skip the connector "
+            "reset (sleep(reset_connector=False), or "
+            "pause_generation(clear_cache=False) followed by reset_prefix_cache()). "
+            "After a weight update, start UCM on a new storage directory so KV "
+            "computed with the old weights is not loaded."
+        )
+        return False
 
     @_timed
     def get_num_new_matched_tokens(

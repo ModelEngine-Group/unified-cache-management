@@ -6341,6 +6341,35 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         has_pending = getattr(self.connector, "has_pending_block_frees", None)
         return bool(has_pending()) if has_pending is not None else False
 
+    def reset_cache(self) -> bool:
+        """Report the KV connector reset as failed: the Store keeps its entries.
+
+        vLLM calls this from ``reset_prefix_cache(reset_connector=True)``, which
+        ``pause_generation(clear_cache=True)``, ``sleep()`` and
+        ``release_kv_cache_memory()`` run, for example around a weight update.
+        UCM Stores cannot delete entries, so KV written before the reset would
+        still be found and loaded. vLLM counts the base class's ``None`` as a
+        successful reset, so return ``False``. The inference duration monitor
+        has no Store and does no KV I/O, so its reset succeeds.
+        """
+        from ucm.integration.vllm.inference_duration_monitor_connector import (
+            UCMInferenceDurationMonitorConnector,
+        )
+
+        if isinstance(
+            getattr(self, "connector", None), UCMInferenceDurationMonitorConnector
+        ):
+            return True
+        logger.warning(
+            "UCM cannot clear its KV store, so the KV connector reset is reported "
+            "as failed. If the model weights did not change, skip the connector "
+            "reset (sleep(reset_connector=False), or "
+            "pause_generation(clear_cache=False) followed by reset_prefix_cache()). "
+            "After a weight update, start UCM on a new storage directory so KV "
+            "computed with the old weights is not loaded."
+        )
+        return False
+
     @_record_connector_interface_duration
     def clear_connector_metadata(self) -> None:
         """Clear the connector metadata.
