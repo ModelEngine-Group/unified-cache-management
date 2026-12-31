@@ -50,15 +50,29 @@ a Store task timeout, not an HTTP request timeout.
 
 ## Budget host memory
 
-Cache Store requires enough space for at least
-`max(1024, 2 * cache_load_exclusive_buffer_number)` shards; the default exclusive
-buffer count is 1024. Initialization reports the minimum required GiB when the
-chosen capacity is too small.
+By default, you do not need to configure the host cache size manually. UCM
+chooses a per-rank host-memory budget by device (Ascend A2 `20 GiB`, A3
+`10 GiB`, A5 `40 GiB`, CUDA `30 GiB`; see the
+[configuration reference](../../reference/config-parameters.md)). Set
+`cache_rank_capacity_gb` (in GiB) inside `ucm_connector_config` to override it,
+and leave enough host memory for both the cache buffer and model loading.
+Device defaults are sized for single-DP, multi-TP/PCP deployments; under
+multi-DP, you can raise `cache_rank_capacity_gb` above the default if you need
+a larger host cache.
 
-vLLM computes the Cache2 budget from the per-rank capacity and the number of
-local workers in the store domain. Use `cache_rank_capacity_gb`
-to override the device default. Allow host memory for the Cache2 memfd buffer
-and the model's other allocations.
+On hosts with limited memory or pinned-memory limits, the default budget may
+trigger `memfd host register failed`. Use the per-rank estimate in the error
+log to reduce `cache_rank_capacity_gb` gradually between `recommended minimum`
+and the default and retry, or reserve HugeTLB pages first. Under high
+concurrency or slow storage, keep extra headroom rather than dropping straight
+to `recommended minimum` (for example, a hint of `1 GiB/rank` does not mean you
+should set it to `1`). When using both FA and WA stores, use the larger
+estimate.
+
+If you manually set `cache_rank_capacity_gb` below the estimated requirement
+for long requests or concurrent writes, startup continues with a warning that
+backend hits or writes may wait for slots. Startup fails only when the budget
+cannot cover a store's minimum runnable floor.
 
 ## Storage capacity and health
 

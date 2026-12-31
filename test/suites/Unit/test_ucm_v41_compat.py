@@ -1244,6 +1244,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             _vllm_config=None,
             _get_world_size=lambda: 1,
             _configure_numa_placement=lambda _config: None,
+            _validate_cache_capacity=lambda *_: None,
             _summarize_store_config=lambda config: config,
             _publish_block_size=lambda size, store_suffix: published_sizes.append(
                 (size, store_suffix)
@@ -1264,7 +1265,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
         self.assertEqual(config["gpu_kv_buffer_sizes"], [65536])
         self.assertEqual(published_sizes, [(4096, "fa")])
 
-    def test_wa_load_reserve_default_preserves_fa_and_explicit_configuration(self):
+    def test_fawa_does_not_inject_a_load_reserve(self):
         method = _load_hma_methods({"_create_store"})["_create_store"]
         method.__globals__["configure_cache_capacity"] = lambda *_args, **_kwargs: None
         method.__globals__["KVConnectorRole"] = types.SimpleNamespace(WORKER="worker")
@@ -1273,7 +1274,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
         )
         cases = (
             ("FA", None, None),
-            ("WA", None, 512),
+            ("WA", None, None),
             ("WA", 256, 256),
             ("WA", 2048, 2048),
             ("FA", 256, 256),
@@ -1294,6 +1295,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     _get_world_size=lambda: 1,
                     _configure_numa_placement=lambda _config: None,
                     _vllm_config=None,
+                    _validate_cache_capacity=lambda *_: None,
                     _summarize_store_config=lambda config: config,
                     _publish_block_size=lambda *_args, **_kwargs: None,
                     device_id=0,

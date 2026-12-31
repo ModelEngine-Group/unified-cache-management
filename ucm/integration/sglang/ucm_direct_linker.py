@@ -21,6 +21,7 @@ from typing import Any
 
 import numpy as np
 import torch
+from sglang.srt import runtime_context
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
@@ -427,11 +428,31 @@ class UcmDirectLinker(UnifiedCacheLinker):
         world_size = self._tp_size
         local_world_size = parallel.tp_size * parallel.pp_size // parallel.nnodes
         local_count = min(world_size, local_world_size)
+        model = get_model()
+        get_schedule = getattr(runtime_context, "get_schedule", None)
+        try:
+            schedule = get_schedule() if get_schedule else None
+        except Exception:
+            # Some versions expose the getter before the schedule is initialized.
+            # Its token budget is advisory and must not block Store creation.
+            schedule = None
+        context = (
+            getattr(getattr(params, "model_config", None), "context_len", None)
+            or getattr(model, "context_length", None)
+            or getattr(
+                getattr(params, "req_to_token_pool", None), "max_context_len", None
+            )
+        )
         identity = {
-            "model": getattr(get_model(), "model_path", None),
+            "model": getattr(model, "model_path", None),
             "tp_rank": self._tp_rank,
             "tp_size": self._tp_size,
             "cache_local_rank_size": local_count,
+            # Used only for capacity planning, not for the shared Store ID.
+            "context_tokens": int(context or 0),
+            "step_tokens": int(getattr(schedule, "max_prefill_tokens", None) or 0),
+            "window_tokens": int(getattr(params, "sliding_window_size", None) or 0),
+            "layerwise_save": isinstance(self, UcmLayerWiseLinker),
             "dp_rank": self._dp_rank,
             "attn_dp_rank": self._attn_dp_rank,
             "pp_rank": params.pp_rank,

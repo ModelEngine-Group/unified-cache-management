@@ -49,23 +49,31 @@ TEST(UCCache2CopyConfigTest, DefaultsFollowRuntime)
     EXPECT_TRUE(config.Validate().Success());
 }
 
-TEST(UCCache2CopyConfigTest, ReportsStoreMinimumAndVllmPerRankSetting)
+TEST(UCCache2CopyConfigTest, RegistrationHintIsOptionalAndDiagnosticOnly)
 {
-    auto config = UC::Cache2::Config::From(MakeWorkerConfig());
+    auto dict = MakeWorkerConfig();
+    EXPECT_TRUE(UC::Cache2::Config::From(dict).registrationHint.empty());
+    const std::string hint{" Estimated longest Load=23 GiB, recommended=24 GiB."};
+    dict.Set("cache_registration_hint", hint);
+    const auto config = UC::Cache2::Config::From(dict);
+    EXPECT_EQ(config.registrationHint, hint);
+    EXPECT_EQ(config.bufferCapacity, 160ULL << 30);
+    EXPECT_TRUE(config.Validate().Success());
+}
+
+TEST(UCCache2CopyConfigTest, AllowsSmallStoresWithoutExclusiveLoadSlots)
+{
+    auto dict = MakeWorkerConfig();
+    auto config = UC::Cache2::Config::From(dict);
+    EXPECT_EQ(config.loadExclusiveBufferNumber, 0U);
     config.shardSize = 1ULL << 20;
     config.blockSize = config.shardSize;
     config.bufferCapacity = 1ULL << 30;
-    config.loadExclusiveBufferNumber = 1024;
     config.localRankSize = 4;
-    const auto status = config.Validate();
+    EXPECT_TRUE(config.Validate().Success());
 
-    ASSERT_TRUE(status.Failure());
-    const auto message = status.ToString();
-    EXPECT_NE(message.find("Minimum store capacity is 2 GiB"), std::string::npos);
-    EXPECT_NE(message.find("local_rank_size=4"), std::string::npos);
-    EXPECT_NE(message.find("min_slots=2048"), std::string::npos);
-    EXPECT_NE(message.find("increase cache_rank_capacity_gb"), std::string::npos);
-    EXPECT_NE(message.find("FA and WA"), std::string::npos);
+    dict.SetNumber("cache_load_exclusive_buffer_number", 100);
+    EXPECT_EQ(UC::Cache2::Config::From(dict).loadExclusiveBufferNumber, 100U);
 }
 
 TEST(UCCache2CopyConfigTest, DisabledNumaBindingIgnoresPlacementHints)

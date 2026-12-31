@@ -31,6 +31,8 @@ class LayoutPreparationTest(unittest.TestCase):
 
         def register(pools):
             self.assertEqual(adapter._identity["cache_local_rank_size"], 8)
+            self.assertEqual(adapter._identity["context_tokens"], 32768)
+            self.assertEqual(adapter._identity["step_tokens"], 8192)
 
         adapter.register_device_pools = Mock(side_effect=register)
         distributed = types.SimpleNamespace(
@@ -46,6 +48,7 @@ class LayoutPreparationTest(unittest.TestCase):
         pools = types.SimpleNamespace(entry_map={}, num_layers=1, rank_replicated=True)
         params = types.SimpleNamespace(
             page_size=4,
+            chunked_prefill_size=1024,
             token_to_kv_pool_allocator=types.SimpleNamespace(
                 get_kvcache=lambda: object()
             ),
@@ -62,7 +65,12 @@ class LayoutPreparationTest(unittest.TestCase):
                 Queue=queue.Queue,
                 OrderedDict=OrderedDict,
                 get_parallel=lambda: parallel,
-                get_model=lambda: types.SimpleNamespace(model_path="model"),
+                get_model=lambda: types.SimpleNamespace(
+                    model_path="model", context_length=32768
+                ),
+                runtime_context=types.SimpleNamespace(
+                    get_schedule=lambda: types.SimpleNamespace(max_prefill_tokens=8192)
+                ),
                 device_module=types.SimpleNamespace(current_device=lambda: 0),
                 resolve_hybrid_device_pool_group=lambda **kwargs: pools,
                 LayerWiseLoadCounter=Mock(),
@@ -91,6 +99,39 @@ class LayoutPreparationTest(unittest.TestCase):
             linker_module.UcmDirectLinker(None, params, components=[])
         adapter.register_device_pools.assert_called_once_with([])
         distributed.all_gather_object.assert_not_called()
+
+    def test_schedule_not_ready_keeps_context_for_load_validation(self):
+        linker = object.__new__(linker_module.UcmDirectLinker)
+        linker._tp_rank = linker._dp_rank = linker._attn_dp_rank = 0
+        linker._tp_size = 1
+        linker.pool_group = types.SimpleNamespace(rank_replicated=False)
+        params = types.SimpleNamespace(
+            pp_rank=0, pp_size=1, attn_cp_rank=0, attn_cp_size=1
+        )
+        for error in (RuntimeError, AssertionError):
+            with (
+                self.subTest(error=error),
+                patch.multiple(
+                    linker_module,
+                    create=True,
+                    get_parallel=lambda: types.SimpleNamespace(
+                        tp_size=1, pp_size=1, nnodes=1
+                    ),
+                    get_model=lambda: types.SimpleNamespace(context_length=32768),
+                    device_module=types.SimpleNamespace(current_device=lambda: 0),
+                    runtime_context=types.SimpleNamespace(
+                        get_schedule=Mock(side_effect=error)
+                    ),
+                ),
+                patch.object(
+                    adapter_module.UcmDirectStoreAdapter,
+                    "from_config",
+                    side_effect=lambda config, identity: identity,
+                ),
+            ):
+                identity = linker._create_adapter(params, {})
+                self.assertEqual(identity["context_tokens"], 32768)
+                self.assertEqual(identity["step_tokens"], 0)
 
     def test_cache_geometry_follows_node_placement_and_attention_subgroups(self):
         # TP size, PP size, nodes, Cache group size, replicated KV.
@@ -1051,6 +1092,8 @@ class DirectCacheCapacityTest(unittest.TestCase):
             cfg.update(store_config)
         ident = {
             "model": "deepseek-v4.1",
+            "context_tokens": 8192,
+            "step_tokens": 512,
             "rank_replicated": True,
             "cache_local_rank_size": 4,
             "tp_size": 4,
@@ -1120,6 +1163,12 @@ class DirectCacheCapacityTest(unittest.TestCase):
             self.assertEqual(cfg["local_rank_size"], 4)
             self.assertNotIn("cache_rank_capacity_gb", cfg)
             self.assertGreater(cfg["cache_buffer_capacity_gb"], 0)
+            # 2 GiB/group for Load, plus 2 GiB/group for eight Dump steps.
+            # The smallest groups get 1/8 of the extra budget, so 16 GiB
+            # extra covers all groups. (8 + 16) / 4 = 6 GiB per rank.
+            hint = cfg["cache_registration_hint"]
+            self.assertIn("longest Load=2 GiB/rank", hint)
+            self.assertIn("recommended minimum (Load + 8 Dump steps)=6 GiB/rank", hint)
 
         joined = "\n".join(logs.output)
         for line in (
@@ -1129,6 +1178,11 @@ class DirectCacheCapacityTest(unittest.TestCase):
             "Cache capacity: platform=A3 per_rank=10GiB(configured) local_ranks=4 store=g3 capacity=6GiB",
         ):
             self.assertIn(line, joined)
+        self.assertIn(
+            "store=g0 capacity=18GiB slots_per_rank=4608 slots_for_max_len_request=512",
+            joined,
+        )
+        self.assertNotIn("min_slots_per_rank=", joined)
         self.assertNotIn("deprecated", joined)
 
         # Repeated registration reuses existing stores without calling factory again.
@@ -1211,18 +1265,18 @@ class DirectCacheCapacityTest(unittest.TestCase):
             {g: cfg["cache_buffer_capacity_gb"] for g, cfg in rank3.items()},
         )
 
-    def test_load_reserve_and_single_layer_shard_minimum_and_budget_bounds(self):
-        # Multi-layer block (32 layers * 1 MiB = 32 MiB) still uses single-layer 1 MiB.
+    def test_load_target_and_physical_budget_bounds(self):
+        # Direct Dump overlaps 16 layers. The preferred split covers one Load.
         pools = [
             self._pool(
                 f"g{i}",
                 shard_bytes=1 << 20,
-                layers=tuple(range(32)),
+                layers=tuple(range(16)),
                 capacity_pages=0,
             )
             for i in range(4)
         ]
-        # Default L=1024 -> 2048 * 1 MiB = 2 GiB/group -> M = 8 GiB.
+        # 8192 tokens / 4 tokens per page at 1 MiB each = 2 GiB per group.
         # B == M (2 GiB/rank * 4 = 8 GiB) succeeds directly even with 0 capacity_pages.
         _, exact, factory = self._register(
             pools,
@@ -1234,21 +1288,36 @@ class DirectCacheCapacityTest(unittest.TestCase):
             {"g0": 2, "g1": 2, "g2": 2, "g3": 2},
         )
 
-        # Explicit L=512 -> 1024 * 1 MiB = 1 GiB/group -> M = 4 GiB.
-        # B == M (1 GiB/rank * 4 = 4 GiB) succeeds.
-        _, half_reserve, _ = self._register(
+        # Halving context halves the Load target even with larger prefill steps.
+        _, smaller, _ = self._register(
             pools,
             store_config={
                 "cache_rank_capacity_gb": 1,
-                "cache_load_exclusive_buffer_number": 512,
+                "cache_load_exclusive_buffer_number": 256,
             },
+            identity={"context_tokens": 4096, "step_tokens": 4096},
         )
         self.assertEqual(
-            {g: cfg["cache_buffer_capacity_gb"] for g, cfg in half_reserve.items()},
+            {g: cfg["cache_buffer_capacity_gb"] for g, cfg in smaller.items()},
             {"g0": 1, "g1": 1, "g2": 1, "g3": 1},
         )
+        for cfg in smaller.values():
+            self.assertEqual(cfg["cache_load_exclusive_buffer_number"], 256)
 
-        # B < M (1 GiB/rank * 4 = 4 GiB < 8 GiB): fails before any Store is created.
+        # A long context alone cannot block Store creation.
+        with self.assertLogs(adapter_module.logger, level="WARNING") as logs:
+            _, small, factory = self._register(
+                pools, store_config={"cache_rank_capacity_gb": 1}
+            )
+        self.assertEqual(factory.create_connector.call_count, 4)
+        self.assertTrue(
+            all(cfg["cache_buffer_capacity_gb"] == 1 for cfg in small.values())
+        )
+        self.assertEqual(sum("single Load" in line for line in logs.output), 4)
+        self.assertNotIn("8 Dump steps", " ".join(logs.output))
+        self.assertIn("longest Load=2 GiB/rank", " ".join(logs.output))
+
+        # With an explicit reserve of 256 slots/rank, 1 GiB/group has no public slot.
         factory_fail = Mock()
         adapter = adapter_module.UcmDirectStoreAdapter(
             connector_name="UcmPipelineStore",
@@ -1257,11 +1326,14 @@ class DirectCacheCapacityTest(unittest.TestCase):
                 "store_pipeline": "Cache|Posix",
                 "storage_backends": ["/cache"],
                 "cache_rank_capacity_gb": 1,
+                "cache_load_exclusive_buffer_number": 1024,
             },
             identity={
                 "rank_replicated": True,
                 "cache_local_rank_size": 4,
                 "tp_size": 4,
+                "context_tokens": 8192,
+                "step_tokens": 512,
             },
         )
         with (
@@ -1278,13 +1350,11 @@ class DirectCacheCapacityTest(unittest.TestCase):
                 adapter.register_device_pools(pools)
         self.assertEqual(factory_fail.create_connector.call_count, 0)
 
-        # High-N boundary where N * (ceil(L / N) + 1) exceeds max(1024, 2 * L):
-        # L=0, N=2048 -> min_slots=max(1024, 2048*1)=2048 -> 1 MiB shard needs 2 GiB.
+        # A high rank count still preserves the complete domain budget.
         _, high_n, _ = self._register(
             [self._pool("kv", shard_bytes=1 << 20, capacity_pages=10)],
             store_config={
                 "cache_rank_capacity_gb": 1,
-                "cache_load_exclusive_buffer_number": 0,
             },
             identity={
                 "rank_replicated": True,
@@ -1342,6 +1412,8 @@ class DirectCacheCapacityTest(unittest.TestCase):
                 "rank_replicated": True,
                 "cache_local_rank_size": 4,
                 "tp_size": 4,
+                "context_tokens": 8192,
+                "step_tokens": 512,
             },
         )
         with (
@@ -1356,6 +1428,87 @@ class DirectCacheCapacityTest(unittest.TestCase):
             ):
                 adapter_zero.register_device_pools(pools)
         self.assertEqual(factory_fail.create_connector.call_count, 0)
+
+    def test_load_shortfall_falls_back_to_weighted_split(self):
+        pools = [
+            self._pool("g0", capacity_pages=300),
+            self._pool("g1", capacity_pages=100),
+        ]
+        # Two 4 GiB Load targets exceed the 4 GiB budget. Reserve 1 GiB each,
+        # then split the remaining 2 GiB by weight with deterministic rounding.
+        with self.assertLogs(adapter_module.logger, level="WARNING") as logs:
+            _, stores, _ = self._register(
+                pools,
+                identity={"context_tokens": 16384},
+                store_config={"cache_rank_capacity_gb": 1},
+            )
+        self.assertEqual(
+            {name: cfg["cache_buffer_capacity_gb"] for name, cfg in stores.items()},
+            {"g0": 3, "g1": 1},
+        )
+        self.assertEqual(sum("single Load" in line for line in logs.output), 2)
+        hint = stores["g0"]["cache_registration_hint"]
+        self.assertIn("longest Load=2 GiB/rank", hint)
+        self.assertIn("recommended minimum (Load + 8 Dump steps)=4 GiB/rank", hint)
+        self.assertEqual(sum(line.endswith(hint) for line in logs.output), 2)
+
+    def test_slot_bounds_load_and_dump_are_advisory(self):
+        pool = self._pool("kv", layers=(0, 1, 2, 3))
+        with self.assertLogs(adapter_module.logger, level="WARNING") as logs:
+            adapter, _, _ = self._register(
+                [pool],
+                identity={"step_tokens": 32768},
+                store_config={"cache_rank_capacity_gb": 1},
+            )
+        self.assertIn("8 Dump steps", " ".join(logs.output))
+        self.assertEqual(
+            adapter._cache_slot_bounds(pool, 4), (1, 512, 512 + 8 * 2048 * 4)
+        )
+        adapter._identity["layerwise_save"] = True
+        self.assertEqual(
+            adapter._cache_slot_bounds(pool, 4), (1, 512, 512 + 8 * 8192 * 4)
+        )
+        adapter._identity["window_tokens"] = 128
+        self.assertEqual(
+            adapter._cache_slot_bounds(replace(pool, source_pool="swa"), 4).load, 8
+        )
+        for pipeline in ("Cache", "Cache|Empty"):
+            with self.assertLogs(adapter_module.logger, level="INFO") as logs:
+                _, stores, _ = self._register(
+                    [pool],
+                    identity={"context_tokens": 1048576},
+                    store_config={
+                        "cache_rank_capacity_gb": 1,
+                        "store_pipeline": pipeline,
+                    },
+                )
+            self.assertIn("slots_per_rank=1024", " ".join(logs.output))
+            self.assertNotIn("slots_for_max_len_request=", " ".join(logs.output))
+            self.assertEqual(stores["kv"]["cache_buffer_capacity_gb"], 4)
+            self.assertNotIn("cache_registration_hint", stores["kv"])
+
+    def test_memory_only_skips_missing_sizing_hints_and_swa_window_warnings(self):
+        pool = replace(self._pool("swa"), source_pool="swa")
+        for pipeline in ("Cache", "Cache|Empty", "Cache|Posix"):
+            with (
+                self.subTest(pipeline=pipeline),
+                patch.object(adapter_module.logger, "warning") as warning,
+            ):
+                adapter, _, _ = self._register(
+                    [pool],
+                    identity={"context_tokens": 0, "step_tokens": 0},
+                    store_config={
+                        "store_pipeline": pipeline,
+                        "cache_load_exclusive_buffer_number": 5,
+                    },
+                )
+                if pipeline == "Cache|Posix":
+                    messages = " ".join(call.args[0] for call in warning.call_args_list)
+                    self.assertIn("Incomplete SGLang", messages)
+                    self.assertIn("unknown SWA window", messages)
+                else:
+                    self.assertEqual(adapter._cache_slot_bounds(pool, 4), (3, 0, 3))
+                    warning.assert_not_called()
 
     def test_platform_defaults_legacy_keys_and_invalid_values(self):
         pool = [self._pool("kv", shard_bytes=4096, capacity_pages=100)]

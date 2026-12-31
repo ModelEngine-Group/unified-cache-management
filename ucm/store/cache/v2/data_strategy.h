@@ -57,6 +57,7 @@ struct DataOptions {
     bool numaBindingEnabled{true};
     std::optional<int32_t> deviceNumaNode{};  /* device-layer probe; empty when unknown */
     std::optional<size_t> fallbackNumaRank{}; /* worker/device index for round-robin fallback */
+    std::string registrationHint{};
 };
 
 class DataStrategy {
@@ -184,6 +185,7 @@ public:
         const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
         BackendOptions backendOptions;
         backendOptions.deviceId = options.deviceId;
+        backendOptions.registrationHint = options.registrationHint;
         backendOptions.rankCount = nRanks;
         backendOptions.rankBytes = slotSize * nSlotsPerRank;
         backendOptions.requireHostDeviceAddress = options.requireHostDeviceAddress;

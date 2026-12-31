@@ -17,6 +17,7 @@ from typing import Any, Callable, Iterable
 import numpy as np
 import yaml
 
+from ucm.integration.cache_slots import CacheSlots, SlotBounds
 from ucm.integration.sglang.metrics import (
     _record_interface_duration,
     record_metrics,
@@ -34,7 +35,6 @@ _DEFAULT_CACHE_CAPACITY_GIB_PER_RANK = {
     "CUDA": 30,
 }
 _DEFAULT_CACHE_FALLBACK_GIB_PER_RANK = 20
-_DEFAULT_LOAD_EXCLUSIVE_BUFFER_NUMBER = 1024
 
 
 def _ceil_div(numerator: int, denominator: int) -> int:
@@ -146,6 +146,8 @@ class _GroupCachePlan:
     per_rank_gib: int
     local_rank_size: int
     capacity_gib: int
+    slot_bounds: SlotBounds
+    registration_hint: str
 
 
 @dataclass(frozen=True)
@@ -377,20 +379,6 @@ class UcmDirectStoreAdapter:
             raise ValueError(f"Invalid Cache local_rank_size={rank_count}.")
         return rank_count
 
-    def _load_exclusive_buffer_number(self) -> int:
-        raw = self._store_config.get(
-            "cache_load_exclusive_buffer_number",
-            _DEFAULT_LOAD_EXCLUSIVE_BUFFER_NUMBER,
-        )
-        if raw is None:
-            return _DEFAULT_LOAD_EXCLUSIVE_BUFFER_NUMBER
-        if type(raw) is not int or raw < 0:
-            raise ValueError(
-                "cache_load_exclusive_buffer_number must be a non-negative integer, "
-                f"got {raw!r}."
-            )
-        return raw
-
     def _resolve_cache_per_rank_capacity(self) -> tuple[int, str, str]:
         device_id = int(self._identity.get("device_id", 0))
         device_family = _get_cache_device_family(device_id)
@@ -479,6 +467,34 @@ class UcmDirectStoreAdapter:
             return "c2"
         return None
 
+    def _cache_slot_bounds(self, pool: UcmPoolMetadata, ranks: int) -> SlotBounds:
+        if CacheSlots.is_memory_only(self._store_config):
+            return CacheSlots(0, 0).bounds(self._store_config, ranks)
+
+        # Load submits one task per layer shard. Direct save batches the local
+        # layer shards of a page, including the auxiliary pools of a tail owner.
+        page = pool.page_size
+        context = max(0, self._identity.get("context_tokens", 0))
+        step = max(0, self._identity.get("step_tokens", 0))
+        pages = _ceil_div(context, page)
+        step_pages = _ceil_div(step, page)
+        source = pool.source_pool.rsplit(".", 1)[-1].lower()
+        if source == "swa":
+            window = self._identity.get("window_tokens", 0)
+            if window <= 0:
+                logger.warning(
+                    "Cache2: unknown SWA window for %s, cannot size the full tail.",
+                    pool.store_group,
+                )
+            pages = _ceil_div(max(0, window), page)
+        elif source == "mamba":
+            pages = 1
+
+        layerwise = self._identity.get("layerwise_save", False)
+        writers = ranks if source == "kv" and not layerwise else 1
+        slots = CacheSlots.estimate(pages, step_pages, ranks, dump_ranks=writers)
+        return slots.bounds(self._store_config, ranks, len(pool.layer_schemas))
+
     def _plan_cache_capacities(
         self,
         by_group: dict[str, list[UcmPoolMetadata]],
@@ -498,21 +514,31 @@ class UcmDirectStoreAdapter:
                 source,
             )
         rank_count = self._cache_local_rank_size()
-        load_reserve = self._load_exclusive_buffer_number()
         domain_budget = per_rank_gib * rank_count
-
-        # Match Cache2's global_config.h domain slot minimum and cache_buffer.h
-        # per-rank load-reserve minimum so every group starts cleanly.
-        domain_min_slots = max(1024, 2 * load_reserve)
-        per_rank_min_slots = _ceil_div(load_reserve, rank_count) + 1
-        min_slots = max(domain_min_slots, rank_count * per_rank_min_slots)
-
+        if not CacheSlots.is_memory_only(self._store_config) and (
+            not self._identity.get("context_tokens")
+            or not self._identity.get("step_tokens")
+        ):
+            logger.warning(
+                "Incomplete SGLang Cache2 sizing hints: context_tokens=%s step_tokens=%s. "
+                "Only known slot requirements will be checked.",
+                self._identity.get("context_tokens"),
+                self._identity.get("step_tokens"),
+            )
+        bounds_by_group = {}
         min_by_group: dict[str, int] = {}
+        load_by_group: dict[str, int] = {}
         for group in sorted(by_group):
             shard_size = shard_sizes_by_group[group]
             if shard_size <= 0:
                 raise ValueError(f"UCM store group {group} has no valid fragments.")
-            min_by_group[group] = _ceil_div(min_slots * shard_size, _GIB)
+            bounds = self._cache_slot_bounds(by_group[group][0], rank_count)
+            bounds_by_group[group] = bounds
+            slot_bytes = rank_count * shard_size
+            min_by_group[group] = _ceil_div(bounds.minimum * slot_bytes, _GIB)
+            load_by_group[group] = _ceil_div(
+                max(bounds.minimum, bounds.load) * slot_bytes, _GIB
+            )
 
         min_total = sum(min_by_group.values())
         if domain_budget < min_total:
@@ -529,19 +555,72 @@ class UcmDirectStoreAdapter:
                 f"least {required_per_rank} GiB."
             )
 
-        remaining = domain_budget - min_total
+        # Preserve the existing split when every group can fit its longest Load.
+        # Otherwise reserve only the physical floors before weighting the rest.
+        load_total = sum(load_by_group.values())
+        base = load_by_group if domain_budget >= load_total else min_by_group
+        weights = self._group_weights(by_group)
+        remaining = domain_budget - sum(base.values())
         if remaining == 0:
-            capacities = dict(min_by_group)
+            capacities = dict(base)
         else:
-            weights = self._group_weights(by_group)
             extra = self._allocate_weighted_budget(
                 remaining,
                 weights,
                 budget_name="cache_rank_capacity_gb",
             )
-            capacities = {
-                group: min_by_group[group] + extra[group] for group in min_by_group
-            }
+            capacities = {group: base[group] + extra[group] for group in base}
+
+        # Express both estimates in the user's single per-rank budget. After
+        # funding Loads, each group gets its weighted share of the remainder.
+        # Round up so the estimate does not depend on winning a remainder tie.
+        hint = ""
+        if all(bounds.load for bounds in bounds_by_group.values()):
+            recommended_gib = None
+            if self._identity.get("step_tokens") and all(
+                w > 0 for w in weights.values()
+            ):
+                total_weight = sum(weights.values())
+                extra_needed = 0
+                for group, bounds in bounds_by_group.items():
+                    target = _ceil_div(
+                        bounds.recommended * rank_count * shard_sizes_by_group[group],
+                        _GIB,
+                    )
+                    extra_needed = max(
+                        extra_needed,
+                        _ceil_div(
+                            (target - load_by_group[group]) * total_weight,
+                            weights[group],
+                        ),
+                    )
+                recommended_gib = _ceil_div(load_total + extra_needed, rank_count)
+            hint = CacheSlots.capacity_hint(
+                "all Store groups", _ceil_div(load_total, rank_count), recommended_gib
+            )
+
+        for group, bounds in bounds_by_group.items():
+            shard_size = shard_sizes_by_group[group]
+            available = capacities[group] * _GIB // rank_count // shard_size
+            if available < bounds.load:
+                logger.warning(
+                    "Cache2 %s has %d slots/rank, below the estimated %d for a single Load. "
+                    "Long cache-hit requests may time out waiting for slots.%s",
+                    group,
+                    available,
+                    bounds.load,
+                    hint or " Consider increasing cache_rank_capacity_gb.",
+                )
+            elif available < bounds.recommended:
+                logger.warning(
+                    "Cache2 %s has %d slots/rank, below the recommended minimum of %d "
+                    "for Load plus 8 Dump steps (max_prefill_tokens=%s). "
+                    "Slow writes may delay Load.",
+                    group,
+                    available,
+                    bounds.recommended,
+                    self._identity.get("step_tokens"),
+                )
 
         plans = {
             group: _GroupCachePlan(
@@ -550,6 +629,8 @@ class UcmDirectStoreAdapter:
                 per_rank_gib=per_rank_gib,
                 local_rank_size=rank_count,
                 capacity_gib=capacities[group],
+                slot_bounds=bounds_by_group[group],
+                registration_hint=hint,
             )
             for group in min_by_group
         }
@@ -884,15 +965,25 @@ class UcmDirectStoreAdapter:
                 else self._cache_local_rank_size()
             )
             if cache_plan is not None:
+                if cache_plan.registration_hint:
+                    store_config["cache_registration_hint"] = (
+                        cache_plan.registration_hint
+                    )
                 logger.info(
                     "Cache capacity: platform=%s per_rank=%dGiB(%s) local_ranks=%d "
-                    "store=%s capacity=%dGiB",
+                    "store=%s capacity=%dGiB %s",
                     cache_plan.device_family,
                     cache_plan.per_rank_gib,
                     cache_plan.source,
                     cache_plan.local_rank_size,
                     store_group,
                     cache_plan.capacity_gib,
+                    cache_plan.slot_bounds.log_fields(
+                        cache_plan.capacity_gib
+                        * _GIB
+                        // shard_size
+                        // cache_plan.local_rank_size
+                    ),
                 )
             logger.info(
                 "Creating SGLang UCM Store group=%s fragments=%d "

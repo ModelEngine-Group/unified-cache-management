@@ -123,6 +123,7 @@ Status MemfdDataBackend::Setup(const BackendOptions& options)
         (options.rankBytes + allocationAlignment - 1) / allocationAlignment * allocationAlignment;
     segments_ = std::vector<Segment>(options.rankCount);
     deviceId_ = options.deviceId;
+    registrationHint_ = options.registrationHint;
     requireHostDeviceAddress_ = options.requireHostDeviceAddress;
     localPlacement_ = options.localPlacement;
     deadline_ = options.deadline;
@@ -429,10 +430,10 @@ Status MemfdDataBackend::RegisterSegment(size_t rank)
         UC_ERROR(
             "memfd host register failed: device={} local_rank={} segment={} "
             "segment_rank={} bytes={} status={}. In the UCM config, try reducing "
-            "cache_rank_capacity_gb. Alternatively, reserve HugeTLB pages "
+            "cache_rank_capacity_gb.{} Alternatively, reserve HugeTLB pages "
             "before restarting the service.",
             deviceId_, segment.owner ? rank : ownerRank_, segment.owner ? "local" : "peer", rank,
-            segment.mem->Size(), status);
+            segment.mem->Size(), status, registrationHint_);
         return status;
     }
     segment.deviceAddr = deviceAddr;
