@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="746" viewBox="0 0 1240 746">
+<defs>
+  <filter id="shadow" x="-4%" y="-6%" width="108%" height="118%">
+    <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.08"/>
+  </filter>
+  <linearGradient id="gSlate" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0%" stop-color="#f8fafc"/><stop offset="100%" stop-color="#e2e8f0"/>
+  </linearGradient>
+  <linearGradient id="gBlue" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0%" stop-color="#eff6ff"/><stop offset="100%" stop-color="#dbeafe"/>
+  </linearGradient>
+  <linearGradient id="gIndigo" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0%" stop-color="#eef2ff"/><stop offset="100%" stop-color="#e0e7ff"/>
+  </linearGradient>
+  <linearGradient id="gAmber" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0%" stop-color="#fffbeb"/><stop offset="100%" stop-color="#fef3c7"/>
+  </linearGradient>
+  <marker id="arrSlate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#475569"/>
+  </marker>
+  <marker id="arrBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#2563eb"/>
+  </marker>
+  <marker id="arrIndigo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#4f46e5"/>
+  </marker>
+  <marker id="arrAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#d97706"/>
+  </marker>
+  <marker id="arrEmerald" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#059669"/>
+  </marker>
+  <marker id="arrRose" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#e11d48"/>
+  </marker>
+</defs>
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="36" y="48" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="28" font-weight="700" fill="#0f172a" text-anchor="start">Mooncake 与 KVClient 全量双写时序</text>
+<text x="36" y="78" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="15" fill="#475569" text-anchor="start">Client::Put / BatchPut 先完成前置校验，随后并发提交 KVClient 外存与原生写入，最后按 key 合并结果。</text>
+<line x1="145" y1="158" x2="145" y2="612" stroke="#cbd5e1" stroke-width="2" stroke-dasharray="6,5"/>
+<line x1="455" y1="158" x2="455" y2="612" stroke="#cbd5e1" stroke-width="2" stroke-dasharray="6,5"/>
+<line x1="790" y1="158" x2="790" y2="612" stroke="#cbd5e1" stroke-width="2" stroke-dasharray="6,5"/>
+<line x1="1095" y1="158" x2="1095" y2="612" stroke="#cbd5e1" stroke-width="2" stroke-dasharray="6,5"/>
+<rect x="27" y="102" width="236" height="54" rx="10" fill="url(#gSlate)" stroke="#64748b" stroke-width="1.8" filter="url(#shadow)"/>
+<text x="145" y="134" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="15" font-weight="600" fill="#0f172a" text-anchor="middle">调用方 / RealClient</text>
+<rect x="337" y="102" width="236" height="54" rx="10" fill="url(#gBlue)" stroke="#2563eb" stroke-width="1.8" filter="url(#shadow)"/>
+<text x="455" y="134" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="15" font-weight="600" fill="#0f172a" text-anchor="middle">Mooncake Client</text>
+<rect x="672" y="102" width="236" height="54" rx="10" fill="url(#gIndigo)" stroke="#4f46e5" stroke-width="1.8" filter="url(#shadow)"/>
+<text x="790" y="125" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="15" font-weight="600" fill="#0f172a" text-anchor="middle">原生存储</text>
+<text x="790" y="145" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12" fill="#4338ca" text-anchor="middle">Master / TransferEngine</text>
+<rect x="977" y="102" width="236" height="54" rx="10" fill="url(#gAmber)" stroke="#d97706" stroke-width="1.8" filter="url(#shadow)"/>
+<text x="1095" y="134" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="15" font-weight="600" fill="#0f172a" text-anchor="middle">KVClient 外存</text>
+<rect x="385" y="294" width="790" height="192" rx="10" fill="#f8fafc" fill-opacity="0.72" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="7,5"/>
+<rect x="399" y="304" width="154" height="24" rx="12.0" fill="#e2e8f0"/>
+<text x="476.0" y="320.32" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12" font-weight="600" fill="#334155" text-anchor="middle">PAR · 并发重叠 I/O</text>
+<rect x="448" y="196" width="14" height="388" rx="4" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+<rect x="783" y="378" width="14" height="96" rx="4" fill="#e0e7ff" stroke="#4f46e5" stroke-width="1.4"/>
+<rect x="1088" y="346" width="14" height="186" rx="4" fill="#fef3c7" stroke="#d97706" stroke-width="1.4"/>
+<line x1="145" y1="204" x2="446" y2="204" stroke="#2563eb" stroke-width="2" marker-end="url(#arrBlue)"/>
+<text x="296" y="195" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="14" font-weight="600" fill="#1e3a8a" text-anchor="middle">Put / BatchPut (keys, sources)</text>
+<rect x="215" y="232" width="480" height="40" rx="8" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5" filter="url(#shadow)"/>
+<text x="455" y="257" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" font-weight="600" fill="#1e40af" text-anchor="middle">前置参数与校验和检查（失败直接返回，不写外存）</text>
+<line x1="462" y1="354" x2="1086" y2="354" stroke="#d97706" stroke-width="2.2" marker-end="url(#arrAmber)"/>
+<text x="774" y="344" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13.5" font-weight="600" fill="#92400e" text-anchor="middle">1. BatchPutExternalAsync → KvClient::StoreAsync（异步提交）</text>
+<line x1="462" y1="392" x2="781" y2="392" stroke="#4f46e5" stroke-width="2" marker-end="url(#arrIndigo)"/>
+<text x="622" y="383" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" fill="#3730a3" text-anchor="middle">2. PutStart / BatchPutStart（分配原生副本）</text>
+<line x1="462" y1="430" x2="781" y2="430" stroke="#4f46e5" stroke-width="2" marker-end="url(#arrIndigo)"/>
+<text x="622" y="421" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" fill="#3730a3" text-anchor="middle">3. Transfer（写入原生副本数据）</text>
+<line x1="462" y1="468" x2="781" y2="468" stroke="#4f46e5" stroke-width="2" marker-end="url(#arrIndigo)"/>
+<text x="622" y="459" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" fill="#3730a3" text-anchor="middle">4. PutEnd / PutRevoke（返回原生结果）</text>
+<line x1="462" y1="526" x2="1086" y2="526" stroke="#d97706" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arrAmber)" marker-start="url(#arrAmber)"/>
+<text x="774" y="515" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13.5" font-weight="600" fill="#92400e" text-anchor="middle">5. CompleteExternalPut → Wait（ExternalStoreTaskGuard 托管）</text>
+<line x1="448" y1="576" x2="147" y2="576" stroke="#059669" stroke-width="2.2" stroke-dasharray="6,4" marker-end="url(#arrEmerald)"/>
+<text x="296" y="550" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" font-weight="600" fill="#065f46" text-anchor="middle">按 key 合并返回结果</text>
+<text x="296" y="568" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="11.5" fill="#047857" text-anchor="middle">任一路成功 → OK；双路失败 → 原生 ErrorCode</text>
+<rect x="36" y="624" width="1168" height="98" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="54" y="636" width="120" height="22" rx="11.0" fill="#d1fae5"/>
+<text x="114.0" y="651.32" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12" font-weight="600" fill="#065f46" text-anchor="middle">收敛与容错规则</text>
+<text x="56" y="680" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" fill="#065f46" text-anchor="start">• 原生 OBJECT_ALREADY_EXISTS 视作原生成功        • 外存失败记录 WARNING，不影响原生成功返回</text>
+<text x="56" y="706" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" fill="#065f46" text-anchor="start">• 早退与异常路径均由 ExternalStoreTaskGuard 完成 Wait</text>
+</svg>
