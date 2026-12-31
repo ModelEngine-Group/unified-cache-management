@@ -345,12 +345,6 @@ void ShardGarbageCollector::OnTaskTimeout(const ShardTaskContext& ctx, ssize_t t
         "Giving up this shard for this round; a replacement worker is started.",
         ctx.type == ShardTaskContext::Type::SAMPLE ? "sample" : "recycle", ctx.shard,
         config_.posixGcTaskTimeoutMs, tid);
-    std::optional<BackendManager::BackendAttempt> attempt;
-    {
-        std::lock_guard<std::mutex> lock(ctx.result->attemptMutex);
-        attempt = ctx.result->attempt;
-    }
-    if (attempt) { backendMgr_->RecordResult(attempt.value(), Status::Timeout()); }
     FinishTask(ctx, [](ShardTaskResult&) {});
 }
 
@@ -392,10 +386,6 @@ void ShardGarbageCollector::ProcessTask(ShardTaskContext& ctx)
     if (!attempt) {
         FinishTask(ctx, [](ShardTaskResult&) {});
         return;
-    }
-    {
-        std::lock_guard<std::mutex> lock(ctx.result->attemptMutex);
-        ctx.result->attempt = attempt.Value();
     }
     const auto& backend = backendMgr_->Backends()[attempt.Value().index];
     const auto maxRecycle = config_.posixGcMaxRecycleCountPerShard;

@@ -171,7 +171,6 @@ bool GcHeartbeat::Refresh(bool create)
         time_t ignored = 0;
         return GcClock::Touch(path, ignored, create);
     });
-    backendMgr_->RecordResult(attempt.Value(), s);
     if (s == Status::NotFound() && !create) {
         UC_WARN("GC heartbeat({}) is gone; the lock was taken over. Stopping heartbeat.", path);
         return true;

@@ -58,7 +58,6 @@ public:
 
 private:
     struct Paths {
-        BackendManager::BackendAttempt attempt;
         std::string backend;
         std::string lockDir;
         std::string checkTime;
@@ -72,7 +71,7 @@ private:
     static Status ProbeLock(const std::string& lockDir, const std::string& checkTime,
                             const std::shared_ptr<Holder>& holder);
     Expected<Paths> SelectPaths() const;
-    Status Run(const Paths& paths, std::function<Status()> op) const;
+    Status Run(std::function<Status()> op) const;
     Status Claim(const Paths& paths);
     bool IsStale(const Paths& paths, const Holder& holder);
     bool EntryPresent(const Paths& paths) const;

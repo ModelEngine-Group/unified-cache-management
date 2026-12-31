@@ -29,7 +29,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -56,8 +55,6 @@ struct ShardTaskResult {
     // Victims deleted by this task.
     size_t removed{0};
     std::vector<FileInfo> candidates;
-    std::mutex attemptMutex;
-    std::optional<BackendManager::BackendAttempt> attempt;
 };
 
 struct ShardTaskContext {

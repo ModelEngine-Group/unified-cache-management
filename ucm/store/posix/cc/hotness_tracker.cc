@@ -105,7 +105,6 @@ Status HotnessTracker::Setup(const SpaceLayout* layout, const BackendManager* ba
                     // The pool detaches the stuck worker, but it still holds the batch. Its blocks
                     // stay in pendingBlocks_ until TouchBatch returns, so a hung backend fills the
                     // backlog and new touches get dropped at the limit.
-                    backendMgr_->RecordResult(batch.attempt, Status::Timeout());
                     UC_WARN(
                         "Hotness batch of {} block(s) in backend({}:{}) timed out; a new worker "
                         "takes over.",
@@ -242,8 +241,8 @@ void HotnessTracker::ReportBacklog(size_t dropped, size_t deduped)
                              static_cast<double>(deduped));
 }
 
-// Touches every block on the batch's backend and records each result against it. A failed touch
-// is not retried on another backend, since hotness is best effort.
+// Touches every block on the batch's backend. A failed touch is not retried on another backend,
+// since hotness is best effort.
 void HotnessTracker::TouchBatch(const Batch& batch)
 {
     const auto& backend = backendMgr_->Backends()[batch.attempt.index];
