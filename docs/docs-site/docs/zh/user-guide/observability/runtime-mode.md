@@ -98,7 +98,7 @@ runtime_mode: "enabled"   # enabled | disabled；默认 enabled
 
 - **`disabled`**：跳过 UCM 外部查询，直接返回 `(0, False)`；vLLM 走正常本地计算路径，不规划 UCM 加载或卸载。该请求此前残留的调度侧计划（例如抢占重试留下的计划）会在返回未命中前被清理。门控只在 `get_num_new_matched_tokens()` 中判断，作用于切换后进入（或重新进入）该 lookup 的请求。
 - **`enabled`**：恢复正常 UCM 行为，新的调度决策重新执行外部查询、加载与卸载规划。
-- **在途请求与已进入调度的请求**：已经规划并下发到 connector metadata 的加载/卸载继续由 worker 按 metadata 正常执行。切换前已进入调度流程的请求仍在 `requests_meta` 中，而 `build_connector_meta()` 没有被模式门控，因此这些请求仍可能继续规划 dump；只有切换后进入 `get_num_new_matched_tokens()` 的 lookup 会被绕过。
+- **在途请求与已进入调度的请求**：已经规划并下发到 connector metadata 的加载/卸载继续由 worker 按 metadata 正常执行。切换前已进入调度流程的请求仍在 `requests_meta` 中，而 `build_connector_meta()` 没有被模式门控，因此这些请求仍可能继续规划 dump；只有切换后进入 `get_num_new_matched_tokens()` 的 lookup 会被绕过。例如，切换前已经在生成 token 的请求，切换后仍可能继续把新完成的 block dump 到外部缓存，直到请求结束。这是有意保留的 best-effort 语义。
 - **Store 后台工作继续**：按配置启用的 Store health 探针 / health breaker 和 GC 会继续运行。被绕过的请求不再产生 lookup 侧的热度或被动健康信号；GC 仍会按原策略回收缓存条目。
 - **不会清理缓存**：关闭不会清空外部存储，也不会关闭 Store，更不会改变 vLLM 自身的 HBM 前缀缓存。
 - 同步 RPC 返回后，下一次调度决策即使用新模式。

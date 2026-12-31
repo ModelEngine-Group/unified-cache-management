@@ -66,7 +66,7 @@
 | --- | --- |
 | `UCMConnector._runtime_mode` | scheduler 初始化时由 `runtime_mode` 解析（默认 enabled）；仅 `ucm_set_runtime_mode` 可改；非法配置告警并保持 enabled；重启恢复配置值 |
 | `UCMConnector._runtime_mode_supported` | 初始化时取内部 connector 的 `supports_runtime_mode_control`，之后只读 |
-| 调度指标 | 初始化/切换时报告 `connector_runtime_mode`；仅真实切换时 `transitions += 1`；每次 disabled 门控 `bypassed_requests += 1` |
+| 调度指标 | 初始化/切换时报告 `connector_runtime_mode`；仅真实切换时 `transitions += 1`；每个请求首次被 disabled 门控时 `bypassed_requests += 1`（同一请求重复 lookup 不重复计数，请求结束后清理） |
 | 周边 vLLM | API Server 新增路由；`EngineCore` 新增两个 utility 方法；Scheduler 仍调用原 connector 接口；**Worker、并行配置、KV 布局、Store 配置均不变** |
 | 周边 UCM | 内部 connector 新增/继承 `supports_runtime_mode_control` 与 bypass 清理方法；Store 的生命周期与健康/GC 行为不变 |
 
@@ -120,7 +120,7 @@
 | 用例 | 期望行为 |
 | --- | --- |
 | 查询状态 | `200`，`mode/supported/engines` 反映各 EngineCore 当前状态，不改变状态 |
-| 在线关闭 | `200 applied=true changed=true previous_mode="enabled"`；之后新 lookup 返回 `(0, False)` 并清理该请求调度侧残留计划；`bypassed` 计数递增 |
+| 在线关闭 | `200 applied=true changed=true previous_mode="enabled"`；之后新 lookup 返回 `(0, False)` 并清理该请求调度侧残留计划；`bypassed` 计数按请求首次递增 |
 | 关闭期间新请求 | 不查外存、不规划 UCM load/dump；vLLM 本地重算；已有 `requests_meta` 的活跃请求不受此门控影响 |
 | 重新开启 / 幂等 | 新请求恢复原 lookup/load/dump；幂等 POST 返回 `applied=true changed=false`，不增加 transitions |
 | 在途请求 | 已下发 metadata 的 load/dump 继续；Store health、GC 继续；不删除缓存、不修改拓扑 |

@@ -665,7 +665,7 @@ _CONNECTOR_COUNTER_METRICS = [
     ),
     (
         "connector_runtime_mode_bypassed_requests_total",
-        "Requests answered as full external misses because online runtime mode is disabled",
+        "Requests whose external cache lookup was bypassed at least once because online runtime mode is disabled",
     ),
     (
         "connector_runtime_mode_transitions_total",

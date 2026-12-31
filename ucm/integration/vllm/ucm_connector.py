@@ -6010,6 +6010,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             getattr(self.connector, "supports_runtime_mode_control", False)
         )
         self._runtime_mode = UCMRuntimeMode.ENABLED
+        self._runtime_mode_bypassed_request_ids: set[str] = set()
         if role != KVConnectorRole.SCHEDULER:
             return
         if not self._runtime_mode_supported:
@@ -6262,9 +6263,11 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             bypass = getattr(self.connector, "_runtime_mode_bypass_request", None)
             if callable(bypass):
                 bypass(request)
-            ucmmetrics.update_stats(
-                {"connector_runtime_mode_bypassed_requests_total": 1.0}
-            )
+            if request.request_id not in self._runtime_mode_bypassed_request_ids:
+                self._runtime_mode_bypassed_request_ids.add(request.request_id)
+                ucmmetrics.update_stats(
+                    {"connector_runtime_mode_bypassed_requests_total": 1.0}
+                )
             logger.info_once(
                 "UCM runtime mode is disabled; bypassing external cache lookup."
             )
@@ -6340,8 +6343,10 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         Args:
             scheduler_output (SchedulerOutput): the scheduler output object.
         """
-        if getattr(scheduler_output, "finished_req_ids", None):
+        finished_req_ids = getattr(scheduler_output, "finished_req_ids", None)
+        if finished_req_ids:
             self._force_next_stats_flush = True
+            self._runtime_mode_bypassed_request_ids.difference_update(finished_req_ids)
         return self.connector.build_connector_meta(scheduler_output)
 
     @_record_connector_interface_duration

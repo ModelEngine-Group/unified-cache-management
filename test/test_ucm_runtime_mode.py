@@ -589,6 +589,39 @@ class TestConnectorFacadeRuntimeMode:
         } in fake_ucmmetrics.updated
         assert {"connector_runtime_mode": 0.0} in fake_ucmmetrics.updated
 
+    def test_bypass_counter_counts_each_request_once(self):
+        facade = _facade(DummyInnerConnector(), {"runtime_mode": "disabled"})
+        fake_ucmmetrics.updated.clear()
+        request = _request("req-1")
+        other = _request("req-2")
+        for _ in range(3):
+            assert facade.get_num_new_matched_tokens(request, 0) == (0, False)
+        assert (
+            sum(
+                1
+                for stats in fake_ucmmetrics.updated
+                if "connector_runtime_mode_bypassed_requests_total" in stats
+            )
+            == 1
+        )
+        assert facade.get_num_new_matched_tokens(other, 0) == (0, False)
+        assert (
+            sum(
+                1
+                for stats in fake_ucmmetrics.updated
+                if "connector_runtime_mode_bypassed_requests_total" in stats
+            )
+            == 2
+        )
+        # A finished request id is retired, so a future request reusing the
+        # id is counted again.
+        facade.build_connector_meta(SimpleNamespace(finished_req_ids={"req-1"}))
+        fake_ucmmetrics.updated.clear()
+        assert facade.get_num_new_matched_tokens(request, 0) == (0, False)
+        assert {
+            "connector_runtime_mode_bypassed_requests_total": 1.0
+        } in fake_ucmmetrics.updated
+
     def test_set_same_mode_is_not_a_transition(self):
         facade = _facade(DummyInnerConnector())
         result = facade.set_runtime_mode(True)
