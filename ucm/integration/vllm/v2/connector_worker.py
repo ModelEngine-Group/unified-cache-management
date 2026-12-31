@@ -65,14 +65,6 @@ def _group_transfer_batches(
 class UCMConnectorWorker:
     """Own local KV registration and all per-step transfer lifetimes."""
 
-    _metrics: StoreMetrics | None = None
-    _load_bytes: int | None = None
-    _save_bytes: int | None = None
-    _load_start: float | None = None
-    _wait_s = 0.0
-    _track_span = False
-    _track_wait = False
-
     def __init__(
         self,
         context: "UCMRuntimeContext",
@@ -82,6 +74,12 @@ class UCMConnectorWorker:
         metrics: StoreMetrics | None = None,
     ) -> None:
         self._metrics = metrics
+        self._load_bytes: int | None = None
+        self._save_bytes: int | None = None
+        self._load_start: float | None = None
+        self._wait_s = 0.0
+        self._track_span = False
+        self._track_wait = False
         self._bytes_per_key: dict[tuple[int, int | None], int] = {}
         self.context = context
         self.spec = context.spec
@@ -139,10 +137,6 @@ class UCMConnectorWorker:
         finally:
             self._release_transfer_event(task)
 
-    def _step_failed_loads(self) -> set[str]:
-        """Track synchronous load failures for the current step even after metadata drains."""
-        return self.__dict__.setdefault("_step_failed_load_request_ids", set())
-
     def _drain_device_tasks(self) -> None:
         device_tasks = (
             [task for tasks in self._layer_load_tasks.values() for _, task in tasks]
@@ -193,7 +187,7 @@ class UCMConnectorWorker:
             kv_caches,
             kv_cache_config=self._kv_cache_config,
             num_hidden_layers=self._num_hidden_layers,
-            shared_layer_names=getattr(self.context, "shared_kv_cache_layers", ()),
+            shared_layer_names=self.context.shared_kv_cache_layers,
         )
         self._callback_layer_ids = {}
         requested_chunk_size = self.context.launch_config.get("chunk_size")
@@ -244,7 +238,7 @@ class UCMConnectorWorker:
     def _mark_load_failed(self, request_metadata: RequestMetadata) -> None:
         request_id = request_metadata.request_id
         self._completion_metadata.failed_load_request_ids.add(request_id)
-        self._step_failed_loads().add(request_id)
+        self._step_failed_load_request_ids.add(request_id)
         self._invalid_vllm_block_ids.update(
             int(block_id)
             for load_plan in request_metadata.load_plans
@@ -261,7 +255,7 @@ class UCMConnectorWorker:
         # when this step has no synchronous loads.
         self._dump_submitted_layer_ids.clear()
         self._failed_dump_jobs.clear()
-        self._step_failed_loads().clear()
+        self._step_failed_load_request_ids.clear()
         self._sync_loads_finished = False
         self._load_start = None
         self._wait_s = 0.0
@@ -370,7 +364,7 @@ class UCMConnectorWorker:
     ) -> None:
         for job in connector_metadata.offload_jobs:
             self._execute_offload(job)
-        failed_loads = self._step_failed_loads()
+        failed_loads = self._step_failed_load_request_ids
         with self._shared_transfer_event():
             for request_metadata in connector_metadata.requests.values():
                 if request_metadata.prefetch_job is not None:
@@ -421,7 +415,7 @@ class UCMConnectorWorker:
                 if self._metrics is not None:
                     self._metrics.record("connector_load_wait_errors_total")
                 request_id = request_metadata.request_id
-                if request_id not in self._step_failed_loads():
+                if request_id not in self._step_failed_load_request_ids:
                     log_store_failure(
                         logger,
                         exc,
@@ -463,31 +457,22 @@ class UCMConnectorWorker:
         layer_id = self.layout.layer_id_by_name.get(layer_name)
         if layer_id is not None:
             return layer_id
-        callback_cache = self.__dict__.setdefault("_callback_layer_ids", {})
-        if layer_name in callback_cache:
-            return callback_cache[layer_name]
-        shared_layers = getattr(
-            getattr(self, "context", None), "shared_kv_cache_layers", ()
-        )
-        if layer_name in shared_layers:
-            callback_cache[layer_name] = None
-            return None
-        registered_ids = getattr(self.layout, "layer_ids", None)
-        spec = getattr(self, "spec", None)
-        num_hidden_layers = getattr(self, "_num_hidden_layers", None)
-        if registered_ids is None or spec is None or num_hidden_layers is None:
+        if layer_name in self._callback_layer_ids:
+            return self._callback_layer_ids[layer_name]
+        if layer_name in self.context.shared_kv_cache_layers:
+            self._callback_layer_ids[layer_name] = None
             return None
         try:
             candidate = resolve_layer_index(
                 layer_name,
-                spec.device_type,
-                num_hidden_layers,
-                spec.num_attn_module,
+                self.spec.device_type,
+                self._num_hidden_layers,
+                self.spec.num_attn_module,
             )
         except (AssertionError, ValueError, IndexError):
             candidate = None
-        resolved = candidate if candidate in registered_ids else None
-        callback_cache[layer_name] = resolved
+        resolved = candidate if candidate in self.layout.layer_ids else None
+        self._callback_layer_ids[layer_name] = resolved
         return resolved
 
     def wait_for_layer_load(self, layer_name: str) -> None:
@@ -500,13 +485,13 @@ class UCMConnectorWorker:
 
     def finish_forward(self, connector_metadata: UCMConnectorMetadata) -> None:
         """Complete remaining synchronous loads before post_forward and drafting."""
-        if getattr(self, "_sync_loads_finished", False):
+        if self._sync_loads_finished:
             return
         self._drain_load_tasks()
         if self._load_bytes:
             self._metrics.record("load_bytes_total", self._load_bytes)
             self._load_bytes = 0
-        failed_loads = self._step_failed_loads()
+        failed_loads = self._step_failed_load_request_ids
         for request_metadata in connector_metadata.requests.values():
             load_succeeded = request_metadata.request_id not in failed_loads
             for plan in request_metadata.load_plans:
@@ -529,8 +514,7 @@ class UCMConnectorWorker:
     def _submit_request_dumps(
         self, request_metadata: RequestMetadata, layer_id: int | None = None
     ) -> None:
-        failed_loads = self._step_failed_loads()
-        if request_metadata.request_id in failed_loads:
+        if request_metadata.request_id in self._step_failed_load_request_ids:
             return
         for dump_plan in request_metadata.dump_plans:
             dump_job = dump_plan.prepared_job
@@ -609,7 +593,7 @@ class UCMConnectorWorker:
         # Write path is independent of use_layerwise (which only governs loads):
         # skip layerwise dumps for block-first layouts; otherwise submit hooked
         # layers immediately and catch up unhooked layers in wait_for_save.
-        if getattr(self.layout, "block_first_layout", False):
+        if self.layout.block_first_layout:
             return
         layer_id = self._resolve_callback_layer_id(layer_name)
         if layer_id is not None:
@@ -627,7 +611,7 @@ class UCMConnectorWorker:
         if self._save_bytes:
             self._metrics.record("save_bytes_total", self._save_bytes)
             self._save_bytes = 0
-        failed_loads = self._step_failed_loads()
+        failed_loads = self._step_failed_load_request_ids
         for request_metadata in connector_metadata.requests.values():
             load_succeeded = request_metadata.request_id not in failed_loads
             for plan in request_metadata.dump_plans:
@@ -721,35 +705,49 @@ class UCMConnectorWorker:
             if store_layout is None:
                 continue
             shard = store_layout.shard
-            plan = shards.get((group_id, shard.head_shard, shard.dcp_shard))
-            if plan is None or not plan.ucm_keys:
+            shard_plan = shards.get((group_id, shard.head_shard, shard.dcp_shard))
+            if shard_plan is None or not shard_plan.ucm_keys:
                 continue
             segment_mask = store_layout.group_layout.segment_mask(layer_id)
             if segment_mask is not None and not segment_mask.any():
                 continue
-            batch_keys = plan.ucm_keys
-            indices = plan.chunk_indices
-            batch_token_starts = dispatch_plan.token_starts
-            if indices is not None:
-                batch_token_starts = batch_token_starts[indices]
+
+            # PrepareDump may shrink shard_plan.ucm_keys while keeping the
+            # parent's full token_starts and block_ids; accepted_rows maps each
+            # kept key back to its original row in dispatch_plan.
+            batch_keys = shard_plan.ucm_keys
+            accepted_rows = shard_plan.chunk_indices
+            batch_token_starts = (
+                dispatch_plan.token_starts
+                if accepted_rows is None
+                else dispatch_plan.token_starts[accepted_rows]
+            )
+            selected_rows = accepted_rows
             if is_dump:
-                mask = store_layout.dump_chunk_mask(batch_token_starts)
-                if mask is not None:
-                    if not mask.any():
+                replica_mask = store_layout.dump_chunk_mask(batch_token_starts)
+                if replica_mask is not None:
+                    if not replica_mask.any():
                         continue
                     batch_keys = tuple(
-                        key for key, keep in zip(batch_keys, mask, strict=True) if keep
+                        key
+                        for key, keep in zip(batch_keys, replica_mask, strict=True)
+                        if keep
                     )
-                    indices = mask if indices is None else indices[mask]
-                    batch_token_starts = batch_token_starts[mask]
-            batch_block_ids = group_block_ids
-            if indices is not None:
+                    batch_token_starts = batch_token_starts[replica_mask]
+                    selected_rows = (
+                        np.flatnonzero(replica_mask)
+                        if accepted_rows is None
+                        else accepted_rows[replica_mask]
+                    )
+            if selected_rows is None:
+                batch_block_ids = group_block_ids
+            else:
                 batch_block_ids = (
                     np.asarray(group_block_ids, dtype=np.uint64)
                     .reshape(
                         len(dispatch_plan.token_starts),
                         self.spec.blocks_per_chunk[group_id],
-                    )[indices]
+                    )[selected_rows]
                     .reshape(-1)
                 )
             store_offsets, device_ptrs, byte_sizes = (

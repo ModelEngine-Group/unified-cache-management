@@ -1,7 +1,7 @@
 """Prefetch can outlive a worker step without delaying synchronous saves."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -9,24 +9,18 @@ pytestmark = [pytest.mark.stage(0), pytest.mark.feature("connector_v2")]
 
 
 def make_worker(rank):
-    from ucm.integration.vllm.v2.connector_worker import (
-        UCMConnectorWorker,
-        UCMWorkerMetadata,
-    )
+    from ucm.integration.vllm.v2 import connector_worker
 
-    worker = object.__new__(UCMConnectorWorker)
-    worker._parallel_rank = rank
-    worker.use_layerwise = False
-    worker._device = None
+    context = SimpleNamespace(
+        spec=None,
+        parallel_topology=None,
+        rank=rank,
+        use_layerwise=False,
+        shared_kv_cache_layers=frozenset(),
+    )
+    with patch.object(connector_worker, "create_device", return_value=None):
+        worker = connector_worker.UCMConnectorWorker(context, None, num_hidden_layers=1)
     worker._store_worker = Mock()
-    worker._prefetch_offload_tasks = {}
-    worker._invalid_vllm_block_ids = set()
-    worker._layer_load_tasks = {}
-    worker._step_dumps = {}
-    worker._async_dumps = {}
-    worker._dump_submitted_layer_ids = set()
-    worker._failed_dump_jobs = set()
-    worker._completion_metadata = UCMWorkerMetadata()
     return worker
 
 
