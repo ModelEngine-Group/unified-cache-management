@@ -8,6 +8,7 @@
 | 怎样采集和查看运行指标？ | [接入指标监控](metrics.md) |
 | 后端为何停止接收缓存操作？ | [存储健康检查](health-metrics.md) |
 | 上线前怎样分析前缀复用机会？ | [Trace 模式](../diagnostics/trace-mode.md) |
+| 模拟 KV 命中时需要多少 H2D 带宽？ | [推理耗时与带宽监控](../diagnostics/inference-monitor.md) |
 | 出现错误日志或初始化失败？ | [故障排查](../../reference/troubleshooting.md) |
 | 指标的单位、标签和分母是什么？ | [指标与统计口径](metrics-reference.md) |
 
