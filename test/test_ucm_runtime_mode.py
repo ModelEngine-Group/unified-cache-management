@@ -650,10 +650,12 @@ class TestConnectorFacadeRuntimeMode:
             "req-2": object(),
         }
         connector._async_load_req_ids = {"req-1", "req-2"}
+        connector._load_failed_req_ids = {"req-1", "req-2"}
         connector.requests_meta = {"req-1": object(), "req-2": object()}
         connector._runtime_mode_bypass_request(_request("req-1"))
         assert list(connector._pending_async_load_dispatches) == ["req-2"]
         assert connector._async_load_req_ids == {"req-2"}
+        assert connector._load_failed_req_ids == {"req-2"}
         assert list(connector.requests_meta) == ["req-2"]
 
     def test_support_flags(self):

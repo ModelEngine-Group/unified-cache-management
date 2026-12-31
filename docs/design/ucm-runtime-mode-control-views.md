@@ -55,7 +55,7 @@
 | `EngineCore.ucm_get_runtime_mode()` / `ucm_set_runtime_mode(enabled: bool)` | 由 UCM 补丁注入的两个 utility 方法 |
 | `scheduler.connector.get_runtime_mode_state()` / `set_runtime_mode(enabled)` | 调度侧 `UCMConnector` 外层门面的状态操作 |
 | `UCMConnector.get_num_new_matched_tokens(request, num_computed_tokens)` | 调度侧门控入口；disabled 时返回 `(0, False)` |
-| `inner._runtime_mode_bypass_request(request)` | 可选；清理该请求的 `requests_meta`、`_pending_async_load_dispatches`、`_async_load_req_ids` |
+| `inner._runtime_mode_bypass_request(request)` | 可选；清理该请求的 `requests_meta`、`_pending_async_load_dispatches`、`_async_load_req_ids`、`_load_failed_req_ids` |
 | `inner.supports_runtime_mode_control` | 能力标志；direct/layer-wise/CP/mock/FAWA/HLA 继承为 True；`use_lite`、monitor、`UCMPDConnector` 为 False |
 | `when_imported(...)` + `build_app` | 挂载 FastAPI 路由；兼容 vLLM ≤0.27 与 ≥0.30，安装幂等，失败不阻止启动 |
 | `app.state.engine_client`、`launch_config["runtime_mode"]`、`ucmmetrics.update_stats()` | 只读/复用已有接口 |

@@ -148,7 +148,7 @@ EngineCore / Scheduler 进程
 | 指标 | 类型 | 含义 |
 | --- | --- | --- |
 | `connector_runtime_mode` | gauge | 当前模式：`0` = enabled，`1` = disabled |
-| `connector_runtime_mode_bypassed_requests_total` | counter | 因关闭而按外部缓存完全未命中处理的请求数 |
+| `connector_runtime_mode_bypassed_requests_total` | counter | 因关闭而至少有一次外部 lookup 被绕过的请求数；同一请求 id 在结束前只计一次 |
 | `connector_runtime_mode_transitions_total` | counter | 调度侧连接器观察到的模式切换次数 |
 
 调度侧还会记录每次切换的日志（`UCM runtime mode switched ENABLED -> DISABLED`）；启动时若连接器不支持该开关会打印 warning。

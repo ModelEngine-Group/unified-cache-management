@@ -148,7 +148,7 @@ The following metrics are registered by default (`ucm/default_metrics_config.py`
 | Metric | Type | Meaning |
 | --- | --- | --- |
 | `connector_runtime_mode` | gauge | Current runtime mode: `0` = enabled, `1` = disabled |
-| `connector_runtime_mode_bypassed_requests_total` | counter | Requests treated as full external misses while disabled |
+| `connector_runtime_mode_bypassed_requests_total` | counter | Requests whose external lookup was bypassed at least once while disabled; counted once per request id until it finishes |
 | `connector_runtime_mode_transitions_total` | counter | Mode transitions observed by the scheduler-side connector |
 
 The scheduler also logs each transition (`UCM runtime mode switched ENABLED -> DISABLED`). Uses of `supported=false` connectors log a warning at startup.

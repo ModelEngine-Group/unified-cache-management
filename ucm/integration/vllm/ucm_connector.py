@@ -2161,10 +2161,21 @@ class UCMDirectConnector(KVConnectorBase_V1):
         preempted attempt) remains would let ``build_connector_meta`` plan a
         load/dump that the scheduler did not account for. The async-load
         bookkeeping is request-scoped as well and must be cleared together.
+
+        Dump/release bookkeeping is deliberately not cleared here: final-dump
+        and delayed-free entries are created only by ``request_finished()``
+        for a request that will not look up again, preemption already removes
+        the id from ``_async_dump_req_ids``, and the remaining worker-side
+        sets are not touched by the scheduler. ``_invalid_block_ids`` is
+        vLLM block-id scoped, not request-scoped.
         """
         request_id = request.request_id
         self._pending_async_load_dispatches.pop(request_id, None)
         self._async_load_req_ids.discard(request_id)
+        # A load-failed marker would otherwise make a later enabled lookup
+        # skip external loading for the rest of this request's lifetime after
+        # requests_meta was dropped here.
+        self._load_failed_req_ids.discard(request_id)
         self.requests_meta.pop(request_id, None)
 
     def get_block_size(self) -> int:
@@ -6046,7 +6057,12 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         }
 
     def set_runtime_mode(self, enabled: bool) -> dict:
-        """Update the in-memory runtime mode and return the resulting state."""
+        """Update the in-memory runtime mode and return the resulting state.
+
+        This runs on the EngineCore scheduler thread (utility RPC handler) and
+        has no ``await``, so the update is atomic there. Do not call it from
+        another thread without adding synchronization.
+        """
         if not isinstance(enabled, bool):
             raise ValueError("'enabled' must be a boolean")
         state = self.get_runtime_mode_state()
