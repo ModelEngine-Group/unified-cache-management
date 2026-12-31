@@ -48,7 +48,7 @@ cmake --install build/host --prefix "$PWD/build/sdk"
 ## 实例配置
 
 分段配置文件按源地址和目的地址分组。扁平文件使用 `transport.asu_ids` 和 `asu_info.<id>`，
-也可以通过 `view.config_path` 指定成员文件。显式配置命名空间的成员。使用模型布局派生命名空间时，
+也可以通过 `view.config_path` 指定成员文件。使用具名命名空间时显式配置成员关系。省略 `kvns` 会选择空命名空间及其默认路由。使用模型布局派生命名空间时，
 还要配置派生出的名称。两种文件格式、路由和偏移映射的示例见[使用指南](docs/zh/guide/kv-client-user-guide-zn.md)。
 `view.config_path` 的相对路径以进程工作目录为基准。借用 `kv-test` 配置时，需调整该路径并选择当前构建已启用的后端。
 

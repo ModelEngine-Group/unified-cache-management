@@ -37,7 +37,8 @@ namespace lists. Select `provider.type` explicitly.
 The example file uses sections, including `[SrcConfig]` and `[DstConfig]`. Each source line
 uses `srcIpConfig = ip,port,master|slaver,gidIndex,rocePort`. In a destination group use one
 `dstIpConfig = ip,port,nodeId` per endpoint and list the group's namespaces in `kvns`.
-A flat file can instead specify the node list and endpoints together.
+A flat file can instead specify the node list and endpoints together. If `kvns` is omitted or
+empty, the node is added to the default `HashNamespace("")` route.
 
 ```ini
 provider.type = FAKE

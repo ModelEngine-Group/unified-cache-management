@@ -56,7 +56,8 @@ at `kv::CreateKvClient()`. The CMake target for applications built in the same p
 ## Configure the instance
 
 Sectioned files use source and destination groups. Flat files use `transport.asu_ids` and
-`asu_info.<id>` or `view.config_path`. Set namespace membership explicitly. If a model
+`asu_info.<id>` or `view.config_path`. Set namespace membership explicitly for named namespaces.
+Omitting `kvns` selects the empty namespace and its default route. If a model
 maps keys to derived namespaces, include those names. The [user guide](docs/en/guide/kv-client-user-guide.md)
 covers both file formats, routing and offset mapping.
 Relative `view.config_path` values resolve from the working directory. When adapting a

@@ -34,7 +34,8 @@ build/kvclient/kvclient_roundtrip examples/host.cfg
 示例文件按节组织，含 `[SrcConfig]` 和 `[DstConfig]`。每个源地址使用
 `srcIpConfig = ip,port,master|slaver,gidIndex,rocePort`。每个目的端点使用
 `dstIpConfig = ip,port,nodeId`，在 `kvns` 中列出该目标组服务的命名空间。
-平铺格式也可以直接列出节点和端点。
+平铺格式也可以直接列出节点和端点。省略 `kvns` 或将其设为空时，节点会加入默认的
+`HashNamespace("")` 路由。
 
 ```ini
 provider.type = FAKE

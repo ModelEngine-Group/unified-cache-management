@@ -28,9 +28,11 @@ void Lifecycle()
     std::vector<kv::RegisteredMemory> registrations;
     REQUIRE(sdk->RegisterRegions({}, registrations).code == StatusCode::NOT_INITIALIZED);
     auto unnamed = Config(1, "");
-    REQUIRE(sdk->Init(unnamed).code == StatusCode::INVALID_ARGUMENT);
+    REQUIRE(sdk->Init(unnamed).ok());
+    REQUIRE(sdk->Shutdown().ok());
     unnamed.attrs.erase("kvns");
-    REQUIRE(sdk->Init(unnamed).code == StatusCode::INVALID_ARGUMENT);
+    REQUIRE(sdk->Init(unnamed).ok());
+    REQUIRE(sdk->Shutdown().ok());
     auto config = Config(1, "a");
     for (auto capacity : {"", "-1", "31", "1025", "64x", "18446744073709551616"}) {
         config.attrs["sge.group.capacity"] = capacity;

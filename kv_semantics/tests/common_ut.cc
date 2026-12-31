@@ -51,7 +51,8 @@ void LimitsAndErrors()
 {
     kv::KvClientConfig input;
     RuntimeConfig out;
-    REQUIRE(ParseConfig(input, out).code == StatusCode::INVALID_ARGUMENT);
+    REQUIRE(ParseConfig(input, out).ok());
+    REQUIRE(out.view.staticView.kvnsViews.count(kv::HashNamespace("")) == 1);
     input.attrs["kvns"] = "ns";
     REQUIRE(ParseConfig(input, out).ok());
     REQUIRE(out.providerType == kv::TransProviderType::FAKE && out.io.sgesPerGroup == 1024);

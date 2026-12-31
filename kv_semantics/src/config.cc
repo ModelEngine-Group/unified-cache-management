@@ -219,7 +219,12 @@ void AddDestination(const kv::TransportConfig& dst, const Attrs& attrs, GlobalVi
     } else {
         node.endpoints.insert(node.endpoints.end(), dst.endpoints.begin(), dst.endpoints.end());
     }
-    for (const auto& name : Split(Get(dst.attrs, "kvns", Get(attrs, "kvns")))) {
+    const auto namespaceText = Get(dst.attrs, "kvns", Get(attrs, "kvns"));
+    // An omitted or empty namespace is the explicit default route. Keep it in
+    // the static view so requests using HashNamespace("") have a destination.
+    const auto namespaces = namespaceText.empty() ? std::vector<std::string>{""}
+                                                  : Split(namespaceText);
+    for (const auto& name : namespaces) {
         auto& ids = view.kvnsViews[kv::HashNamespace(name)];
         if (std::find(ids.begin(), ids.end(), dst.nodeId) == ids.end()) {
             ids.push_back(dst.nodeId);
