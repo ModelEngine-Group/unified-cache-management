@@ -39,7 +39,7 @@ html[data-theme="dark"] {
 * { margin: 0; padding: 0; box-sizing: border-box; }
 html, body { background-color: var(--bg-page); }
 body {
-    font-family: Inter, "Segoe UI", system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-family: Inter, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Segoe UI", system-ui, sans-serif;
     color: var(--text-primary);
     font-size: 0.86rem;
     line-height: 1.55;

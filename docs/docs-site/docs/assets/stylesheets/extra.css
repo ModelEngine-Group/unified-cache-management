@@ -1,3 +1,100 @@
+/* Self-hosted Latin webfonts: keeps the docs free of the Google Fonts CDN and
+   lets the Latin stack pair with explicit CJK fallbacks. CJK glyphs are left to
+   the system fonts (see --md-text-font below). */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 300 700;
+  font-display: swap;
+  src: url("../fonts/inter-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
+    U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+    U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 300 700;
+  font-display: swap;
+  src: url("../fonts/inter-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF,
+    U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020,
+    U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("../fonts/jetbrains-mono-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
+    U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+    U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("../fonts/jetbrains-mono-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF,
+    U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020,
+    U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+/* Latin first, then CJK fallbacks in platform priority order. Inter has no CJK
+   glyphs, so Chinese always resolves to the CJK fonts listed here. */
+:root {
+  --md-text-font: "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei",
+    "Hiragino Sans GB", sans-serif;
+  --md-code-font: "JetBrains Mono", "Noto Sans Mono CJK SC", Consolas,
+    "Courier New", monospace;
+}
+
+/* Inter and Noto Sans SC are variable fonts, so 500 is a real weight on both.
+   600 read heavier in Chinese than in Latin and the theme default of 300 made
+   Latin headings thin; 500 matches the weight used by the calculator page. */
+.md-typeset h1,
+.md-typeset h2,
+.md-typeset h3 {
+  font-weight: 500;
+}
+
+/* Sidebar navigation keeps one size at every nesting level (the theme default
+   0.7rem); the old per-level 0.9em shrink compounded to ~10px in Model Tour. */
+.md-nav .md-nav {
+  font-size: inherit;
+}
+
+/* Page TOC is one step below body text so long section titles fit the column. */
+.md-sidebar--secondary .md-nav {
+  font-size: 0.64rem;
+}
+
+.md-sidebar--secondary .md-nav__title {
+  font-size: 0.72rem;
+}
+
+/* Hanging indent: wrapped TOC entries line up under the text, not the number. */
+.md-sidebar--secondary .md-nav__link .md-ellipsis {
+  padding-left: 1.1em;
+  text-indent: -1.1em;
+}
+
+/* Chinese needs looser leading and no negative tracking. */
+html[lang="zh"] .md-typeset {
+  line-height: 1.7;
+}
+
+html[lang="zh"] .md-typeset h1,
+html[lang="zh"] .md-typeset h2,
+html[lang="zh"] .md-typeset h3 {
+  letter-spacing: 0;
+}
+
 /* Wider content area for tables */
 .md-grid {
   max-width: 1600px;
