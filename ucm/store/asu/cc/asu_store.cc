@@ -131,8 +131,8 @@ const char* TransProviderBackendName(kv::TransProviderType providerType)
 {
     switch (providerType) {
         case kv::TransProviderType::FAKE: return "fake";
-        case kv::TransProviderType::AIV: return "aiv";
-        case kv::TransProviderType::AICPU: return "aicpu";
+        case kv::TransProviderType::AIV_UB: return "aiv";
+        case kv::TransProviderType::AICPU_UB: return "aicpu";
         case kv::TransProviderType::CPU_ROCE: return "cpu_roce";
         case kv::TransProviderType::AIV_ROCE: return "aiv_roce";
         case kv::TransProviderType::UNSUPPORTED: return "unsupported";
@@ -145,8 +145,8 @@ kv::TransProviderType ParseTransProviderBackend(std::string backend)
     std::transform(backend.begin(), backend.end(), backend.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
     if (backend == "FAKE") { return kv::TransProviderType::FAKE; }
-    if (backend == "AIV") { return kv::TransProviderType::AIV; }
-    if (backend == "AICPU") { return kv::TransProviderType::AICPU; }
+    if (backend == "AIV") { return kv::TransProviderType::AIV_UB; }
+    if (backend == "AICPU") { return kv::TransProviderType::AICPU_UB; }
     if (backend == "CPU_ROCE" || backend == "CPU-ROCE") { return kv::TransProviderType::CPU_ROCE; }
     if (backend == "AIV_ROCE" || backend == "AIV-ROCE" || backend == "NPU-ROCE") {
         return kv::TransProviderType::AIV_ROCE;
@@ -238,7 +238,7 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     if (!config.localIp.empty()) { transportConfig.attrs["localIp"] = config.localIp; }
     transportConfig.attrs["sc"] = config.sc ? "true" : "false";
 
-    if (config.transProviderType == kv::TransProviderType::AICPU) {
+    if (config.transProviderType == kv::TransProviderType::AICPU_UB) {
         transportConfig.attrs["aicpu_hcomm_protocol"] = config.aicpuHcommProtocol;
         const std::string addressPrefix =
             config.aicpuHcommProtocol == "ubg" ? "aicpu_local_eid." : "aicpu_local_ip.";
@@ -645,7 +645,8 @@ private:
         if (TryGetStringLike(inConfig, "asu_trans_provider_backend", providerBackend)) {
             config.transProviderType = ParseTransProviderBackend(providerBackend);
         }
-        if (config.transProviderType == kv::TransProviderType::AICPU && config.configPath.empty()) {
+        if (config.transProviderType == kv::TransProviderType::AICPU_UB &&
+            config.configPath.empty()) {
             inConfig.Get("asu_aicpu_hcomm_protocol", config.aicpuHcommProtocol);
             std::transform(config.aicpuHcommProtocol.begin(), config.aicpuHcommProtocol.end(),
                            config.aicpuHcommProtocol.begin(),
@@ -765,7 +766,8 @@ private:
         if (config.transProviderType == kv::TransProviderType::UNSUPPORTED) {
             return Status::Unsupported();
         }
-        if (config.transProviderType == kv::TransProviderType::AICPU && config.configPath.empty()) {
+        if (config.transProviderType == kv::TransProviderType::AICPU_UB &&
+            config.configPath.empty()) {
             const auto& protocol = config.aicpuHcommProtocol;
             if (protocol != "ubg" && protocol != "ubc_ctp" && protocol != "ub" &&
                 protocol != "ub_ctp") {
