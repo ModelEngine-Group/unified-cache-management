@@ -135,6 +135,7 @@ const char* TransProviderBackendName(kv::TransProviderType providerType)
         case kv::TransProviderType::AICPU_UB: return "aicpu";
         case kv::TransProviderType::CPU_ROCE: return "cpu_roce";
         case kv::TransProviderType::AIV_ROCE: return "aiv_roce";
+        case kv::TransProviderType::CUDA_ROCE: return "cuda_roce";
         case kv::TransProviderType::UNSUPPORTED: return "unsupported";
     }
     return "unknown";
@@ -150,6 +151,9 @@ kv::TransProviderType ParseTransProviderBackend(std::string backend)
     if (backend == "CPU_ROCE" || backend == "CPU-ROCE") { return kv::TransProviderType::CPU_ROCE; }
     if (backend == "AIV_ROCE" || backend == "AIV-ROCE" || backend == "NPU-ROCE") {
         return kv::TransProviderType::AIV_ROCE;
+    }
+    if (backend == "CUDA_ROCE" || backend == "CUDA-ROCE") {
+        return kv::TransProviderType::CUDA_ROCE;
     }
     return kv::TransProviderType::UNSUPPORTED;
 }
