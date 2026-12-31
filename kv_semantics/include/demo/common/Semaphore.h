@@ -9,7 +9,8 @@ namespace kvclient {
 // 轻量计数信号量：用于 InflightNodes 的 worker 排队等待唤醒
 class Semaphore {
 public:
-    void post() {
+    void post()
+    {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             ++count_;
@@ -17,15 +18,18 @@ public:
         cv_.notify_one();
     }
 
-    void wait() {
+    void wait()
+    {
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock, [this] { return count_ > 0; });
         --count_;
     }
 
-    bool waitFor(int timeoutMs) {
+    bool waitFor(int timeoutMs)
+    {
         std::unique_lock<std::mutex> lock(mutex_);
-        if (!cv_.wait_for(lock, std::chrono::milliseconds(timeoutMs), [this] { return count_ > 0; })) {
+        if (!cv_.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                          [this] { return count_ > 0; })) {
             return false;
         }
         --count_;
@@ -38,4 +42,4 @@ private:
     int count_ = 0;
 };
 
-} // namespace kvclient
+}  // namespace kvclient

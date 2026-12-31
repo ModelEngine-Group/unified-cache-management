@@ -3,7 +3,6 @@
 #include <atomic>
 #include <cstdint>
 #include <vector>
-
 #include "demo/common/Types.h"
 #include "demo/task/SubTaskQueue.h"
 
@@ -33,4 +32,4 @@ public:
     void complete(uint32_t responseStatus);
 };
 
-} // namespace kvclient
+}  // namespace kvclient

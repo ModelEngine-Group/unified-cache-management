@@ -7,7 +7,6 @@
 #include <memory>
 #include <mutex>
 #include <vector>
-
 #include "demo/common/Types.h"
 
 namespace kvclient {
@@ -71,11 +70,13 @@ public:
     std::vector<EntryStatus>& entryStatus() { return entryStatus_; }
     const std::vector<EntryStatus>& entryStatus() const { return entryStatus_; }
 
-    void setCallback(std::function<void(const TaskResult&)> callback) { callback_ = std::move(callback); }
-    void invokeCallback(const TaskResult& result) {
-        if (callback_) {
-            callback_(result);
-        }
+    void setCallback(std::function<void(const TaskResult&)> callback)
+    {
+        callback_ = std::move(callback);
+    }
+    void invokeCallback(const TaskResult& result)
+    {
+        if (callback_) { callback_(result); }
     }
 
     // 已拆分的子任务列表（TransportTaskList）
@@ -104,7 +105,10 @@ public:
     NodeId nodeId() const { return nodeId_; }
 
     int totalKeys() const { return static_cast<int>(originalIndices_.size()); }
-    int remainingKeys() const { return totalKeys() - nextKeyOffset_.load(std::memory_order_acquire); }
+    int remainingKeys() const
+    {
+        return totalKeys() - nextKeyOffset_.load(std::memory_order_acquire);
+    }
     bool hasRemainingKeys() const { return remainingKeys() > 0; }
 
     const std::vector<int>& originalIndices() const { return originalIndices_; }
@@ -151,4 +155,4 @@ private:
     std::vector<SubBatchPtr> subBatchContextList_;
 };
 
-} // namespace kvclient
+}  // namespace kvclient

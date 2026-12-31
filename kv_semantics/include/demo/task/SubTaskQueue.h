@@ -2,7 +2,6 @@
 
 #include <deque>
 #include <vector>
-
 #include "demo/task/Task.h"
 
 namespace kvclient {
@@ -42,4 +41,4 @@ private:
     std::deque<SubTaskPtr> subTasks_;
 };
 
-} // namespace kvclient
+}  // namespace kvclient

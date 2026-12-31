@@ -1,10 +1,8 @@
 #include "demo/transport/WorkerLooper.h"
-
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <thread>
-
 #include "demo/common/AtomicUtil.h"
 #include "demo/common/Logger.h"
 #include "demo/transport/Transport.h"
@@ -23,30 +21,27 @@ WorkerLooper::WorkerLooper(int workerId, Transport* transport, BufferManager* bu
       inflightNodes_(inflightNodes),
       workerNum_(ioConfig.workerNum()),
       seed_(static_cast<uint32_t>(workerId) * 0x9E3779B9u + 0x1234567u),
-      rng_(seed_) {}
-
-WorkerLooper::~WorkerLooper() {
-    stop();
+      rng_(seed_)
+{
 }
 
-void WorkerLooper::start() {
-    if (running_.exchange(true)) {
-        return;
-    }
+WorkerLooper::~WorkerLooper() { stop(); }
+
+void WorkerLooper::start()
+{
+    if (running_.exchange(true)) { return; }
     thread_ = std::thread(&WorkerLooper::run, this);
 }
 
-void WorkerLooper::stop() {
-    if (!running_.exchange(false)) {
-        return;
-    }
+void WorkerLooper::stop()
+{
+    if (!running_.exchange(false)) { return; }
     cv_.notify_all();
-    if (thread_.joinable()) {
-        thread_.join();
-    }
+    if (thread_.joinable()) { thread_.join(); }
 }
 
-void WorkerLooper::addSubTask(NodeId nodeId, const TaskPtr& task, const SubTaskPtr& subTask) {
+void WorkerLooper::addSubTask(NodeId nodeId, const TaskPtr& task, const SubTaskPtr& subTask)
+{
     {
         std::lock_guard<std::mutex> lock(mutex_);
         subTaskQueues_[nodeId].addSubTask(subTask);
@@ -57,40 +52,36 @@ void WorkerLooper::addSubTask(NodeId nodeId, const TaskPtr& task, const SubTaskP
                 break;
             }
         }
-        if (!exists) {
-            sendTasks_.push_back(task);
-        }
+        if (!exists) { sendTasks_.push_back(task); }
     }
     cv_.notify_one();
 }
 
-void WorkerLooper::purgeTask(TaskId taskId) {
+void WorkerLooper::purgeTask(TaskId taskId)
+{
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (auto& [nodeId, queue] : subTaskQueues_) {
-            queue.purgeTask(taskId);
-        }
-        sendTasks_.erase(std::remove_if(sendTasks_.begin(), sendTasks_.end(),
-                                        [taskId](const TaskPtr& task) { return task->id() == taskId; }),
-                         sendTasks_.end());
-        if (curTask_ && curTask_->id() == taskId) {
-            curTask_.reset();
-        }
+        for (auto& [nodeId, queue] : subTaskQueues_) { queue.purgeTask(taskId); }
+        sendTasks_.erase(
+            std::remove_if(sendTasks_.begin(), sendTasks_.end(),
+                           [taskId](const TaskPtr& task) { return task->id() == taskId; }),
+            sendTasks_.end());
+        if (curTask_ && curTask_->id() == taskId) { curTask_.reset(); }
     }
     errorTasks_.removeTask(taskId);
     rescanTasks_.removeTask(taskId);
 }
 
-bool WorkerLooper::idle() const {
-    return !hasAnyPendingWork();
-}
+bool WorkerLooper::idle() const { return !hasAnyPendingWork(); }
 
-bool WorkerLooper::hasAnyPendingWork() const {
+bool WorkerLooper::hasAnyPendingWork() const
+{
     std::lock_guard<std::mutex> lock(mutex_);
     return !sendTasks_.empty() || !rescanTasks_.empty() || !errorTasks_.empty();
 }
 
-void WorkerLooper::run() {
+void WorkerLooper::run()
+{
     LOG_DEBUG("WorkerLooper %d started", workerId_);
     while (running_.load(std::memory_order_acquire)) {
         if (!hasAnyPendingWork()) {
@@ -109,7 +100,8 @@ void WorkerLooper::run() {
 
         bool groupFull = false;
         bool didWork = processRound(groupFull);
-        LOG_DEBUG("WorkerLooper %d round done didWork=%d groupFull=%d", workerId_, didWork, groupFull);
+        LOG_DEBUG("WorkerLooper %d round done didWork=%d groupFull=%d", workerId_, didWork,
+                  groupFull);
         // 释放在飞 WQE 已清零且无待发送 key 的 node，避免占满 max.inflight.node
         releaseIdleNodes();
         if (groupFull) {
@@ -137,17 +129,14 @@ void WorkerLooper::run() {
     flushGroupIfNeeded();
 }
 
-bool WorkerLooper::processRound(bool& groupFull) {
+bool WorkerLooper::processRound(bool& groupFull)
+{
     bool didWork = false;
 
     // 1. rescanTasks：在 inflightNodes 中但当前无可用 inflight 的 nodes，优先重扫描
     if (!rescanTasks_.empty()) {
-        if (processRescanNodes(groupFull)) {
-            didWork = true;
-        }
-        if (groupFull) {
-            return didWork;
-        }
+        if (processRescanNodes(groupFull)) { didWork = true; }
+        if (groupFull) { return didWork; }
     }
 
     // 2. errorTasks：优先按 errorTasks 的顺序遍历 subTaskQueue
@@ -156,33 +145,23 @@ bool WorkerLooper::processRound(bool& groupFull) {
         for (const auto& entry : entries) {
             TaskId taskId = entry.first;
             for (NodeId nodeId : entry.second) {
-                if (!running_.load(std::memory_order_acquire)) {
-                    return didWork;
-                }
-                if (processErrorNode(taskId, nodeId, groupFull)) {
-                    didWork = true;
-                }
-                if (groupFull) {
-                    return didWork;
-                }
+                if (!running_.load(std::memory_order_acquire)) { return didWork; }
+                if (processErrorNode(taskId, nodeId, groupFull)) { didWork = true; }
+                if (groupFull) { return didWork; }
             }
         }
     }
 
     // 3. 按固定随机种子打散后的 nodeList 遍历 subTaskQueue
     TaskPtr task = pickCurTask();
-    if (!task) {
-        return didWork;
-    }
+    if (!task) { return didWork; }
     std::vector<NodeId> nodeList;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         nodeList = curNodeList_;
     }
     for (NodeId nodeId : nodeList) {
-        if (!running_.load(std::memory_order_acquire)) {
-            return didWork;
-        }
+        if (!running_.load(std::memory_order_acquire)) { return didWork; }
         bool frontMatches = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -193,28 +172,16 @@ bool WorkerLooper::processRound(bool& groupFull) {
             }
         }
         // 判断当前 Node 的 subTask 的 taskId 是否 == curTask 的 Id；不相同则遍历下一个 Node
-        if (!frontMatches) {
-            continue;
-        }
+        if (!frontMatches) { continue; }
         // 对上一个 Task 的 ErrorTasks / RescanTasks 还没处理完的 node 跳过
-        if (isNodeBlockedByOtherTask(nodeId, task->id())) {
-            continue;
-        }
+        if (isNodeBlockedByOtherTask(nodeId, task->id())) { continue; }
         // rescanTasks 中的 node 本轮已在步骤 1 处理过，避免重复处理
-        if (rescanTasks_.hasNode(nodeId)) {
-            continue;
-        }
+        if (rescanTasks_.hasNode(nodeId)) { continue; }
         // 记录当前 Task 遍历的首 node 与当前 node
-        if (headNodeId_ == kInvalidNodeId) {
-            headNodeId_ = nodeId;
-        }
+        if (headNodeId_ == kInvalidNodeId) { headNodeId_ = nodeId; }
         tailNodeId_ = nodeId;
-        if (processTaskNode(nodeId, task->id(), groupFull)) {
-            didWork = true;
-        }
-        if (groupFull) {
-            return didWork;
-        }
+        if (processTaskNode(nodeId, task->id(), groupFull)) { didWork = true; }
+        if (groupFull) { return didWork; }
     }
 
     // 4. 当前 Task 在本 worker 的所有 subTask 是否已全部组包
@@ -232,30 +199,24 @@ bool WorkerLooper::processRound(bool& groupFull) {
             curTask_.reset();
         }
     }
-    if (taskDone) {
-        didWork = true;
-    }
+    if (taskDone) { didWork = true; }
     return didWork;
 }
 
-bool WorkerLooper::processRescanNodes(bool& groupFull) {
+bool WorkerLooper::processRescanNodes(bool& groupFull)
+{
     bool didWork = false;
     auto entries = rescanTasks_.getAllNodes();
     for (const auto& entry : entries) {
-        if (!running_.load(std::memory_order_acquire)) {
-            break;
-        }
-        if (processRescanNode(entry.first, entry.second, groupFull)) {
-            didWork = true;
-        }
-        if (groupFull) {
-            break;
-        }
+        if (!running_.load(std::memory_order_acquire)) { break; }
+        if (processRescanNode(entry.first, entry.second, groupFull)) { didWork = true; }
+        if (groupFull) { break; }
     }
     return didWork;
 }
 
-bool WorkerLooper::processRescanNode(TaskId taskId, NodeId nodeId, bool& groupFull) {
+bool WorkerLooper::processRescanNode(TaskId taskId, NodeId nodeId, bool& groupFull)
+{
     if (!hasRemainingKeysForTask(nodeId, taskId)) {
         rescanTasks_.removeNode(taskId, nodeId);
         return false;
@@ -276,23 +237,18 @@ bool WorkerLooper::processRescanNode(TaskId taskId, NodeId nodeId, bool& groupFu
         return false;
     }
     bool built = buildSubBatches(nodeId, groupFull);
-    if (groupFull) {
-        return built;
-    }
-    if (!hasRemainingKeysForTask(nodeId, taskId)) {
-        rescanTasks_.removeNode(taskId, nodeId);
-    }
+    if (groupFull) { return built; }
+    if (!hasRemainingKeysForTask(nodeId, taskId)) { rescanTasks_.removeNode(taskId, nodeId); }
     return built;
 }
 
-bool WorkerLooper::processErrorNode(TaskId taskId, NodeId nodeId, bool& groupFull) {
+bool WorkerLooper::processErrorNode(TaskId taskId, NodeId nodeId, bool& groupFull)
+{
     if (!hasRemainingKeysForTask(nodeId, taskId)) {
         errorTasks_.removeNode(taskId, nodeId);
         return false;
     }
-    if (inflightNodes_->allocate(nodeId, true, workerId_) != kOk) {
-        return false;
-    }
+    if (inflightNodes_->allocate(nodeId, true, workerId_) != kOk) { return false; }
     if (!connectionManager_->hasAvailableConnection(nodeId)) {
         InflightNode* node = inflightNodes_->get(nodeId);
         if (node != nullptr && node->wqeNum.load(std::memory_order_acquire) > 0) {
@@ -301,34 +257,25 @@ bool WorkerLooper::processErrorNode(TaskId taskId, NodeId nodeId, bool& groupFul
             rescanTasks_.addNode(taskId, nodeId);
             return false;
         }
-        if (node != nullptr) {
-            inflightNodes_->release(nodeId);
-        }
+        if (node != nullptr) { inflightNodes_->release(nodeId); }
         return false;
     }
     errorTasks_.removeNode(taskId, nodeId);
     bool built = buildSubBatches(nodeId, groupFull);
-    if (groupFull) {
-        return built;
-    }
-    if (hasRemainingKeysForTask(nodeId, taskId)) {
-        rescanTasks_.addNode(taskId, nodeId);
-    }
+    if (groupFull) { return built; }
+    if (hasRemainingKeysForTask(nodeId, taskId)) { rescanTasks_.addNode(taskId, nodeId); }
     return built;
 }
 
-bool WorkerLooper::processTaskNode(NodeId nodeId, TaskId taskId, bool& groupFull) {
+bool WorkerLooper::processTaskNode(NodeId nodeId, TaskId taskId, bool& groupFull)
+{
     // 调 InflightNodes 的 allocate 占用在飞 node 数；rescanTasks 不为空时 tryOnce=true
     bool tryOnce = !rescanTasks_.empty();
     if (inflightNodes_->allocate(nodeId, tryOnce, workerId_) != kOk) {
         // tryOnce 占用失败：优先遍历 rescanTasks 中的 Node，扫描完后再阻塞占用
         processRescanNodes(groupFull);
-        if (groupFull) {
-            return false;
-        }
-        if (inflightNodes_->allocate(nodeId, false, workerId_) != kOk) {
-            return false;
-        }
+        if (groupFull) { return false; }
+        if (inflightNodes_->allocate(nodeId, false, workerId_) != kOk) { return false; }
     }
 
     // 判断当前 ConnectionGroup 中是否有可用 Connection
@@ -339,17 +286,13 @@ bool WorkerLooper::processTaskNode(NodeId nodeId, TaskId taskId, bool& groupFull
             rescanTasks_.addNode(taskId, nodeId);
             return false;
         }
-        if (node != nullptr) {
-            inflightNodes_->release(nodeId);
-        }
+        if (node != nullptr) { inflightNodes_->release(nodeId); }
         errorTasks_.addNode(taskId, nodeId);
         return false;
     }
 
     bool built = buildSubBatches(nodeId, groupFull);
-    if (groupFull) {
-        return built;
-    }
+    if (groupFull) { return built; }
     if (hasRemainingKeysForTask(nodeId, taskId)) {
         // 当前 Node 的 curTask 的 subTask 没有处理完，把 node 放入 rescanTasks
         rescanTasks_.addNode(taskId, nodeId);
@@ -360,27 +303,21 @@ bool WorkerLooper::processTaskNode(NodeId nodeId, TaskId taskId, bool& groupFull
     return built;
 }
 
-bool WorkerLooper::buildSubBatches(NodeId nodeId, bool& groupFull) {
+bool WorkerLooper::buildSubBatches(NodeId nodeId, bool& groupFull)
+{
     bool builtAny = false;
     while (running_.load(std::memory_order_acquire) && !groupFull) {
-        if (!connectionManager_->hasAvailableConnection(nodeId)) {
-            break;
-        }
+        if (!connectionManager_->hasAvailableConnection(nodeId)) { break; }
         // 调 CM 的 selectConnection 选出 inflight 数最多的 Connection
         Connection* connection = connectionManager_->selectConnection(nodeId);
-        if (connection == nullptr) {
-            break;
-        }
+        if (connection == nullptr) { break; }
         int batchIoNum = ioConfig_.batchIoNum;
-        // 调 Connection 的 selectQP(batch.io.num)，记录 ioNum = min(batch.io.num, QPHandler.getAvailableInflight)
+        // 调 Connection 的 selectQP(batch.io.num)，记录 ioNum = min(batch.io.num,
+        // QPHandler.getAvailableInflight)
         QPHandler* qp = connection->selectQP(batchIoNum);
-        if (qp == nullptr) {
-            break;
-        }
+        if (qp == nullptr) { break; }
         int ioNum = std::min(batchIoNum, qp->getAvailableInflight());
-        if (ioNum <= 0) {
-            break;
-        }
+        if (ioNum <= 0) { break; }
 
         // 从 Node 的 subTask 队列里取 ioNum 个 keys（不足合批 / 过多拆批）
         std::vector<SubTaskPart> parts;
@@ -388,23 +325,17 @@ bool WorkerLooper::buildSubBatches(NodeId nodeId, bool& groupFull) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             auto it = subTaskQueues_.find(nodeId);
-            if (it == subTaskQueues_.end()) {
-                break;
-            }
+            if (it == subTaskQueues_.end()) { break; }
             realIONum = it->second.take(ioNum, parts);
         }
-        if (realIONum <= 0) {
-            break;
-        }
+        if (realIONum <= 0) { break; }
 
         // 调 QPHandler 的 consumeInflightIO(realIONum) 扣减 inflight 数
         int consumeStatus = qp->consumeInflightIO(realIONum);
         if (consumeStatus < 0) {
             std::lock_guard<std::mutex> lock(mutex_);
             auto it = subTaskQueues_.find(nodeId);
-            if (it != subTaskQueues_.end()) {
-                it->second.putBack(parts);
-            }
+            if (it != subTaskQueues_.end()) { it->second.putBack(parts); }
             break;
         }
         bool signaled = (consumeStatus == kSignaled);
@@ -413,9 +344,7 @@ bool WorkerLooper::buildSubBatches(NodeId nodeId, bool& groupFull) {
             qp->releaseInflightIO(realIONum);
             std::lock_guard<std::mutex> lock(mutex_);
             auto it = subTaskQueues_.find(nodeId);
-            if (it != subTaskQueues_.end()) {
-                it->second.putBack(parts);
-            }
+            if (it != subTaskQueues_.end()) { it->second.putBack(parts); }
         };
 
         // 申请 SGEGroup（如果 curSGEGroup 为空，调 BufferManager 的 allocateSGEGroup）
@@ -435,9 +364,7 @@ bool WorkerLooper::buildSubBatches(NodeId nodeId, bool& groupFull) {
         if (allocStatus == kFailed || buffers.empty()) {
             rollback();
             // 可用 inflightWQE 不足：当前 SGEGroup 已有内容时先 seal 下发以回收 WQE
-            if (curSGEGroup_.curAllocSlot > 0) {
-                groupFull = true;
-            }
+            if (curSGEGroup_.curAllocSlot > 0) { groupFull = true; }
             break;
         }
         SGEBuffer sge = buffers[0];
@@ -472,9 +399,7 @@ bool WorkerLooper::buildSubBatches(NodeId nodeId, bool& groupFull) {
         uint32_t payloadSize = 0;
         for (const auto& part : parts) {
             const TaskPtr& task = part.subTask ? part.subTask->task() : nullptr;
-            if (!task) {
-                continue;
-            }
+            if (!task) { continue; }
             const std::vector<CacheKey>& keys = task->keys();
             for (int i = part.keyBegin; i < part.keyBegin + part.keyCount; ++i) {
                 int keyIndex = part.subTask->originalIndexAt(i);
@@ -506,9 +431,7 @@ bool WorkerLooper::buildSubBatches(NodeId nodeId, bool& groupFull) {
         // 注册 subBatch，并挂到 subTask 的 subBatchContextList 中
         transport_->registerSubBatch(batch);
         for (const auto& part : parts) {
-            if (part.subTask) {
-                part.subTask->addSubBatch(batch);
-            }
+            if (part.subTask) { part.subTask->addSubBatch(batch); }
         }
         // 记录 node 在飞 WQE 数
         inflightNodes_->addNodeWQE(nodeId, 1);
@@ -523,25 +446,21 @@ bool WorkerLooper::buildSubBatches(NodeId nodeId, bool& groupFull) {
     return builtAny;
 }
 
-bool WorkerLooper::ensureSGEGroup() {
-    if (hasSGEGroup_) {
-        return true;
-    }
-    if (bufferManager_->allocateSGEGroup(workerId_, curSGEGroup_) != kOk) {
-        return false;
-    }
+bool WorkerLooper::ensureSGEGroup()
+{
+    if (hasSGEGroup_) { return true; }
+    if (bufferManager_->allocateSGEGroup(workerId_, curSGEGroup_) != kOk) { return false; }
     hasSGEGroup_ = true;
     return true;
 }
 
-void WorkerLooper::releaseIdleNodes() {
+void WorkerLooper::releaseIdleNodes()
+{
     std::vector<NodeId> candidates;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         for (const auto& entry : subTaskQueues_) {
-            if (entry.second.empty()) {
-                candidates.push_back(entry.first);
-            }
+            if (entry.second.empty()) { candidates.push_back(entry.first); }
         }
     }
     for (NodeId nodeId : candidates) {
@@ -553,16 +472,16 @@ void WorkerLooper::releaseIdleNodes() {
     }
 }
 
-void WorkerLooper::flushGroup() {
-    if (!hasSGEGroup_) {
-        return;
-    }
+void WorkerLooper::flushGroup()
+{
+    if (!hasSGEGroup_) { return; }
     if (curSGEGroup_.curAllocSlot > 0) {
         // 封存 SGEGroup 并下发给 Provider
         LOG_DEBUG("WorkerLooper %d seal+send SGEGroup id=%d slots=%d", workerId_, curSGEGroup_.id,
                   curSGEGroup_.curAllocSlot);
         bufferManager_->sealSGEGroup(curSGEGroup_.id);
-        provider_->asyncSend(curSGEGroup_, bufferManager_->mirrorAddr(), bufferManager_->shareAddr());
+        provider_->asyncSend(curSGEGroup_, bufferManager_->mirrorAddr(),
+                             bufferManager_->shareAddr());
     } else {
         // 空 SGEGroup 未使用：释放资源，等待下次复用
         bufferManager_->releaseSGEGroup(curSGEGroup_.id);
@@ -572,14 +491,15 @@ void WorkerLooper::flushGroup() {
     curSGEGroup_ = SGEGroup();
 }
 
-void WorkerLooper::flushGroupIfNeeded() {
-    if (hasSGEGroup_) {
-        flushGroup();
-    }
+void WorkerLooper::flushGroupIfNeeded()
+{
+    if (hasSGEGroup_) { flushGroup(); }
 }
 
-void WorkerLooper::checkErrorTaskTimeout() {
-    std::vector<TaskId> timeoutTasks = errorTasks_.getTimeoutTasks(nowMs(), ioConfig_.sendTimeoutMs);
+void WorkerLooper::checkErrorTaskTimeout()
+{
+    std::vector<TaskId> timeoutTasks =
+        errorTasks_.getTimeoutTasks(nowMs(), ioConfig_.sendTimeoutMs);
     for (TaskId taskId : timeoutTasks) {
         LOG_WARN("WorkerLooper %d: task %llu exceeded io.send.timeout.ms, abort task", workerId_,
                  static_cast<unsigned long long>(taskId));
@@ -587,11 +507,10 @@ void WorkerLooper::checkErrorTaskTimeout() {
     }
 }
 
-TaskPtr WorkerLooper::pickCurTask() {
+TaskPtr WorkerLooper::pickCurTask()
+{
     std::lock_guard<std::mutex> lock(mutex_);
-    if (sendTasks_.empty()) {
-        return nullptr;
-    }
+    if (sendTasks_.empty()) { return nullptr; }
     if (!curTask_) {
         curTask_ = sendTasks_.front();
         refreshNodeListLocked();
@@ -601,28 +520,27 @@ TaskPtr WorkerLooper::pickCurTask() {
     return curTask_;
 }
 
-void WorkerLooper::refreshNodeListLocked() {
+void WorkerLooper::refreshNodeListLocked()
+{
     curNodeList_.clear();
     for (const auto& entry : subTaskQueues_) {
-        if (!entry.second.empty()) {
-            curNodeList_.push_back(entry.first);
-        }
+        if (!entry.second.empty()) { curNodeList_.push_back(entry.first); }
     }
     std::shuffle(curNodeList_.begin(), curNodeList_.end(), rng_);
 }
 
-bool WorkerLooper::hasRemainingKeysForTask(NodeId nodeId, TaskId taskId) {
+bool WorkerLooper::hasRemainingKeysForTask(NodeId nodeId, TaskId taskId)
+{
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = subTaskQueues_.find(nodeId);
-    if (it == subTaskQueues_.end()) {
-        return false;
-    }
+    if (it == subTaskQueues_.end()) { return false; }
     return it->second.hasRemainingKeysForTask(taskId);
 }
 
-bool WorkerLooper::isNodeBlockedByOtherTask(NodeId nodeId, TaskId taskId) const {
+bool WorkerLooper::isNodeBlockedByOtherTask(NodeId nodeId, TaskId taskId) const
+{
     return rescanTasks_.hasNodeForOtherTask(nodeId, taskId) ||
            errorTasks_.hasNodeForOtherTask(nodeId, taskId);
 }
 
-} // namespace kvclient
+}  // namespace kvclient

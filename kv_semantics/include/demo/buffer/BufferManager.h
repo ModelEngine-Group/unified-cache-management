@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <mutex>
 #include <vector>
-
 #include "demo/buffer/BufferStructures.h"
 #include "demo/common/Config.h"
 #include "demo/common/Types.h"
@@ -88,4 +87,4 @@ private:
     std::atomic<int> availableInflightWQE_{0};
 };
 
-} // namespace kvclient
+}  // namespace kvclient

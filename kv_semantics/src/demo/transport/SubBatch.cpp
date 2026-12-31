@@ -2,18 +2,15 @@
 
 namespace kvclient {
 
-void SubBatch::complete(uint32_t responseStatus) {
+void SubBatch::complete(uint32_t responseStatus)
+{
     bool expected = false;
-    if (!completed.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        return;
-    }
+    if (!completed.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) { return; }
     status.store(responseStatus, std::memory_order_release);
 
     EntryStatus entryResult = (responseStatus == 0) ? EntryStatus::Success : EntryStatus::Failed;
     for (const auto& part : parts) {
-        if (!part.subTask) {
-            continue;
-        }
+        if (!part.subTask) { continue; }
         const TaskPtr& task = part.subTask->task();
         if (task) {
             std::vector<EntryStatus>& statuses = task->entryStatus();
@@ -28,4 +25,4 @@ void SubBatch::complete(uint32_t responseStatus) {
     }
 }
 
-} // namespace kvclient
+}  // namespace kvclient

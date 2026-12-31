@@ -3,7 +3,6 @@
 #include <atomic>
 #include <memory>
 #include <vector>
-
 #include "demo/common/Config.h"
 #include "demo/common/Types.h"
 #include "demo/connection/QPHandler.h"
@@ -58,4 +57,4 @@ private:
     std::vector<std::unique_ptr<QPHandler>> qpHandlers_;
 };
 
-} // namespace kvclient
+}  // namespace kvclient

@@ -1,43 +1,39 @@
 #include "demo/task/SubTaskQueue.h"
-
 #include <algorithm>
 
 namespace kvclient {
 
-void SubTaskQueue::addSubTask(const SubTaskPtr& subTask) {
-    if (!subTask) {
-        return;
-    }
+void SubTaskQueue::addSubTask(const SubTaskPtr& subTask)
+{
+    if (!subTask) { return; }
     subTasks_.push_back(subTask);
 }
 
-TaskId SubTaskQueue::frontTaskId() const {
-    if (subTasks_.empty()) {
-        return kInvalidTaskId;
-    }
+TaskId SubTaskQueue::frontTaskId() const
+{
+    if (subTasks_.empty()) { return kInvalidTaskId; }
     return subTasks_.front()->taskId();
 }
 
-bool SubTaskQueue::hasRemainingKeysForTask(TaskId taskId) const {
+bool SubTaskQueue::hasRemainingKeysForTask(TaskId taskId) const
+{
     for (const auto& subTask : subTasks_) {
-        if (subTask->taskId() == taskId && subTask->hasRemainingKeys()) {
-            return true;
-        }
+        if (subTask->taskId() == taskId && subTask->hasRemainingKeys()) { return true; }
     }
     return false;
 }
 
-int SubTaskQueue::remainingKeysForTask(TaskId taskId) const {
+int SubTaskQueue::remainingKeysForTask(TaskId taskId) const
+{
     int total = 0;
     for (const auto& subTask : subTasks_) {
-        if (subTask->taskId() == taskId) {
-            total += subTask->remainingKeys();
-        }
+        if (subTask->taskId() == taskId) { total += subTask->remainingKeys(); }
     }
     return total;
 }
 
-int SubTaskQueue::take(int maxKeys, std::vector<SubTaskPart>& parts) {
+int SubTaskQueue::take(int maxKeys, std::vector<SubTaskPart>& parts)
+{
     parts.clear();
     int total = 0;
     while (total < maxKeys && !subTasks_.empty()) {
@@ -56,31 +52,28 @@ int SubTaskQueue::take(int maxKeys, std::vector<SubTaskPart>& parts) {
         }
         parts.push_back(SubTaskPart{subTask, keyBegin, taken});
         total += taken;
-        if (!subTask->hasRemainingKeys()) {
-            subTasks_.pop_front();
-        }
+        if (!subTask->hasRemainingKeys()) { subTasks_.pop_front(); }
     }
     return total;
 }
 
-void SubTaskQueue::putBack(const std::vector<SubTaskPart>& parts) {
+void SubTaskQueue::putBack(const std::vector<SubTaskPart>& parts)
+{
     for (auto it = parts.rbegin(); it != parts.rend(); ++it) {
         const SubTaskPtr& subTask = it->subTask;
-        if (!subTask) {
-            continue;
-        }
+        if (!subTask) { continue; }
         bool wasFullyConsumed = (it->keyBegin + it->keyCount >= subTask->totalKeys());
         subTask->restoreKeys(it->keyBegin);
-        if (wasFullyConsumed) {
-            subTasks_.push_front(subTask);
-        }
+        if (wasFullyConsumed) { subTasks_.push_front(subTask); }
     }
 }
 
-void SubTaskQueue::purgeTask(TaskId taskId) {
-    subTasks_.erase(std::remove_if(subTasks_.begin(), subTasks_.end(),
-                                   [taskId](const SubTaskPtr& subTask) { return subTask->taskId() == taskId; }),
-                    subTasks_.end());
+void SubTaskQueue::purgeTask(TaskId taskId)
+{
+    subTasks_.erase(
+        std::remove_if(subTasks_.begin(), subTasks_.end(),
+                       [taskId](const SubTaskPtr& subTask) { return subTask->taskId() == taskId; }),
+        subTasks_.end());
 }
 
-} // namespace kvclient
+}  // namespace kvclient

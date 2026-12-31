@@ -5,7 +5,6 @@
 #include <memory>
 #include <mutex>
 #include <vector>
-
 #include "demo/common/Semaphore.h"
 #include "demo/common/Types.h"
 
@@ -50,10 +49,11 @@ private:
         std::vector<std::unique_ptr<InflightNode>> nodes;
     };
 
-    bool isFull(int current) const {
-        return maxInflightNode_ >= 0 && current >= maxInflightNode_;
+    bool isFull(int current) const { return maxInflightNode_ >= 0 && current >= maxInflightNode_; }
+    int slotOf(NodeId nodeId) const
+    {
+        return static_cast<int>(nodeId % static_cast<NodeId>(workerNum_));
     }
-    int slotOf(NodeId nodeId) const { return static_cast<int>(nodeId % static_cast<NodeId>(workerNum_)); }
     void removeWaiter(int workerId);
     void wakeOne();
 
@@ -68,4 +68,4 @@ private:
     std::atomic<bool> running_{true};
 };
 
-} // namespace kvclient
+}  // namespace kvclient

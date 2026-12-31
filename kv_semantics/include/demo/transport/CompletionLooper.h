@@ -26,4 +26,4 @@ private:
     std::thread thread_;
 };
 
-} // namespace kvclient
+}  // namespace kvclient

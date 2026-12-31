@@ -3,7 +3,6 @@
 #include <mutex>
 #include <utility>
 #include <vector>
-
 #include "demo/common/Types.h"
 
 namespace kvclient {
@@ -34,4 +33,4 @@ private:
     std::vector<RescanTask> tasks_;
 };
 
-} // namespace kvclient
+}  // namespace kvclient

@@ -1,7 +1,5 @@
 #include "demo/transport/Transport.h"
-
 #include <algorithm>
-
 #include "demo/common/Logger.h"
 #include "demo/connection/ConnectionManager.h"
 #include "demo/transport/CompletionLooper.h"
@@ -13,12 +11,11 @@ namespace kvclient {
 
 Transport::Transport() = default;
 
-Transport::~Transport() {
-    stop();
-}
+Transport::~Transport() { stop(); }
 
 Status Transport::init(const TransportConfig& config, ConnectionManager* connectionManager,
-                       TransportProvider* provider) {
+                       TransportProvider* provider)
+{
     if (connectionManager == nullptr || provider == nullptr) {
         LOG_ERROR("Transport init invalid args");
         return kFailed;
@@ -49,17 +46,19 @@ Status Transport::init(const TransportConfig& config, ConnectionManager* connect
     // 3. 初始化 InflightNodes
     inflightNodes_ = std::make_unique<InflightNodes>(workerNum_, config_.io.maxInflightNode);
 
-    // 4. 初始化 WorkerLooper 线程池（workerLooper 线程数 = send.core.num * prepare.cores.per.send.core）
+    // 4. 初始化 WorkerLooper 线程池（workerLooper 线程数 = send.core.num *
+    // prepare.cores.per.send.core）
     workers_.clear();
     workers_.reserve(workerNum_);
     for (int workerId = 0; workerId < workerNum_; ++workerId) {
-        workers_.push_back(std::make_unique<WorkerLooper>(workerId, this, &bufferManager_, connectionManager_,
-                                                          provider_, config_.io, inflightNodes_.get()));
+        workers_.push_back(std::make_unique<WorkerLooper>(workerId, this, &bufferManager_,
+                                                          connectionManager_, provider_, config_.io,
+                                                          inflightNodes_.get()));
     }
 
     // 5. 初始化 WriteRspLooper、CompletionLooper
-    writeRspLooper_ = std::make_unique<WriteRspLooper>(this, &bufferManager_, connectionManager_, provider_,
-                                                       config_.io);
+    writeRspLooper_ = std::make_unique<WriteRspLooper>(this, &bufferManager_, connectionManager_,
+                                                       provider_, config_.io);
     completionLooper_ = std::make_unique<CompletionLooper>(this);
 
     LOG_INFO("Transport init done: workerNum=%d batchIoNum=%d maxInflightNode=%d", workerNum_,
@@ -67,40 +66,27 @@ Status Transport::init(const TransportConfig& config, ConnectionManager* connect
     return kOk;
 }
 
-void Transport::start() {
-    if (started_.exchange(true)) {
-        return;
-    }
+void Transport::start()
+{
+    if (started_.exchange(true)) { return; }
     completionLooper_->start();
     writeRspLooper_->start();
-    for (auto& worker : workers_) {
-        worker->start();
-    }
+    for (auto& worker : workers_) { worker->start(); }
 }
 
-void Transport::stop() {
-    if (!started_.exchange(false)) {
-        return;
-    }
+void Transport::stop()
+{
+    if (!started_.exchange(false)) { return; }
     // 先唤醒可能阻塞在 InflightNodes 等待队列上的 worker，再停止各 Looper
-    if (inflightNodes_) {
-        inflightNodes_->shutdown();
-    }
-    for (auto& worker : workers_) {
-        worker->stop();
-    }
-    if (writeRspLooper_) {
-        writeRspLooper_->stop();
-    }
-    if (completionLooper_) {
-        completionLooper_->stop();
-    }
+    if (inflightNodes_) { inflightNodes_->shutdown(); }
+    for (auto& worker : workers_) { worker->stop(); }
+    if (writeRspLooper_) { writeRspLooper_->stop(); }
+    if (completionLooper_) { completionLooper_->stop(); }
 }
 
-Status Transport::addSubTasks(const TaskPtr& task, const std::vector<SubTaskPtr>& subTasks) {
-    if (!task) {
-        return kFailed;
-    }
+Status Transport::addSubTasks(const TaskPtr& task, const std::vector<SubTaskPtr>& subTasks)
+{
+    if (!task) { return kFailed; }
     task->subTasks = subTasks;
     task->pendingSubTasks.store(static_cast<int>(subTasks.size()), std::memory_order_release);
     {
@@ -114,24 +100,22 @@ Status Transport::addSubTasks(const TaskPtr& task, const std::vector<SubTaskPtr>
     // 将 Task 的所有 subTasks 加入 subTaskQueueList：
     // NodeId 按 workerLooper 数量取模，决定插入到 List 的哪个槽位
     for (const auto& subTask : subTasks) {
-        if (!subTask) {
-            continue;
-        }
+        if (!subTask) { continue; }
         int workerId = static_cast<int>(subTask->nodeId() % static_cast<NodeId>(workerNum_));
         workers_[workerId]->addSubTask(subTask->nodeId(), task, subTask);
     }
     return kOk;
 }
 
-void Transport::registerSubBatch(const SubBatchPtr& batch) {
-    if (!batch) {
-        return;
-    }
+void Transport::registerSubBatch(const SubBatchPtr& batch)
+{
+    if (!batch) { return; }
     std::lock_guard<std::mutex> lock(batchMutex_);
     subBatches_[batch->id] = batch;
 }
 
-void Transport::onSubBatchResponse(uint64_t subBatchId, uint32_t status) {
+void Transport::onSubBatchResponse(uint64_t subBatchId, uint32_t status)
+{
     SubBatchPtr batch;
     {
         std::lock_guard<std::mutex> lock(batchMutex_);
@@ -141,29 +125,21 @@ void Transport::onSubBatchResponse(uint64_t subBatchId, uint32_t status) {
             subBatches_.erase(it);
         }
     }
-    if (batch) {
-        batch->complete(status);
-    }
+    if (batch) { batch->complete(status); }
 }
 
-void Transport::reduceInflightNodeWQE(ConnectionId connectionId) {
-    if (connectionManager_ == nullptr || inflightNodes_ == nullptr) {
-        return;
-    }
+void Transport::reduceInflightNodeWQE(ConnectionId connectionId)
+{
+    if (connectionManager_ == nullptr || inflightNodes_ == nullptr) { return; }
     NodeId nodeId = connectionManager_->getNodeId(connectionId);
-    if (nodeId == kInvalidNodeId) {
-        return;
-    }
+    if (nodeId == kInvalidNodeId) { return; }
     inflightNodes_->reduceNodeWQE(nodeId, 1);
 }
 
-void Transport::completeSubTask(const TaskPtr& task, const SubTaskPtr& subTask) {
-    if (!task || !subTask) {
-        return;
-    }
-    if (!subTask->markCompleted()) {
-        return;
-    }
+void Transport::completeSubTask(const TaskPtr& task, const SubTaskPtr& subTask)
+{
+    if (!task || !subTask) { return; }
+    if (!subTask->markCompleted()) { return; }
     // 释放 subTask 所有资源
     subTask->releaseResources();
     // task 的在处理 subTask 计数 -1
@@ -174,13 +150,13 @@ void Transport::completeSubTask(const TaskPtr& task, const SubTaskPtr& subTask) 
     }
 }
 
-void Transport::finalizeTask(const TaskPtr& task) {
-    if (!task) {
-        return;
-    }
+void Transport::finalizeTask(const TaskPtr& task)
+{
+    if (!task) { return; }
     {
         std::lock_guard<std::mutex> lock(taskMutex_);
-        activeTasks_.erase(std::remove(activeTasks_.begin(), activeTasks_.end(), task), activeTasks_.end());
+        activeTasks_.erase(std::remove(activeTasks_.begin(), activeTasks_.end(), task),
+                           activeTasks_.end());
     }
     TaskResult result;
     result.taskId = task->id();
@@ -196,12 +172,14 @@ void Transport::finalizeTask(const TaskPtr& task) {
     task->invokeCallback(result);
 }
 
-std::vector<TaskPtr> Transport::getActiveTasks() {
+std::vector<TaskPtr> Transport::getActiveTasks()
+{
     std::lock_guard<std::mutex> lock(taskMutex_);
     return activeTasks_;
 }
 
-void Transport::abortTask(TaskId taskId) {
+void Transport::abortTask(TaskId taskId)
+{
     TaskPtr task;
     {
         std::lock_guard<std::mutex> lock(taskMutex_);
@@ -212,32 +190,20 @@ void Transport::abortTask(TaskId taskId) {
             }
         }
     }
-    if (!task) {
-        return;
-    }
-    if (task->aborted.exchange(true, std::memory_order_acq_rel)) {
-        return;
-    }
+    if (!task) { return; }
+    if (task->aborted.exchange(true, std::memory_order_acq_rel)) { return; }
     // 未完成的 key 标记为超时
     for (EntryStatus& status : task->entryStatus()) {
-        if (status == EntryStatus::Init) {
-            status = EntryStatus::Timeout;
-        }
+        if (status == EntryStatus::Init) { status = EntryStatus::Timeout; }
     }
     // 清理各 worker 上的待发送数据
-    for (auto& worker : workers_) {
-        worker->purgeTask(taskId);
-    }
+    for (auto& worker : workers_) { worker->purgeTask(taskId); }
     // 中止剩余 key；没有在飞 batch 的 subTask 直接完成
     for (const auto& subTask : task->subTasks) {
-        if (!subTask || subTask->completed()) {
-            continue;
-        }
+        if (!subTask || subTask->completed()) { continue; }
         subTask->abortRemainingKeys();
-        if (subTask->pendingBatchCount() == 0) {
-            completeSubTask(task, subTask);
-        }
+        if (subTask->pendingBatchCount() == 0) { completeSubTask(task, subTask); }
     }
 }
 
-} // namespace kvclient
+}  // namespace kvclient

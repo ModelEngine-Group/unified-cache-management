@@ -4,7 +4,6 @@
 #include <mutex>
 #include <utility>
 #include <vector>
-
 #include "demo/common/Types.h"
 
 namespace kvclient {
@@ -39,4 +38,4 @@ private:
     std::vector<ErrorTask> tasks_;
 };
 
-} // namespace kvclient
+}  // namespace kvclient

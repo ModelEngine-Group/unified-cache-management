@@ -1,9 +1,7 @@
 #include "demo/provider/CPURoCEProvider.h"
-
 #include <algorithm>
 #include <chrono>
 #include <map>
-
 #include "demo/common/AtomicUtil.h"
 #include "demo/common/Logger.h"
 
@@ -11,18 +9,18 @@ namespace kvclient {
 
 CPURoCEProvider::CPURoCEProvider() = default;
 
-CPURoCEProvider::~CPURoCEProvider() {
+CPURoCEProvider::~CPURoCEProvider()
+{
     shutdown();
     std::lock_guard<std::mutex> lock(allocMutex_);
-    for (void* ptr : allocations_) {
-        delete[] static_cast<uint8_t*>(ptr);
-    }
+    for (void* ptr : allocations_) { delete[] static_cast<uint8_t*>(ptr); }
     allocations_.clear();
 }
 
-Status CPURoCEProvider::init(const TransportConfig& config) {
+Status CPURoCEProvider::init(const TransportConfig& config)
+{
     if (running_.exchange(true)) {
-        return kOk; // 已初始化
+        return kOk;  // 已初始化
     }
     config_ = config;
     int sendCoreNum = std::max(1, config.io.sendCoreNum);
@@ -43,36 +41,30 @@ Status CPURoCEProvider::init(const TransportConfig& config) {
     }
     // 模拟设备线程
     deviceThread_ = std::thread(&CPURoCEProvider::deviceLoop, this);
-    LOG_INFO("CPURoCEProvider init done: senderThreads=%d cqeThreads=%d", sendCoreNum, cqeThreadNum_);
+    LOG_INFO("CPURoCEProvider init done: senderThreads=%d cqeThreads=%d", sendCoreNum,
+             cqeThreadNum_);
     return kOk;
 }
 
-void CPURoCEProvider::shutdown() {
-    if (!running_.exchange(false)) {
-        return;
-    }
-    for (auto& queue : senderQueues_) {
-        queue->cv.notify_all();
-    }
+void CPURoCEProvider::shutdown()
+{
+    if (!running_.exchange(false)) { return; }
+    for (auto& queue : senderQueues_) { queue->cv.notify_all(); }
     for (auto& thread : senderThreads_) {
-        if (thread.joinable()) {
-            thread.join();
-        }
+        if (thread.joinable()) { thread.join(); }
     }
     senderThreads_.clear();
     for (auto& thread : cqeThreads_) {
-        if (thread.joinable()) {
-            thread.join();
-        }
+        if (thread.joinable()) { thread.join(); }
     }
     cqeThreads_.clear();
-    if (deviceThread_.joinable()) {
-        deviceThread_.join();
-    }
+    if (deviceThread_.joinable()) { deviceThread_.join(); }
 }
 
-Status CPURoCEProvider::createConnection(ConnectionId connectionId, const IPConfig& src, const IPConfig& dst,
-                                         NodeType nodeType, int qpNum, int adminQpNum) {
+Status CPURoCEProvider::createConnection(ConnectionId connectionId, const IPConfig& src,
+                                         const IPConfig& dst, NodeType nodeType, int qpNum,
+                                         int adminQpNum)
+{
     (void)src;
     (void)dst;
     (void)nodeType;
@@ -91,13 +83,15 @@ Status CPURoCEProvider::createConnection(ConnectionId connectionId, const IPConf
     return kOk;
 }
 
-Status CPURoCEProvider::deleteConnection(ConnectionId connectionId) {
+Status CPURoCEProvider::deleteConnection(ConnectionId connectionId)
+{
     std::lock_guard<std::mutex> lock(connsMutex_);
     conns_.erase(connectionId);
     return kOk;
 }
 
-Status CPURoCEProvider::mallocMem(size_t size, MemAddr& addr, MemType type) {
+Status CPURoCEProvider::mallocMem(size_t size, MemAddr& addr, MemType type)
+{
     (void)type;
     // CPU-RoCE：Mirror 与 Share 均分配普通 DRAM，deviceAddr = hostAddr
     auto* buffer = new uint8_t[size]();
@@ -110,17 +104,15 @@ Status CPURoCEProvider::mallocMem(size_t size, MemAddr& addr, MemType type) {
     return kOk;
 }
 
-void CPURoCEProvider::asyncSend(const SGEGroup& group, const MemAddr& mirrorAddr, const MemAddr& shareAddr) {
+void CPURoCEProvider::asyncSend(const SGEGroup& group, const MemAddr& mirrorAddr,
+                                const MemAddr& shareAddr)
+{
     int workerNum = config_.io.workerNum();
-    if (workerNum <= 0) {
-        return;
-    }
+    if (workerNum <= 0) { return; }
     int workerId = group.id % workerNum;
     int ratio = std::max(1, config_.io.prepareCoresPerSendCore);
     int senderId = workerId / ratio;
-    if (senderId < 0 || senderId >= static_cast<int>(senderQueues_.size())) {
-        return;
-    }
+    if (senderId < 0 || senderId >= static_cast<int>(senderQueues_.size())) { return; }
     SenderQueue& queue = *senderQueues_[senderId];
     {
         std::lock_guard<std::mutex> lock(queue.mutex);
@@ -134,44 +126,42 @@ void CPURoCEProvider::asyncSend(const SGEGroup& group, const MemAddr& mirrorAddr
     queue.cv.notify_one();
 }
 
-void CPURoCEProvider::modifyQPError(ConnectionId connectionId, QPId qpId) {
+void CPURoCEProvider::modifyQPError(ConnectionId connectionId, QPId qpId)
+{
     setQPError(connectionId, qpId, true);
 }
 
-void CPURoCEProvider::setQPError(ConnectionId connectionId, QPId qpId, bool error) {
+void CPURoCEProvider::setQPError(ConnectionId connectionId, QPId qpId, bool error)
+{
     SimQP* qp = findQP(connectionId, qpId);
-    if (qp == nullptr) {
-        return;
-    }
+    if (qp == nullptr) { return; }
     std::lock_guard<std::mutex> lock(qp->mutex);
     qp->error = error;
 }
 
-CPURoCEProvider::SimQP* CPURoCEProvider::findQP(ConnectionId connectionId, QPId qpId) {
+CPURoCEProvider::SimQP* CPURoCEProvider::findQP(ConnectionId connectionId, QPId qpId)
+{
     std::lock_guard<std::mutex> lock(connsMutex_);
     auto it = conns_.find(connectionId);
-    if (it == conns_.end()) {
-        return nullptr;
-    }
+    if (it == conns_.end()) { return nullptr; }
     for (auto& qp : it->second->qps) {
-        if (qp->id == qpId) {
-            return qp.get();
-        }
+        if (qp->id == qpId) { return qp.get(); }
     }
     return nullptr;
 }
 
-std::vector<std::shared_ptr<CPURoCEProvider::ProviderConnection>> CPURoCEProvider::snapshotConnections() {
+std::vector<std::shared_ptr<CPURoCEProvider::ProviderConnection>>
+CPURoCEProvider::snapshotConnections()
+{
     std::vector<std::shared_ptr<ProviderConnection>> result;
     std::lock_guard<std::mutex> lock(connsMutex_);
     result.reserve(conns_.size());
-    for (const auto& entry : conns_) {
-        result.push_back(entry.second);
-    }
+    for (const auto& entry : conns_) { result.push_back(entry.second); }
     return result;
 }
 
-void CPURoCEProvider::senderLoop(int senderId) {
+void CPURoCEProvider::senderLoop(int senderId)
+{
     SenderQueue& queue = *senderQueues_[senderId];
     while (running_.load(std::memory_order_acquire)) {
         SendTask task;
@@ -180,12 +170,8 @@ void CPURoCEProvider::senderLoop(int senderId) {
             queue.cv.wait_for(lock, std::chrono::milliseconds(1), [this, &queue] {
                 return !running_.load(std::memory_order_acquire) || !queue.tasks.empty();
             });
-            if (!running_.load(std::memory_order_acquire)) {
-                break;
-            }
-            if (queue.tasks.empty()) {
-                continue;
-            }
+            if (!running_.load(std::memory_order_acquire)) { break; }
+            if (queue.tasks.empty()) { continue; }
             task = queue.tasks.front();
             queue.tasks.pop_front();
         }
@@ -193,10 +179,9 @@ void CPURoCEProvider::senderLoop(int senderId) {
     }
 }
 
-void CPURoCEProvider::processSendTask(const SendTask& task) {
-    if (task.shareAddr.hostAddr == nullptr || task.mirrorAddr.hostAddr == nullptr) {
-        return;
-    }
+void CPURoCEProvider::processSendTask(const SendTask& task)
+{
+    if (task.shareAddr.hostAddr == nullptr || task.mirrorAddr.hostAddr == nullptr) { return; }
     // 读取 shareAddr 中的 SendRingBuffer
     RingBufferShared* ring = reinterpret_cast<RingBufferShared*>(
         static_cast<uint8_t*>(task.shareAddr.hostAddr) +
@@ -206,7 +191,7 @@ void CPURoCEProvider::processSendTask(const SendTask& task) {
         uint32_t headSeq = atomicLoadRelaxed(&ring->headSeq);
         uint32_t tailSeq = atomicLoadAcquire(&ring->tailSeq);
         if (headSeq >= tailSeq) {
-            break; // tail 尚未更新，当前无新的封存 SGEGroup
+            break;  // tail 尚未更新，当前无新的封存 SGEGroup
         }
         uint32_t pos = headSeq % ring->groupCount;
         int sgGroupId = static_cast<int>(ring->firstSGEGroupId + pos * ring->workerNum);
@@ -217,7 +202,9 @@ void CPURoCEProvider::processSendTask(const SendTask& task) {
     }
 }
 
-void CPURoCEProvider::processSGEGroup(int sgGroupId, const MemAddr& mirrorAddr, const MemAddr& shareAddr) {
+void CPURoCEProvider::processSGEGroup(int sgGroupId, const MemAddr& mirrorAddr,
+                                      const MemAddr& shareAddr)
+{
     (void)shareAddr;
     SGEGroupRaw* base = reinterpret_cast<SGEGroupRaw*>(mirrorAddr.hostAddr);
     SGEGroupRaw* raw = &base[sgGroupId];
@@ -230,9 +217,7 @@ void CPURoCEProvider::processSGEGroup(int sgGroupId, const MemAddr& mirrorAddr, 
     std::map<uint64_t, std::vector<SQE>> grouped;
     for (uint32_t i = 0; i < slotNum; ++i) {
         SGEHeader& meta = raw->sges[i].meta;
-        if (meta.valid == 0) {
-            continue;
-        }
+        if (meta.valid == 0) { continue; }
         SQE sqe;
         sqe.subBatchId = meta.subBatchId;
         sqe.writeRspAddr = meta.writeRspAddr;
@@ -255,9 +240,7 @@ void CPURoCEProvider::processSGEGroup(int sgGroupId, const MemAddr& mirrorAddr, 
         SimQP* qp = findQP(connectionId, qpId);
         if (qp == nullptr) {
             // SGE 入 SQ 失败：构造错误 Response 写入 SGE 对应的 WriteRsp 地址
-            for (const SQE& sqe : sqes) {
-                writeResponse(sqe, kWC_GENERIC_ERR);
-            }
+            for (const SQE& sqe : sqes) { writeResponse(sqe, kWC_GENERIC_ERR); }
             continue;
         }
         {
@@ -275,10 +258,9 @@ void CPURoCEProvider::processSGEGroup(int sgGroupId, const MemAddr& mirrorAddr, 
     }
 }
 
-void CPURoCEProvider::writeResponse(const SQE& sqe, uint32_t status) {
-    if (sqe.writeRspAddr == 0) {
-        return;
-    }
+void CPURoCEProvider::writeResponse(const SQE& sqe, uint32_t status)
+{
+    if (sqe.writeRspAddr == 0) { return; }
     auto* rsp = reinterpret_cast<WriteRspRaw*>(static_cast<uintptr_t>(sqe.writeRspAddr));
     rsp->meta.status = status;
     rsp->meta.payloadSize = 0;
@@ -287,7 +269,8 @@ void CPURoCEProvider::writeResponse(const SQE& sqe, uint32_t status) {
     responseCount_.fetch_add(1, std::memory_order_acq_rel);
 }
 
-void CPURoCEProvider::cqeLoop(int cqeId) {
+void CPURoCEProvider::cqeLoop(int cqeId)
+{
     while (running_.load(std::memory_order_acquire)) {
         auto conns = snapshotConnections();
         bool didWork = false;
@@ -312,13 +295,12 @@ void CPURoCEProvider::cqeLoop(int cqeId) {
                 }
             }
         }
-        if (!didWork) {
-            std::this_thread::sleep_for(std::chrono::microseconds(50));
-        }
+        if (!didWork) { std::this_thread::sleep_for(std::chrono::microseconds(50)); }
     }
 }
 
-void CPURoCEProvider::deviceLoop() {
+void CPURoCEProvider::deviceLoop()
+{
     while (running_.load(std::memory_order_acquire)) {
         auto conns = snapshotConnections();
         bool drop = dropResponse_.load(std::memory_order_acquire);
@@ -362,10 +344,8 @@ void CPURoCEProvider::deviceLoop() {
                 }
             }
         }
-        if (!didWork) {
-            std::this_thread::sleep_for(std::chrono::microseconds(50));
-        }
+        if (!didWork) { std::this_thread::sleep_for(std::chrono::microseconds(50)); }
     }
 }
 
-} // namespace kvclient
+}  // namespace kvclient

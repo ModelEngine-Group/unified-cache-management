@@ -2,7 +2,6 @@
 
 #include <atomic>
 #include <cstdint>
-
 #include "demo/common/Types.h"
 
 namespace kvclient {
@@ -50,4 +49,4 @@ private:
     std::atomic<int64_t> lastSendTimeMs_{0};
 };
 
-} // namespace kvclient
+}  // namespace kvclient

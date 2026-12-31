@@ -1,9 +1,7 @@
 #include "demo/transport/WriteRspLooper.h"
-
 #include <algorithm>
 #include <chrono>
 #include <thread>
-
 #include "demo/common/AtomicUtil.h"
 #include "demo/common/Logger.h"
 #include "demo/transport/Transport.h"
@@ -17,29 +15,26 @@ WriteRspLooper::WriteRspLooper(Transport* transport, BufferManager* bufferManage
       bufferManager_(bufferManager),
       connectionManager_(connectionManager),
       provider_(provider),
-      ioConfig_(ioConfig) {}
-
-WriteRspLooper::~WriteRspLooper() {
-    stop();
+      ioConfig_(ioConfig)
+{
 }
 
-void WriteRspLooper::start() {
-    if (running_.exchange(true)) {
-        return;
-    }
+WriteRspLooper::~WriteRspLooper() { stop(); }
+
+void WriteRspLooper::start()
+{
+    if (running_.exchange(true)) { return; }
     thread_ = std::thread(&WriteRspLooper::run, this);
 }
 
-void WriteRspLooper::stop() {
-    if (!running_.exchange(false)) {
-        return;
-    }
-    if (thread_.joinable()) {
-        thread_.join();
-    }
+void WriteRspLooper::stop()
+{
+    if (!running_.exchange(false)) { return; }
+    if (thread_.joinable()) { thread_.join(); }
 }
 
-void WriteRspLooper::run() {
+void WriteRspLooper::run()
+{
     while (running_.load(std::memory_order_acquire)) {
         std::vector<int> activeIds = bufferManager_->getActiveWRGroupIds();
         bool didWork = false;
@@ -48,41 +43,28 @@ void WriteRspLooper::run() {
             auto it = std::upper_bound(activeIds.begin(), activeIds.end(), curWRGroupId_);
             std::rotate(activeIds.begin(), it, activeIds.end());
             for (int wrGroupId : activeIds) {
-                if (!running_.load(std::memory_order_acquire)) {
-                    break;
-                }
+                if (!running_.load(std::memory_order_acquire)) { break; }
                 curWRGroupId_ = wrGroupId;
-                if (scanWRGroup(wrGroupId)) {
-                    didWork = true;
-                }
+                if (scanWRGroup(wrGroupId)) { didWork = true; }
             }
         }
-        if (!didWork) {
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
-        }
+        if (!didWork) { std::this_thread::sleep_for(std::chrono::microseconds(100)); }
     }
 }
 
-bool WriteRspLooper::scanWRGroup(int wrGroupId) {
-    if (!bufferManager_->isWRGroupActive(wrGroupId)) {
-        return false;
-    }
+bool WriteRspLooper::scanWRGroup(int wrGroupId)
+{
+    if (!bufferManager_->isWRGroupActive(wrGroupId)) { return false; }
     WRGroup& wr = bufferManager_->getWRGroup(wrGroupId);
     int slotNum = static_cast<int>(atomicLoadAcquire(&wr.meta->slotNum));
-    if (slotNum <= 0) {
-        return false;
-    }
+    if (slotNum <= 0) { return false; }
     bool didWork = false;
 
     // 扫描 WRGroup 的 rsp bitmap，找出尚未处理且 doneFlag 置位的 WriteRsp
     for (int slot = 0; slot < slotNum; ++slot) {
-        if (bufferManager_->isRspProcessed(wrGroupId, slot)) {
-            continue;
-        }
+        if (bufferManager_->isRspProcessed(wrGroupId, slot)) { continue; }
         WriteRsp& rsp = bufferManager_->getWriteRsp(wrGroupId, slot);
-        if (atomicLoadAcquire(&rsp.meta->doneFlag) == 0) {
-            continue;
-        }
+        if (atomicLoadAcquire(&rsp.meta->doneFlag) == 0) { continue; }
         // 读取 meta 中的 ConnectionId、QP id、io Num、subBatchId 和回包状态
         uint32_t connectionId = rsp.meta->connectionId;
         uint32_t qpId = rsp.meta->qpId;
@@ -111,7 +93,8 @@ bool WriteRspLooper::scanWRGroup(int wrGroupId) {
 
     // 异常场景：WR Group 的 send time 与当前时间相差超过超时阈值 -> IO 超时，断链
     int64_t sendTimeMs = atomicLoadAcquire(&wr.meta->sendTimeMs);
-    if (sendTimeMs > 0 && (nowMs() - sendTimeMs) > ioConfig_.sendTimeoutMs && !wr.timeoutTriggered) {
+    if (sendTimeMs > 0 && (nowMs() - sendTimeMs) > ioConfig_.sendTimeoutMs &&
+        !wr.timeoutTriggered) {
         wr.timeoutTriggered = true;
         handleTimeout(wrGroupId);
         didWork = true;
@@ -119,23 +102,21 @@ bool WriteRspLooper::scanWRGroup(int wrGroupId) {
     return didWork;
 }
 
-void WriteRspLooper::handleTimeout(int wrGroupId) {
+void WriteRspLooper::handleTimeout(int wrGroupId)
+{
     WRGroup& wr = bufferManager_->getWRGroup(wrGroupId);
     int slotNum = static_cast<int>(atomicLoadAcquire(&wr.meta->slotNum));
-    LOG_WARN("WriteRspLooper: WRGroup %d timeout, slotNum=%d rspNum=%d", wrGroupId, slotNum, wr.rspNum);
+    LOG_WARN("WriteRspLooper: WRGroup %d timeout, slotNum=%d rspNum=%d", wrGroupId, slotNum,
+             wr.rspNum);
     for (int slot = 0; slot < slotNum; ++slot) {
-        if (bufferManager_->isRspProcessed(wrGroupId, slot)) {
-            continue;
-        }
+        if (bufferManager_->isRspProcessed(wrGroupId, slot)) { continue; }
         WriteRsp& rsp = bufferManager_->getWriteRsp(wrGroupId, slot);
         ConnectionId connectionId = static_cast<ConnectionId>(rsp.meta->connectionId);
         QPId qpId = rsp.meta->qpId;
         // 将 QPHandler 状态置为 Draining；异步将 QP 置为 error，待错误 CQE 触发 Response 构造
         connectionManager_->updateQPState(connectionId, qpId, ChannelState::Draining);
-        if (provider_ != nullptr) {
-            provider_->modifyQPError(connectionId, qpId);
-        }
+        if (provider_ != nullptr) { provider_->modifyQPError(connectionId, qpId); }
     }
 }
 
-} // namespace kvclient
+}  // namespace kvclient

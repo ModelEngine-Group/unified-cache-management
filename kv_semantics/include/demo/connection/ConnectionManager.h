@@ -5,7 +5,6 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
-
 #include "demo/common/Config.h"
 #include "demo/common/Types.h"
 #include "demo/connection/ConnectionGroup.h"
@@ -22,8 +21,9 @@ public:
     ConnectionManager() = default;
 
     // 辅助接口：直接创建并激活某个 Node 下的 ConnectionGroup（模拟建链成功后的状态）
-    void addNodeConnections(NodeId nodeId, NodeType nodeType, const std::vector<IPConfig>& srcConfigs,
-                            const IPConfig& dstConfig, const ConnectionConfig& config, int adminQpNum,
+    void addNodeConnections(NodeId nodeId, NodeType nodeType,
+                            const std::vector<IPConfig>& srcConfigs, const IPConfig& dstConfig,
+                            const ConnectionConfig& config, int adminQpNum,
                             TransportProvider* provider);
 
     void removeNodeConnections(NodeId nodeId);
@@ -50,4 +50,4 @@ private:
     std::atomic<uint16_t> nextConnectionId_{1};
 };
 
-} // namespace kvclient
+}  // namespace kvclient

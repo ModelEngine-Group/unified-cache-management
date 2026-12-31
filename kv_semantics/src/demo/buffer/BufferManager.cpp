@@ -1,10 +1,8 @@
 #include "demo/buffer/BufferManager.h"
-
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <thread>
-
 #include "demo/common/AtomicUtil.h"
 #include "demo/common/Logger.h"
 #include "demo/transport/TransportProvider.h"
@@ -13,14 +11,14 @@ namespace kvclient {
 
 namespace {
 
-int alignUp(int value, int alignment) {
-    return (value + alignment - 1) / alignment * alignment;
-}
+int alignUp(int value, int alignment) { return (value + alignment - 1) / alignment * alignment; }
 
-} // namespace
+}  // namespace
 
-Status BufferManager::init(TransportProvider* provider, const IOConfig& ioConfig, int workerNum) {
-    if (provider == nullptr || workerNum <= 0 || workerNum > kMaxRingBuffers || ioConfig.maxInflightWqe <= 0) {
+Status BufferManager::init(TransportProvider* provider, const IOConfig& ioConfig, int workerNum)
+{
+    if (provider == nullptr || workerNum <= 0 || workerNum > kMaxRingBuffers ||
+        ioConfig.maxInflightWqe <= 0) {
         LOG_ERROR("BufferManager init invalid args: workerNum=%d maxInflightWqe=%d", workerNum,
                   ioConfig.maxInflightWqe);
         return kFailed;
@@ -48,7 +46,8 @@ Status BufferManager::init(TransportProvider* provider, const IOConfig& ioConfig
     std::memset(mirrorAddr_.hostAddr, 0, sendSize);
 
     // 2. 分配 ShareMem（用于 SendRingBuffer + WriteRspBuffer）
-    size_t shareSize = kSendRingBufferReserveBytes + static_cast<size_t>(wrGroupNum_) * sizeof(WRGroupRaw);
+    size_t shareSize =
+        kSendRingBufferReserveBytes + static_cast<size_t>(wrGroupNum_) * sizeof(WRGroupRaw);
     status = provider_->mallocMem(shareSize, shareAddr_, MemType::Share);
     if (status != kOk || shareAddr_.hostAddr == nullptr) {
         LOG_ERROR("BufferManager malloc share mem failed, size=%zu", shareSize);
@@ -108,7 +107,7 @@ Status BufferManager::init(TransportProvider* provider, const IOConfig& ioConfig
         rb.lastSGEGroupId = workerId + (rb.groupCount - 1) * workerNum_;
         rb.shared = &ringSharedBase_[workerId];
         RingBufferShared* sh = rb.shared;
-        sh->head = static_cast<uint32_t>(rb.lastSGEGroupId); // 初始 head/tail 指向回绕前哨
+        sh->head = static_cast<uint32_t>(rb.lastSGEGroupId);  // 初始 head/tail 指向回绕前哨
         sh->tail = static_cast<uint32_t>(rb.lastSGEGroupId);
         sh->headSeq = 0;
         sh->tailSeq = 0;
@@ -127,12 +126,13 @@ Status BufferManager::init(TransportProvider* provider, const IOConfig& ioConfig
     }
 
     availableInflightWQE_.store(ioConfig.maxInflightWqe, std::memory_order_release);
-    LOG_INFO("BufferManager init done: workerNum=%d sgGroupNum=%d wrGroupNum=%d maxInflightWqe=%d", workerNum_,
-             sgGroupNum_, wrGroupNum_, ioConfig.maxInflightWqe);
+    LOG_INFO("BufferManager init done: workerNum=%d sgGroupNum=%d wrGroupNum=%d maxInflightWqe=%d",
+             workerNum_, sgGroupNum_, wrGroupNum_, ioConfig.maxInflightWqe);
     return kOk;
 }
 
-int BufferManager::allocateWRGroupId() {
+int BufferManager::allocateWRGroupId()
+{
     for (size_t wordIndex = 0; wordIndex < wrGroupBitmap_.size(); ++wordIndex) {
         uint64_t word = __atomic_load_n(&wrGroupBitmap_[wordIndex], __ATOMIC_RELAXED);
         while (word != ~0ULL) {
@@ -141,9 +141,7 @@ int BufferManager::allocateWRGroupId() {
             if (__atomic_compare_exchange_n(&wrGroupBitmap_[wordIndex], &word, word | mask, false,
                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
                 int id = static_cast<int>(wordIndex * 64 + bit);
-                if (id < wrGroupNum_) {
-                    return id;
-                }
+                if (id < wrGroupNum_) { return id; }
                 // 理论上不会走到这里（超出范围的 bit 已预置 1），兜底归还
                 __atomic_fetch_and(&wrGroupBitmap_[wordIndex], ~mask, __ATOMIC_ACQ_REL);
             }
@@ -152,19 +150,17 @@ int BufferManager::allocateWRGroupId() {
     return -1;
 }
 
-void BufferManager::freeWRGroupId(int wrGroupId) {
-    if (wrGroupId < 0 || wrGroupId >= wrGroupNum_) {
-        return;
-    }
+void BufferManager::freeWRGroupId(int wrGroupId)
+{
+    if (wrGroupId < 0 || wrGroupId >= wrGroupNum_) { return; }
     int wordIndex = wrGroupId / 64;
     int bit = wrGroupId % 64;
     __atomic_fetch_and(&wrGroupBitmap_[wordIndex], ~(1ULL << bit), __ATOMIC_ACQ_REL);
 }
 
-Status BufferManager::allocateSGEGroup(int workerId, SGEGroup& group) {
-    if (workerId < 0 || workerId >= workerNum_) {
-        return kFailed;
-    }
+Status BufferManager::allocateSGEGroup(int workerId, SGEGroup& group)
+{
+    if (workerId < 0 || workerId >= workerNum_) { return kFailed; }
     RingBuffer& rb = ringBuffers_[workerId];
     RingBufferShared* sh = rb.shared;
     uint32_t tailSeq = atomicLoadAcquire(&sh->tailSeq);
@@ -172,9 +168,7 @@ Status BufferManager::allocateSGEGroup(int workerId, SGEGroup& group) {
     // 滞后释放：等待待复用的槽位已被 Sender 处理完成
     while (true) {
         uint32_t headSeq = atomicLoadAcquire(&sh->headSeq);
-        if (tailSeq - headSeq < static_cast<uint32_t>(rb.groupCount)) {
-            break;
-        }
+        if (tailSeq - headSeq < static_cast<uint32_t>(rb.groupCount)) { break; }
         std::this_thread::sleep_for(std::chrono::microseconds(1));
     }
 
@@ -216,24 +210,18 @@ Status BufferManager::allocateSGEGroup(int workerId, SGEGroup& group) {
     return kOk;
 }
 
-Status BufferManager::allocateSGEBuffer(int sgGroupId, int expectNum, std::vector<SGEBuffer>& buffers) {
-    if (sgGroupId < 0 || sgGroupId >= sgGroupNum_ || expectNum <= 0) {
-        return kFailed;
-    }
+Status BufferManager::allocateSGEBuffer(int sgGroupId, int expectNum,
+                                        std::vector<SGEBuffer>& buffers)
+{
+    if (sgGroupId < 0 || sgGroupId >= sgGroupNum_ || expectNum <= 0) { return kFailed; }
     SGEGroup& g = sgGroups_[sgGroupId];
-    if (g.curAllocSlot < 0 || g.curAllocSlot >= kMaxSGEsPerGroup) {
-        return kFailed;
-    }
+    if (g.curAllocSlot < 0 || g.curAllocSlot >= kMaxSGEsPerGroup) { return kFailed; }
     int maxAvailable = kMaxSGEsPerGroup - g.curAllocSlot;
     int tmpNum = std::min(expectNum, maxAvailable);
-    if (tmpNum <= 0) {
-        return kFailed;
-    }
+    if (tmpNum <= 0) { return kFailed; }
 
     // 占用 inflight WQE；可用数不足时返回失败，由 WorkerLooper 先下发已填充的 SGEGroup 再重试
-    if (consumeInflightWQE(tmpNum) != kOk) {
-        return kFailed;
-    }
+    if (consumeInflightWQE(tmpNum) != kOk) { return kFailed; }
 
     WRGroup& wr = wrGroups_[g.wrGroupId];
     int beginSlot = g.curAllocSlot;
@@ -249,7 +237,8 @@ Status BufferManager::allocateSGEBuffer(int sgGroupId, int expectNum, std::vecto
         sge.meta->wrGroupId = static_cast<uint32_t>(g.wrGroupId);
         sge.meta->wrSlotId = static_cast<uint32_t>(slot);
         // WriteRspRaw 以 meta 开头，writeRspAddr 指向 WriteRspRaw 首地址（device 地址）
-        sge.meta->writeRspAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sge.writeRsp->meta));
+        sge.meta->writeRspAddr =
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sge.writeRsp->meta));
         std::memset(sge.payload, 0, kSGEPayloadSize);
 
         // 初始化对应 WriteRsp
@@ -273,14 +262,11 @@ Status BufferManager::allocateSGEBuffer(int sgGroupId, int expectNum, std::vecto
     return (tmpNum == expectNum) ? kOk : kPartial;
 }
 
-Status BufferManager::sealSGEGroup(int sgGroupId) {
-    if (sgGroupId < 0 || sgGroupId >= sgGroupNum_) {
-        return kFailed;
-    }
+Status BufferManager::sealSGEGroup(int sgGroupId)
+{
+    if (sgGroupId < 0 || sgGroupId >= sgGroupNum_) { return kFailed; }
     SGEGroup& g = sgGroups_[sgGroupId];
-    if (g.curAllocSlot <= 0) {
-        return kFailed;
-    }
+    if (g.curAllocSlot <= 0) { return kFailed; }
     g.sealed = true;
     atomicStoreRelease(&g.meta->slotNum, static_cast<uint32_t>(g.curAllocSlot));
     atomicStoreRelease(&g.meta->sealed, 1u);
@@ -299,10 +285,9 @@ Status BufferManager::sealSGEGroup(int sgGroupId) {
     return kOk;
 }
 
-Status BufferManager::releaseSGEGroup(int sgGroupId) {
-    if (sgGroupId < 0 || sgGroupId >= sgGroupNum_) {
-        return kFailed;
-    }
+Status BufferManager::releaseSGEGroup(int sgGroupId)
+{
+    if (sgGroupId < 0 || sgGroupId >= sgGroupNum_) { return kFailed; }
     SGEGroupRaw* raw = &sendRawBase_[sgGroupId];
     std::memset(&raw->meta, 0, sizeof(SGEGroupHeader));
     raw->meta.id = static_cast<uint32_t>(sgGroupId);
@@ -315,10 +300,9 @@ Status BufferManager::releaseSGEGroup(int sgGroupId) {
     return kOk;
 }
 
-Status BufferManager::releaseWRGroup(int wrGroupId) {
-    if (wrGroupId < 0 || wrGroupId >= wrGroupNum_) {
-        return kFailed;
-    }
+Status BufferManager::releaseWRGroup(int wrGroupId)
+{
+    if (wrGroupId < 0 || wrGroupId >= wrGroupNum_) { return kFailed; }
     WRGroupRaw* raw = &wrRawBase_[wrGroupId];
     std::memset(&raw->meta, 0, sizeof(WRGroupHeader));
     raw->meta.id = static_cast<uint32_t>(wrGroupId);
@@ -333,15 +317,12 @@ Status BufferManager::releaseWRGroup(int wrGroupId) {
     return kOk;
 }
 
-Status BufferManager::consumeInflightWQE(int num) {
-    if (num <= 0) {
-        return kFailed;
-    }
+Status BufferManager::consumeInflightWQE(int num)
+{
+    if (num <= 0) { return kFailed; }
     int available = availableInflightWQE_.load(std::memory_order_acquire);
     while (true) {
-        if (available < num) {
-            return kFailed;
-        }
+        if (available < num) { return kFailed; }
         if (availableInflightWQE_.compare_exchange_weak(available, available - num,
                                                         std::memory_order_acq_rel)) {
             return kOk;
@@ -349,52 +330,50 @@ Status BufferManager::consumeInflightWQE(int num) {
     }
 }
 
-Status BufferManager::releaseInflightWQE(int num) {
-    if (num <= 0) {
-        return kFailed;
-    }
+Status BufferManager::releaseInflightWQE(int num)
+{
+    if (num <= 0) { return kFailed; }
     availableInflightWQE_.fetch_add(num, std::memory_order_acq_rel);
     return kOk;
 }
 
-std::vector<int> BufferManager::getActiveWRGroupIds() const {
+std::vector<int> BufferManager::getActiveWRGroupIds() const
+{
     std::vector<int> result;
     for (size_t wordIndex = 0; wordIndex < wrGroupBitmap_.size(); ++wordIndex) {
         uint64_t word = __atomic_load_n(&wrGroupBitmap_[wordIndex], __ATOMIC_ACQUIRE);
         while (word != 0) {
             int bit = __builtin_ctzll(word);
             int id = static_cast<int>(wordIndex * 64 + bit);
-            if (id < wrGroupNum_) {
-                result.push_back(id);
-            }
+            if (id < wrGroupNum_) { result.push_back(id); }
             word &= (word - 1);
         }
     }
     return result;
 }
 
-bool BufferManager::isWRGroupActive(int wrGroupId) const {
-    if (wrGroupId < 0 || wrGroupId >= wrGroupNum_) {
-        return false;
-    }
+bool BufferManager::isWRGroupActive(int wrGroupId) const
+{
+    if (wrGroupId < 0 || wrGroupId >= wrGroupNum_) { return false; }
     uint64_t word = __atomic_load_n(&wrGroupBitmap_[wrGroupId / 64], __ATOMIC_ACQUIRE);
     return (word & (1ULL << (wrGroupId % 64))) != 0;
 }
 
-WRGroup& BufferManager::getWRGroup(int wrGroupId) {
-    return wrGroups_[wrGroupId];
-}
+WRGroup& BufferManager::getWRGroup(int wrGroupId) { return wrGroups_[wrGroupId]; }
 
-WriteRsp& BufferManager::getWriteRsp(int wrGroupId, int slot) {
+WriteRsp& BufferManager::getWriteRsp(int wrGroupId, int slot)
+{
     return wrGroups_[wrGroupId].rsps[slot];
 }
 
-bool BufferManager::isRspProcessed(int wrGroupId, int slot) const {
+bool BufferManager::isRspProcessed(int wrGroupId, int slot) const
+{
     const WRGroup& wr = wrGroups_[wrGroupId];
     return (wr.rspBitmap[slot / 64] & (1ULL << (slot % 64))) != 0;
 }
 
-void BufferManager::markRspProcessed(int wrGroupId, int slot) {
+void BufferManager::markRspProcessed(int wrGroupId, int slot)
+{
     WRGroup& wr = wrGroups_[wrGroupId];
     uint64_t mask = (1ULL << (slot % 64));
     if ((wr.rspBitmap[slot / 64] & mask) == 0) {
@@ -403,18 +382,18 @@ void BufferManager::markRspProcessed(int wrGroupId, int slot) {
     }
 }
 
-int BufferManager::getRspNum(int wrGroupId) const {
-    return wrGroups_[wrGroupId].rspNum;
-}
+int BufferManager::getRspNum(int wrGroupId) const { return wrGroups_[wrGroupId].rspNum; }
 
-int BufferManager::getSlotNum(int wrGroupId) const {
+int BufferManager::getSlotNum(int wrGroupId) const
+{
     const WRGroup& wr = wrGroups_[wrGroupId];
     return static_cast<int>(atomicLoadAcquire(&wr.meta->slotNum));
 }
 
-int64_t BufferManager::getSendTimeMs(int wrGroupId) const {
+int64_t BufferManager::getSendTimeMs(int wrGroupId) const
+{
     const WRGroup& wr = wrGroups_[wrGroupId];
     return atomicLoadAcquire(&wr.meta->sendTimeMs);
 }
 
-} // namespace kvclient
+}  // namespace kvclient

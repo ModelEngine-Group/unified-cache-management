@@ -9,7 +9,6 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
-
 #include "demo/buffer/BufferManager.h"
 #include "demo/common/Config.h"
 #include "demo/common/Types.h"
@@ -28,8 +27,9 @@ class Transport;
 // WorkerLooper：IO 组包核。负责遍历 sendTasks / subTaskQueue，申请 SGE 填充并封存 SGEGroup。
 class WorkerLooper {
 public:
-    WorkerLooper(int workerId, Transport* transport, BufferManager* bufferManager, ConnectionManager* connectionManager,
-                 TransportProvider* provider, const IOConfig& ioConfig, InflightNodes* inflightNodes);
+    WorkerLooper(int workerId, Transport* transport, BufferManager* bufferManager,
+                 ConnectionManager* connectionManager, TransportProvider* provider,
+                 const IOConfig& ioConfig, InflightNodes* inflightNodes);
 
     ~WorkerLooper();
 
@@ -100,4 +100,4 @@ private:
     std::thread thread_;
 };
 
-} // namespace kvclient
+}  // namespace kvclient

@@ -3,7 +3,6 @@
 #include <memory>
 #include <mutex>
 #include <vector>
-
 #include "demo/common/Types.h"
 #include "demo/connection/Connection.h"
 
@@ -39,4 +38,4 @@ private:
     std::vector<std::unique_ptr<Connection>> connections_;
 };
 
-} // namespace kvclient
+}  // namespace kvclient

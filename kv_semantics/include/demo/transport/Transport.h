@@ -5,7 +5,6 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
-
 #include "demo/buffer/BufferManager.h"
 #include "demo/common/Config.h"
 #include "demo/common/Types.h"
@@ -29,7 +28,8 @@ public:
     Transport();
     ~Transport();
 
-    Status init(const TransportConfig& config, ConnectionManager* connectionManager, TransportProvider* provider);
+    Status init(const TransportConfig& config, ConnectionManager* connectionManager,
+                TransportProvider* provider);
     void start();
     void stop();
 
@@ -82,4 +82,4 @@ private:
     std::atomic<bool> started_{false};
 };
 
-} // namespace kvclient
+}  // namespace kvclient

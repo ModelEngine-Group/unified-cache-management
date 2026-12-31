@@ -8,7 +8,6 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
-
 #include "demo/common/Config.h"
 #include "demo/common/Types.h"
 #include "demo/transport/TransportProvider.h"
@@ -34,7 +33,8 @@ public:
                             NodeType nodeType, int qpNum, int adminQpNum) override;
     Status deleteConnection(ConnectionId connectionId) override;
     Status mallocMem(size_t size, MemAddr& addr, MemType type) override;
-    void asyncSend(const SGEGroup& group, const MemAddr& mirrorAddr, const MemAddr& shareAddr) override;
+    void asyncSend(const SGEGroup& group, const MemAddr& mirrorAddr,
+                   const MemAddr& shareAddr) override;
     void modifyQPError(ConnectionId connectionId, QPId qpId) override;
 
     void shutdown();
@@ -67,8 +67,8 @@ private:
         QPId id = 0;
         ConnectionId connId = 0;
         std::mutex mutex;
-        std::deque<SQE> sq;       // 已入 SQ 待发送
-        std::deque<SQE> inflight; // 已发送未回包
+        std::deque<SQE> sq;        // 已入 SQ 待发送
+        std::deque<SQE> inflight;  // 已发送未回包
         std::deque<CQE> cq;
         bool error = false;
     };
@@ -120,4 +120,4 @@ private:
     std::vector<void*> allocations_;
 };
 
-} // namespace kvclient
+}  // namespace kvclient

@@ -48,8 +48,8 @@ enum class ChannelState : uint8_t {
 };
 
 enum class MemType : uint8_t {
-    Mirror = 0, // host 与 device 各有一份，需要显式 memcpy
-    Share = 1,  // host 与 device 共同可见，不需要显式 memcpy
+    Mirror = 0,  // host 与 device 各有一份，需要显式 memcpy
+    Share = 1,   // host 与 device 共同可见，不需要显式 memcpy
 };
 
 struct MemAddr {
@@ -69,14 +69,16 @@ struct IPConfig {
     std::string name;
 };
 
-inline int64_t nowMs() {
+inline int64_t nowMs()
+{
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-inline int64_t nowUs() {
+inline int64_t nowUs()
+{
     using namespace std::chrono;
     return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-} // namespace kvclient
+}  // namespace kvclient

@@ -1,10 +1,10 @@
 #include "demo/transport/RescanTasks.h"
-
 #include <algorithm>
 
 namespace kvclient {
 
-void RescanTasks::addNode(TaskId taskId, NodeId nodeId) {
+void RescanTasks::addNode(TaskId taskId, NodeId nodeId)
+{
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& task : tasks_) {
         if (task.taskId == taskId) {
@@ -20,39 +20,37 @@ void RescanTasks::addNode(TaskId taskId, NodeId nodeId) {
     tasks_.push_back(std::move(task));
 }
 
-void RescanTasks::removeNode(TaskId taskId, NodeId nodeId) {
+void RescanTasks::removeNode(TaskId taskId, NodeId nodeId)
+{
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = tasks_.begin(); it != tasks_.end(); ++it) {
-        if (it->taskId != taskId) {
-            continue;
-        }
+        if (it->taskId != taskId) { continue; }
         it->nodes.erase(std::remove(it->nodes.begin(), it->nodes.end(), nodeId), it->nodes.end());
-        if (it->nodes.empty()) {
-            tasks_.erase(it);
-        }
+        if (it->nodes.empty()) { tasks_.erase(it); }
         return;
     }
 }
 
-void RescanTasks::removeTask(TaskId taskId) {
+void RescanTasks::removeTask(TaskId taskId)
+{
     std::lock_guard<std::mutex> lock(mutex_);
     tasks_.erase(std::remove_if(tasks_.begin(), tasks_.end(),
                                 [taskId](const RescanTask& task) { return task.taskId == taskId; }),
                  tasks_.end());
 }
 
-std::vector<std::pair<TaskId, NodeId>> RescanTasks::getAllNodes() const {
+std::vector<std::pair<TaskId, NodeId>> RescanTasks::getAllNodes() const
+{
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<std::pair<TaskId, NodeId>> result;
     for (const auto& task : tasks_) {
-        for (NodeId nodeId : task.nodes) {
-            result.emplace_back(task.taskId, nodeId);
-        }
+        for (NodeId nodeId : task.nodes) { result.emplace_back(task.taskId, nodeId); }
     }
     return result;
 }
 
-std::vector<NodeId> RescanTasks::getNodes() const {
+std::vector<NodeId> RescanTasks::getNodes() const
+{
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<NodeId> result;
     for (const auto& task : tasks_) {
@@ -65,7 +63,8 @@ std::vector<NodeId> RescanTasks::getNodes() const {
     return result;
 }
 
-bool RescanTasks::hasNode(NodeId nodeId) const {
+bool RescanTasks::hasNode(NodeId nodeId) const
+{
     std::lock_guard<std::mutex> lock(mutex_);
     for (const auto& task : tasks_) {
         if (std::find(task.nodes.begin(), task.nodes.end(), nodeId) != task.nodes.end()) {
@@ -75,12 +74,11 @@ bool RescanTasks::hasNode(NodeId nodeId) const {
     return false;
 }
 
-bool RescanTasks::hasNodeForOtherTask(NodeId nodeId, TaskId taskId) const {
+bool RescanTasks::hasNodeForOtherTask(NodeId nodeId, TaskId taskId) const
+{
     std::lock_guard<std::mutex> lock(mutex_);
     for (const auto& task : tasks_) {
-        if (task.taskId == taskId) {
-            continue;
-        }
+        if (task.taskId == taskId) { continue; }
         if (std::find(task.nodes.begin(), task.nodes.end(), nodeId) != task.nodes.end()) {
             return true;
         }
@@ -88,9 +86,10 @@ bool RescanTasks::hasNodeForOtherTask(NodeId nodeId, TaskId taskId) const {
     return false;
 }
 
-bool RescanTasks::empty() const {
+bool RescanTasks::empty() const
+{
     std::lock_guard<std::mutex> lock(mutex_);
     return tasks_.empty();
 }
 
-} // namespace kvclient
+}  // namespace kvclient
