@@ -59,6 +59,9 @@ NDS_ERROR_T AgentInit(const char* path_config)
             }
         }
         fclose(fp);
+    } else {
+        LOG_E("Unable to open agent config: %s", path_config);
+        return NDS_FAILED;
     }
 
     int ret = g_agent.init(config, log_dir[0] ? log_dir : nullptr);

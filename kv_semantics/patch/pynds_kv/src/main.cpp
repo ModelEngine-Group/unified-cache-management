@@ -140,21 +140,24 @@ PYBIND11_MODULE(pynds_kv, m)
 
     m.def(
         "init",
-        [](py::buffer buffer, size_t length, py::object path_obj) {
+        [](py::buffer buffer, size_t length, py::object path_obj, py::object agent_path_obj) {
             py::buffer_info info = buffer.request();
             if (length > get_buffer_size(info)) {
                 throw std::runtime_error("init length is larger than buffer size");
             }
             auto path = parse_config_path(path_obj);
-            return NDS::init(info.ptr, length, path ? path->c_str() : nullptr);
+            auto agent_path = parse_config_path(agent_path_obj);
+            return NDS::init(info.ptr, length, path ? path->c_str() : nullptr,
+                             agent_path ? agent_path->c_str() : nullptr);
         },
         py::arg("buffer"), py::arg("length"), py::arg("nds_config_path") = py::none(),
-        "Initialize NDS with a memory buffer and optional nds_config file path.");
+        py::arg("agent_config_path") = py::none(),
+        "Initialize NDS with a memory buffer and optional nds_config and agent_config file paths.");
 
     m.def(
         "init_multi",
         [](const std::vector<py::buffer> &buffers, const std::vector<size_t> &lengths,
-           py::object path_obj) {
+           py::object path_obj, py::object agent_path_obj) {
             if (buffers.empty()) { throw std::invalid_argument("buffers must not be empty"); }
             if (buffers.size() != lengths.size()) {
                 throw std::invalid_argument("buffers and lengths must have same length");
@@ -172,11 +175,14 @@ PYBIND11_MODULE(pynds_kv, m)
                 lengths_u64.push_back(static_cast<uint64_t>(lengths[i]));
             }
             auto path = parse_config_path(path_obj);
-            return NDS::initMulti(ptrs, lengths_u64, path ? path->c_str() : nullptr);
+            auto agent_path = parse_config_path(agent_path_obj);
+            return NDS::initMulti(ptrs, lengths_u64, path ? path->c_str() : nullptr,
+                                  agent_path ? agent_path->c_str() : nullptr);
         },
         py::arg("buffers"), py::arg("lengths"), py::arg("nds_config_path") = py::none(),
+        py::arg("agent_config_path") = py::none(),
         "Initialize NDS with multiple memory buffers (each registered as an MR, mr_id in order) "
-        "and optional nds_config file path.");
+        "and optional nds_config and agent_config file paths.");
 
     m.def(
         "is_exists",
