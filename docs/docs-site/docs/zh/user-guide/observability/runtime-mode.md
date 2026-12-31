@@ -160,6 +160,7 @@ EngineCore / Scheduler 进程
 - 仅提供 `enabled` / `disabled` 二元开关，不提供 `lite` 或 shadow 评估模式。
 - 开关状态是进程内内存状态，不是分布式共识，也不跨重启持久化；重启后按配置的 `runtime_mode` 重新初始化。
 - 需要 API Server 的 engine client 所管理的 vLLM v1 EngineCore；engine client 或 EngineCore RPC 不可用时接口返回 503。
+- `engine_id` 是当前引擎进程的标识，不是跨重启稳定的主键：vllm-ascend 启动时会追加随机 UUID 后缀，重启后可能变化。监控或关联请使用 `dp_rank` 加 API Server/部署实例等稳定维度，不要将 `engine_id` 作为持久化键。
 
 ## 故障排查
 

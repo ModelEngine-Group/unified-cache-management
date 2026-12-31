@@ -160,6 +160,7 @@ The scheduler also logs each transition (`UCM runtime mode switched ENABLED -> D
 - Only `enabled` / `disabled` are provided. There is no `lite` or shadow evaluation mode.
 - The switch state is process-local and in memory. It is not a distributed consensus protocol and is not persisted across restarts; after a restart the configured `runtime_mode` applies again.
 - Requires a vLLM v1 EngineCore managed by the API server's engine client. If the engine client or EngineCore RPC is unavailable, the endpoint returns 503.
+- `engine_id` is an identifier for the current engine process, not a stable cross-restart key: vllm-ascend appends a random UUID suffix to it on startup. Use `dp_rank` together with the API-server/deployment instance for monitoring or correlation; do not use `engine_id` as a persistent key.
 
 ## Troubleshooting
 
