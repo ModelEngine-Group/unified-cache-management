@@ -252,15 +252,18 @@ def _aggregate_states(states: list[Any]) -> dict[str, Any]:
         mode = (
             UCMRuntimeMode.ENABLED.value if enabled else UCMRuntimeMode.DISABLED.value
         )
-        engines.append(
-            {
-                "engine_id": raw.get("engine_id"),
-                "dp_rank": raw.get("dp_rank"),
-                "mode": mode,
-                "supported": bool(raw.get("supported", False)),
-                "connector": raw.get("connector"),
-            }
-        )
+        entry: dict[str, Any] = {
+            "engine_id": raw.get("engine_id"),
+            "dp_rank": raw.get("dp_rank"),
+            "mode": mode,
+            "supported": bool(raw.get("supported", False)),
+            "connector": raw.get("connector"),
+        }
+        # Only present when ``runtime_mode`` was invalid and the connector
+        # fell back to enabled; keeps the normal response shape unchanged.
+        if raw.get("config_error"):
+            entry["config_error"] = raw["config_error"]
+        engines.append(entry)
 
     modes = {entry["mode"] for entry in engines}
     unique_mode = next(iter(modes)) if len(modes) == 1 else None

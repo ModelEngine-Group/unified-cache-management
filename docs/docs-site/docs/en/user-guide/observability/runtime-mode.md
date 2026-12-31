@@ -21,6 +21,8 @@ POST /v1/ucm/runtime_mode
 
 Because the path starts with `/v1`, vLLM's normal `--api-key` / `VLLM_API_KEY` authentication applies. When an API key is configured, add `-H "Authorization: Bearer $VLLM_API_KEY"` to the commands below.
 
+`POST` is a global privileged operation, not a per-client setting: one successful call changes the external-cache behavior of every EngineCore managed by this API server and therefore affects all requests that share it. The endpoint has no separate admin role or scope; anyone holding the API key, or anyone who can reach the port when no key is configured, can switch UCM off. In production, enable the API key, restrict network exposure of the API-server port, and keep the key away from ordinary inference clients.
+
 ## Query the current mode
 
 ```bash
@@ -51,7 +53,7 @@ Example response:
 | --- | --- |
 | `mode` | Aggregated scheduler-side mode. `null` while EngineCore schedulers report different modes. |
 | `supported` | `true` only when every EngineCore scheduler's UCM connector implements the switch. |
-| `engines` | Per-scheduler state: `engine_id`, `dp_rank`, `mode`, `supported`, `connector`. Its length is the number of EngineCore schedulers reached by this call. |
+| `engines` | Per-scheduler state: `engine_id`, `dp_rank`, `mode`, `supported`, `connector`. Its length is the number of EngineCore schedulers reached by this call. An entry also carries `config_error` only when `runtime_mode` was present but invalid and the connector fell back to `enabled`; the message names the rejected value. |
 
 ## Turn UCM off or on
 
@@ -73,9 +75,10 @@ curl -s -X POST http://127.0.0.1:8000/v1/ucm/runtime_mode \
 
 - **200** with `"applied": true`: the mode was applied. The response also includes `changed` and `previous_mode`, plus all fields of a `GET` response for the resulting state.
 - **400**: invalid or conflicting request body.
-- **409** with `"applied": false`: the selected connector does not support the switch; the error body includes the current state and `supported: false`.
+- **409** with `"applied": false`: a well-formed reply saying the switch was not applied, which the built-in connector produces when the selected connector does not support the switch. The error body includes the current state and `supported: false`.
 - **415**: `Content-Type` is not `application/json` (parameters such as `; charset=utf-8` are allowed).
 - **503**: the vLLM engine client is unavailable, the EngineCore RPC failed, or it timed out (10 s). For a multi-EngineCore client, the body distinguishes full and partial failure: `failed_engines` lists `{"index", "error"}` entries (index in `core_engines` order), `engines` contains the cores that replied successfully, and `applied` is `false`; `partial_applied`, `changed`, and `previous_mode` are included when at least one core replied. A partial fan-out is not rolled back. A 503 does not mean that no core changed: before retrying, call `GET` to check each core, or retry the same payload (POST is idempotent and converges all reachable cores). A timed-out core's state is unknown until `GET` succeeds.
+- **500**: an EngineCore replied, but its state could not be aggregated, for example a missing or conflicting `enabled` / `mode` pair. This means the connector on that core returned something outside the protocol, such as a custom or version-mismatched connector; it does not mean the connector is merely unsupported.
 
 ## Configuration
 
@@ -149,7 +152,7 @@ The following metrics are registered by default (`ucm/default_metrics_config.py`
 | --- | --- | --- |
 | `connector_runtime_mode` | gauge | Current runtime mode: `0` = enabled, `1` = disabled |
 | `connector_runtime_mode_bypassed_requests_total` | counter | Requests whose external lookup was bypassed at least once while disabled; counted once per request id until it finishes |
-| `connector_runtime_mode_transitions_total` | counter | Mode transitions observed by the scheduler-side connector |
+| `connector_runtime_mode_transitions_total` | counter | Real mode transitions observed by this scheduler-side connector process. The counter is per EngineCore, so one switch fanned out to N DP ranks adds N to the sum across ranks; count logical operations from the API's `changed` field instead of summing ranks. |
 
 The scheduler also logs each transition (`UCM runtime mode switched ENABLED -> DISABLED`). Uses of `supported=false` connectors log a warning at startup.
 
@@ -169,6 +172,8 @@ The scheduler also logs each transition (`UCM runtime mode switched ENABLED -> D
 | GET returns 503 | Confirm the vLLM API server is using the standard engine client with a live EngineCore (`engine_client.engine_core`). |
 | GET returns 404 | The route was not mounted; confirm `ENABLE_UCM_PATCH=1` and that the engine uses a supported vLLM API-server layout. |
 | `supported: false` / POST returns 409 | The selected inner connector does not implement the scheduler gate (see "Scope and limitations"). Use a standard `UCMConnector` direct/layer-wise deployment. |
+| POST returns 500 | An EngineCore returned a state that could not be aggregated (missing or conflicting `enabled` / `mode`). Check the connector and its version on that core; this is different from "unsupported", which is reported as 409. |
+| `engines[].config_error` is present | `runtime_mode` was set to an invalid value and the connector fell back to `enabled`. Fix the value in the launch config and restart; the message names the rejected value. |
 | POST returns 415 | Send `Content-Type: application/json` with a JSON object body. |
 | POST returns 503 | The EngineCore RPC failed or timed out; check `failed_engines`, the API-server log, and whether EngineCore is still running. If any core is listed in `engines`, the switch partially applied: `GET` the state or retry the same payload before issuing a different one. |
 | Mode returns to the old value after restart | Expected: the switch is in memory only; the startup value comes from `runtime_mode`. |

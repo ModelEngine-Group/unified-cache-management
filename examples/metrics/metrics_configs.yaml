@@ -319,7 +319,7 @@ counter:
   - name: "connector_runtime_mode_bypassed_requests_total"
     documentation: "Requests whose external cache lookup was bypassed at least once because online runtime mode is disabled"
   - name: "connector_runtime_mode_transitions_total"
-    documentation: "Online runtime mode transitions observed by this connector"
+    documentation: "Online runtime mode transitions observed by this scheduler-side connector process; per-EngineCore, so summing across DP ranks counts one logical switch N times"
 
   # -- DramStore client observability -----------------------------------------
   - name: "dramstore_lookup_tasks_submitted_total"

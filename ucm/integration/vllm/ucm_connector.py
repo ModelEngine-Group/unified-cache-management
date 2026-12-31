@@ -6019,6 +6019,9 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             getattr(self.connector, "supports_runtime_mode_control", False)
         )
         self._runtime_mode = UCMRuntimeMode.ENABLED
+        # Set when ``runtime_mode`` was present but invalid, so the state API
+        # can distinguish "fell back to enabled" from "configured enabled".
+        self._runtime_mode_config_error: Optional[str] = None
         self._runtime_mode_bypassed_request_ids: set[str] = set()
         if role != KVConnectorRole.SCHEDULER:
             return
@@ -6032,6 +6035,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         try:
             self._runtime_mode = resolve_runtime_mode_setting(self.launch_config)
         except ValueError as exc:
+            self._runtime_mode_config_error = str(exc)
             logger.warning(
                 "Invalid UCM runtime_mode configuration (%s); keeping UCM enabled.",
                 exc,
@@ -6064,6 +6068,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             "enabled": mode is UCMRuntimeMode.ENABLED,
             "supported": bool(getattr(self, "_runtime_mode_supported", False)),
             "connector": type(connector).__name__ if connector is not None else None,
+            "config_error": getattr(self, "_runtime_mode_config_error", None),
         }
 
     def set_runtime_mode(self, enabled: bool) -> dict:

@@ -669,7 +669,7 @@ _CONNECTOR_COUNTER_METRICS = [
     ),
     (
         "connector_runtime_mode_transitions_total",
-        "Online runtime mode transitions observed by this connector",
+        "Online runtime mode transitions observed by this scheduler-side connector process; per-EngineCore, so summing across DP ranks counts one logical switch N times",
     ),
     # -- Multimodal Encoder Cache (EC) connector observability ----------------
     # Exported exclusively by UCMECPromMetrics to avoid duplicate registration

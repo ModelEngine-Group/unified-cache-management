@@ -195,6 +195,12 @@ def _patch_engine_core_module(module: Any) -> None:
 
 
 when_imported("vllm.v1.engine.core")(_patch_engine_core_module)
+# Kept on purpose: every vLLM release from 0.11.0 through 0.28.0 in
+# apply_patch.get_supported_versions() defines ``build_app`` only in this
+# module, so removing the hook would drop the route on those releases. On
+# vLLM >= 0.30 the module is a deprecated re-export; the hook never imports
+# it itself, so it only runs if something else still imports that path, and
+# the ``_PATCH_MARK`` guard makes the extra wrap a no-op.
 when_imported("vllm.entrypoints.openai.api_server")(_patch_build_app_module)
 when_imported("vllm.entrypoints.launchers.app")(_patch_build_app_module)
 # The >=0.30 entry module imports ``build_app`` by name; hooking it as well

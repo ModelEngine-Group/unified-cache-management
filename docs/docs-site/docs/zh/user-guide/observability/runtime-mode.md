@@ -21,6 +21,8 @@ POST /v1/ucm/runtime_mode
 
 路径以 `/v1` 开头，因此 vLLM 的 `--api-key` / `VLLM_API_KEY` 鉴权对它会照常生效。配置了 API Key 时，请在下面命令中加上 `-H "Authorization: Bearer $VLLM_API_KEY"`。
 
+`POST` 是全局特权操作，不是按客户端生效的设置：一次成功调用会改变本 API Server 所管理的全部 EngineCore 的外部缓存行为，从而影响共享该服务的所有请求。该接口没有独立的管理员角色或作用域；持有 API Key 的任何调用方，以及在未配置 API Key 时能访问端口的任何来源，都可以关闭或开启 UCM。生产环境应启用 API Key、限制 API Server 端口的网络暴露，并且不要把密钥下发给普通推理客户端。
+
 ## 查询当前状态
 
 ```bash
@@ -51,7 +53,7 @@ curl -s http://127.0.0.1:8000/v1/ucm/runtime_mode
 | --- | --- |
 | `mode` | 调度侧聚合后的当前模式；各 EngineCore 调度进程报告不一致时为 `null`。 |
 | `supported` | 所有 EngineCore 调度进程的 UCM 连接器都支持该开关时为 `true`。 |
-| `engines` | 每个调度进程的状态：`engine_id`、`dp_rank`、`mode`、`supported`、`connector`；数组长度即本次调用触达的 EngineCore 调度进程数量。 |
+| `engines` | 每个调度进程的状态：`engine_id`、`dp_rank`、`mode`、`supported`、`connector`；数组长度即本次调用触达的 EngineCore 调度进程数量。仅当 `runtime_mode` 存在但非法、连接器回退为 `enabled` 时，条目会额外带有 `config_error`，其内容指明被拒绝的取值。 |
 
 ## 关闭或开启 UCM
 
@@ -73,9 +75,10 @@ curl -s -X POST http://127.0.0.1:8000/v1/ucm/runtime_mode \
 
 - **200** 且 `"applied": true`：切换已生效；响应还包含 `changed`、`previous_mode`，以及切换后的完整 `GET` 状态字段。
 - **400**：请求体非法或字段冲突。
-- **409** 且 `"applied": false`：当前连接器不支持该开关；响应包含当前状态和 `supported: false`。
+- **409** 且 `"applied": false`：结构合法的"未应用"回复，内置连接器在所选连接器不支持该开关时返回；响应包含当前状态和 `supported: false`。
 - **415**：`Content-Type` 不是 `application/json`（允许 `; charset=utf-8` 等参数）。
 - **503**：vLLM engine client 不可用、EngineCore RPC 失败或超时（10 秒）。多 EngineCore 的 client 会在响应体中区分全部失败与部分成功：`failed_engines` 列出 `{"index", "error"}`（`index` 为 `core_engines` 中的序号），`engines` 包含成功回复的 core，`applied` 为 `false`；至少有一个 core 回复时还会包含 `partial_applied`、`changed`、`previous_mode`。部分成功不会自动回滚。收到 503 不代表没有任何 core 已生效：重试前请先调用 `GET` 核对各 core，或用相同请求体重试（POST 幂等，会收敛所有可达 core）。超时的 core 在 `GET` 成功前状态未知。
+- **500**：某个 EngineCore 已回复，但其状态无法聚合，例如 `enabled` / `mode` 缺失或相互矛盾。这表示该 core 上的连接器返回了协议之外的内容（自定义或版本不匹配的连接器），而不是"连接器不支持"。
 
 ## 配置项
 
@@ -149,7 +152,7 @@ EngineCore / Scheduler 进程
 | --- | --- | --- |
 | `connector_runtime_mode` | gauge | 当前模式：`0` = enabled，`1` = disabled |
 | `connector_runtime_mode_bypassed_requests_total` | counter | 因关闭而至少有一次外部 lookup 被绕过的请求数；同一请求 id 在结束前只计一次 |
-| `connector_runtime_mode_transitions_total` | counter | 调度侧连接器观察到的模式切换次数 |
+| `connector_runtime_mode_transitions_total` | counter | 本调度侧连接器进程观察到的真实模式切换次数。该计数按 EngineCore 独立累计，一次切换扇出到 N 个 DP rank 后，跨 rank 求和会得到 N；统计逻辑操作次数请以 API 返回的 `changed` 为准，不要直接对各 rank 求和。 |
 
 调度侧还会记录每次切换的日志（`UCM runtime mode switched ENABLED -> DISABLED`）；启动时若连接器不支持该开关会打印 warning。
 
@@ -169,6 +172,8 @@ EngineCore / Scheduler 进程
 | GET 返回 503 | 确认 vLLM API Server 使用标准 engine client，且其 `engine_client.engine_core` 可达、EngineCore 正在运行。 |
 | GET 返回 404 | 路由未挂载；确认 `ENABLE_UCM_PATCH=1`，且 vLLM API Server 布局属于上述支持的模块路径。 |
 | `supported: false` / POST 返回 409 | 所选内部连接器未实现调度侧门控（见“范围与限制”）；请使用标准 `UCMConnector` direct/layer-wise 部署。 |
+| POST 返回 500 | 某个 EngineCore 返回了无法聚合的状态（`enabled` / `mode` 缺失或矛盾）。请检查该 core 上的连接器及其版本；这与"不支持"不同，后者以 409 报告。 |
+| `engines[].config_error` 出现 | `runtime_mode` 配置了非法取值，连接器已回退为 `enabled`。请修正启动配置中的取值并重启；该字段内容指明被拒绝的值。 |
 | POST 返回 415 | 使用 `Content-Type: application/json` 发送 JSON 对象请求体。 |
 | POST 返回 503 | EngineCore RPC 失败或超时；检查 `failed_engines`、API Server 日志及 EngineCore 是否仍在运行。若 `engines` 中列出了 core，说明切换已部分生效：先 `GET` 核对状态，或用相同请求体重试，再考虑切换为其他目标值。 |
 | 重启后模式恢复旧值 | 符合预期：开关只在内存中，启动值来自 `runtime_mode`。 |

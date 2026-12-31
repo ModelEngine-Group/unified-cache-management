@@ -364,6 +364,50 @@ class TestRuntimeModeHttpService:
         assert status == 200
         assert body["mode"] == "disabled"
 
+    def test_config_error_is_reported_only_when_present(self):
+        fallen_back = FakeEngineCore(
+            _enabled_state(config_error="Invalid 'runtime_mode' value 'bogus'")
+        )
+        status, body = asyncio.run(
+            RuntimeModeHttpService(FakeEngineClient(fallen_back)).get_state()
+        )
+        assert status == 200
+        assert body["mode"] == "enabled"
+        assert "bogus" in body["engines"][0]["config_error"]
+
+        healthy = FakeEngineCore(_enabled_state())
+        status, body = asyncio.run(
+            RuntimeModeHttpService(FakeEngineClient(healthy)).get_state()
+        )
+        assert status == 200
+        assert "config_error" not in body["engines"][0]
+
+    def test_409_and_500_boundaries(self):
+        """409 = well-formed 'not applied'; 500 = a reply the API cannot trust."""
+        unsupported = FakeEngineCore(
+            _enabled_state(supported=False, connector="UCMLiteConnector")
+        )
+        status, body = asyncio.run(
+            RuntimeModeHttpService(FakeEngineClient(unsupported)).set_mode(
+                {"enabled": False}
+            )
+        )
+        assert status == 409
+        assert body["applied"] is False
+        assert body["supported"] is False
+
+        class MalformedCore:
+            async def call_utility_async(self, method, *args):
+                return {}
+
+        status, body = asyncio.run(
+            RuntimeModeHttpService(FakeEngineClient(MalformedCore())).set_mode(
+                {"enabled": False}
+            )
+        )
+        assert status == 500
+        assert "unexpected UCM runtime mode state" in body["detail"]
+
     def test_unsupported_connector_get_ok_and_post_409(self):
         core = FakeEngineCore(
             _enabled_state(supported=False, connector="UCMLiteConnector")
@@ -572,6 +616,7 @@ class TestConnectorFacadeRuntimeMode:
             "enabled": True,
             "supported": True,
             "connector": "DummyInnerConnector",
+            "config_error": None,
         }
         assert facade.get_num_new_matched_tokens(_request(), 0) == (16, False)
         assert inner.lookup_calls == [("req-1", 0)]
@@ -678,6 +723,13 @@ class TestConnectorFacadeRuntimeMode:
     def test_invalid_runtime_mode_config_keeps_enabled(self):
         facade = _facade(DummyInnerConnector(), {"runtime_mode": "bogus"})
         assert facade.get_runtime_mode_state()["enabled"] is True
+        assert "bogus" in facade.get_runtime_mode_state()["config_error"]
+
+    def test_valid_runtime_mode_config_has_no_config_error(self):
+        facade = _facade(DummyInnerConnector(), {"runtime_mode": "disabled"})
+        assert facade.get_runtime_mode_state()["config_error"] is None
+        facade = _facade(DummyInnerConnector(), {})
+        assert facade.get_runtime_mode_state()["config_error"] is None
 
     def test_worker_role_ignores_runtime_mode_config(self):
         inner = DummyInnerConnector()
