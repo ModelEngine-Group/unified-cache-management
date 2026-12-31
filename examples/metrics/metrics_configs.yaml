@@ -316,6 +316,10 @@ counter:
     documentation: "Number of vLLM KV cache blocks pinned while async dumps are in flight"
   - name: "connector_dump_unpinned_blocks_total"
     documentation: "Number of vLLM KV cache blocks unpinned after async dumps complete"
+  - name: "connector_runtime_mode_bypassed_requests_total"
+    documentation: "Requests whose external cache lookup was bypassed at least once because online runtime mode is disabled"
+  - name: "connector_runtime_mode_transitions_total"
+    documentation: "Online runtime mode transitions observed by this scheduler-side connector process; per-EngineCore, so summing across DP ranks counts one logical switch N times"
 
   # -- DramStore client observability -----------------------------------------
   - name: "dramstore_lookup_tasks_submitted_total"
@@ -607,6 +611,9 @@ gauge:
     multiprocess_mode: livemostrecent
 
   # -- Multimodal Encoder Cache (EC) connector observability ----------------
+  - name: "connector_runtime_mode"
+    documentation: "Current online runtime mode, where 0 is enabled and 1 is disabled"
+    multiprocess_mode: "livemostrecent"
   - name: "ec_inflight_saves"
     documentation: "Peak number of in-flight asynchronous EC save tasks observed in a worker step"
     multiprocess_mode: livemostrecent

@@ -663,6 +663,14 @@ _CONNECTOR_COUNTER_METRICS = [
         "connector_dump_unpinned_blocks_total",
         "Number of vLLM KV cache blocks unpinned after async dumps complete",
     ),
+    (
+        "connector_runtime_mode_bypassed_requests_total",
+        "Requests whose external cache lookup was bypassed at least once because online runtime mode is disabled",
+    ),
+    (
+        "connector_runtime_mode_transitions_total",
+        "Online runtime mode transitions observed by this scheduler-side connector process; per-EngineCore, so summing across DP ranks counts one logical switch N times",
+    ),
     # -- Multimodal Encoder Cache (EC) connector observability ----------------
     # Exported exclusively by UCMECPromMetrics to avoid duplicate registration
     # when UCMConnector (KV) and UCMECConnector (EC) coexist in one process.
@@ -980,6 +988,11 @@ _STORE_GAUGE_METRICS = [
     ),
 ]
 _CONNECTOR_GAUGE_METRICS = [
+    (
+        "connector_runtime_mode",
+        "Current online runtime mode, where 0 is enabled and 1 is disabled",
+        {"multiprocess_mode": "livemostrecent"},
+    ),
     # -- Multimodal Encoder Cache (EC) connector observability ----------------
     (
         "ec_inflight_saves",

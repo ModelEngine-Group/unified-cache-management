@@ -207,6 +207,14 @@ submit dump task failed. <error>
    ```
 3. Check if the error code matches one from the [error code reference](error-codes.md)
 
+#### Runtime mode switch returns 404, 409 or 503, or disabling has no effect
+
+1. **404** — `/v1/ucm/runtime_mode` was not mounted. Confirm `ENABLE_UCM_PATCH=1` and a supported vLLM API-server layout (vLLM <= 0.27 or >= 0.30); check the API-server log for `Failed to install UCM runtime mode HTTP API`.
+2. **409 / `supported: false`** — the selected inner connector does not support the switch (`use_lite`, inference duration monitor, or the `UCMPDConnector` placeholder). Use a supported `UCMConnector` path (direct, layer-wise, CP/PCP/DCP, mock, FAWA, HLA). See [Runtime mode control](../user-guide/observability/runtime-mode.md).
+3. **503** — the engine client or EngineCore utility RPC is unavailable, failed, or timed out after 10 s. Confirm EngineCore is alive and check the API-server log.
+4. **`mode: "disabled"` but UCM work is still visible** — disabling only bypasses new `get_num_new_matched_tokens()` lookups. In-flight load/dump, dumps of requests admitted before the switch, and configured Store health probes and GC continue. Verify with new requests; for hybrid/external-LB DP, call the same endpoint on every API server and check each `engines[].dp_rank`. The top-level `mode` is `null` when EngineCores disagree.
+5. **Mode returns to `enabled` after restart** — expected: the state is in memory only; `runtime_mode` supplies the startup state. Send `POST {"enabled": false}` again after restart.
+
 #### File descriptor exhaustion {#open-file-limit}
 
 If the Posix Store logs `Failed(24) to do open on block(...)` or `Too many open files`, Linux error `24` (`EMFILE`) indicates that the failing process reached its soft limit for open file descriptors.

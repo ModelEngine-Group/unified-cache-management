@@ -12,6 +12,25 @@ logger = init_logger(__name__)
 _POST_IMPORT_HOOKS = defaultdict(list)
 
 
+def _run_post_import_hook(module, hook):
+    """Run ``hook`` once for this module object.
+
+    Several patches register hooks on the same vLLM module.  A module-level
+    boolean would let the first hook suppress all later ones when the module
+    was already imported before the hooks were registered.  Track executed
+    hooks on the module itself so every registered hook runs, while a
+    re-imported (new) module object still runs the hooks again.
+    """
+    executed = getattr(module, "_ucm_executed_post_import_hooks", None)
+    if executed is None:
+        executed = set()
+        setattr(module, "_ucm_executed_post_import_hooks", executed)
+    if hook in executed:
+        return
+    executed.add(hook)
+    hook(module)
+
+
 class HookingFinder(importlib.abc.MetaPathFinder):
     """
     A custom Finder that intercepts the import process to wrap the Loader.
@@ -44,7 +63,7 @@ class HookingFinder(importlib.abc.MetaPathFinder):
                     if fullname in _POST_IMPORT_HOOKS:
                         try:
                             for hook in _POST_IMPORT_HOOKS[fullname]:
-                                hook(module)
+                                _run_post_import_hook(module, hook)
                         except Exception as e:
                             logger.error(
                                 f"Error executing post-import hooks for {fullname}: {e}"
@@ -95,9 +114,11 @@ def when_imported(module_name):
 
         if module_name in sys.modules:
             mod = sys.modules[module_name]
+            # Keep the legacy marker for callers that only check whether the
+            # module was patched, but do not let it gate individual hooks.
             if not getattr(mod, "_ucm_patched", False):
                 setattr(mod, "_ucm_patched", True)
-                func(mod)
+            _run_post_import_hook(mod, func)
         return func
 
     return decorator

@@ -88,6 +88,11 @@ from ucm.metrics_config import (
 )
 from ucm.metrics_dispatcher import get_metrics_dispatcher
 from ucm.observability import PrometheusStatsLogger
+from ucm.runtime_mode import (
+    UCMRuntimeMode,
+    mode_gauge_value,
+    resolve_runtime_mode_setting,
+)
 from ucm.shared.metrics import ucmmetrics
 from ucm.store.factory_v1 import UcmConnectorFactoryV1
 from ucm.store.ucmstore_v1 import Task, UcmKVStoreBaseV1
@@ -1911,6 +1916,12 @@ class UCMDirectConnector(KVConnectorBase_V1):
     def _supports_decode_offload(cls) -> bool:
         return cls in (UCMDirectConnector, UCMLayerWiseConnector)
 
+    # The scheduler-side facade (UCMConnector) owns runtime mode control and
+    # gates its inner connector before lookup. Subclasses that override the
+    # scheduling entry point still go through that gate; the flag only
+    # describes whether disabling is supported for this connector family.
+    supports_runtime_mode_control = True
+
     @staticmethod
     def _consistency_manager_enabled(launch_config: dict, is_mla: bool) -> bool:
         return launch_config.get("use_consistency_manager", True)
@@ -2142,6 +2153,39 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self.block_size *= self.cp_world_size
         self.request_block_hasher = None
         self._bind_request_block_hasher()
+
+    def _runtime_mode_bypass_request(self, request) -> None:
+        """Drop scheduler-side plans for a request bypassed by disabled mode.
+
+        Returning a miss while stale RequestMeta from an earlier lookup (or a
+        preempted attempt) remains would let ``build_connector_meta`` plan a
+        load/dump that the scheduler did not account for. The async-load
+        bookkeeping is request-scoped as well and must be cleared together.
+
+        Dump/release bookkeeping is deliberately not cleared here: final-dump
+        and delayed-free entries are created only by ``request_finished()``
+        for a request that will not look up again, preemption already removes
+        the id from ``_async_dump_req_ids``, and the remaining worker-side
+        sets are not touched by the scheduler. ``_invalid_block_ids`` is
+        vLLM block-id scoped, not request-scoped.
+
+        Subclasses that inherit this method (HLA, FAWA, CP, layer-wise) keep
+        their scheduler-side request state in ``requests_meta`` and the two
+        async-load containers cleared above. Their own ``_pending_*_loads`` /
+        ``_failed_*_loads`` containers are written and polled only by the
+        worker-side ``start_load_kv()`` / ``get_finished()`` paths, which have
+        no runtime-mode gate, so the scheduler-side bypass leaves them alone.
+        A subclass that adds scheduler-side request bookkeeping must override
+        this method and clear it after calling ``super()``.
+        """
+        request_id = request.request_id
+        self._pending_async_load_dispatches.pop(request_id, None)
+        self._async_load_req_ids.discard(request_id)
+        # A load-failed marker would otherwise make a later enabled lookup
+        # skip external loading for the rest of this request's lifetime after
+        # requests_meta was dropped here.
+        self._load_failed_req_ids.discard(request_id)
+        self.requests_meta.pop(request_id, None)
 
     def get_block_size(self) -> int:
         return self.block_size
@@ -5422,6 +5466,10 @@ class UCMPDConnector(UCMDirectConnector):
     load req3               -> load req4
     """
 
+    # This placeholder connector's lookup/finished entry points are not
+    # implemented, so online runtime mode control does not apply to it.
+    supports_runtime_mode_control = False
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -5793,6 +5841,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             else:
                 self.connector = UCMLiteConnector(vllm_config, role, kv_cache_config)
             self._warn_ignored_transfer_options("Lite connectors")
+            self._setup_runtime_mode_control(role)
             return
 
         use_inference_duration_monitor = (
@@ -5810,6 +5859,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
                 vllm_config, role, kv_cache_config
             )
             self._warn_ignored_transfer_options("the inference duration monitor")
+            self._setup_runtime_mode_control(role)
             return
 
         # The monitor branch above does no KV I/O and needs prefix caching off;
@@ -5955,6 +6005,110 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             )
         ):
             validate_pd_peer_topology(vllm_config, self.connector._pd_role)
+
+        self._setup_runtime_mode_control(role)
+
+    def _setup_runtime_mode_control(self, role: KVConnectorRole) -> None:
+        """Initialize the scheduler-side in-memory runtime mode switch.
+
+        The switch lives in this process and is changed through the
+        EngineCore utility RPC exposed by the HTTP API. Workers keep the
+        normal metadata-driven behavior and do not need a switch.
+        """
+        self._runtime_mode_supported = bool(
+            getattr(self.connector, "supports_runtime_mode_control", False)
+        )
+        self._runtime_mode = UCMRuntimeMode.ENABLED
+        # Set when ``runtime_mode`` was present but invalid, so the state API
+        # can distinguish "fell back to enabled" from "configured enabled".
+        self._runtime_mode_config_error: Optional[str] = None
+        self._runtime_mode_bypassed_request_ids: set[str] = set()
+        if role != KVConnectorRole.SCHEDULER:
+            return
+        if not self._runtime_mode_supported:
+            logger.warning(
+                "Online runtime mode control is not supported by %s; "
+                "the runtime switch will report supported=false.",
+                type(self.connector).__name__,
+            )
+            return
+        try:
+            self._runtime_mode = resolve_runtime_mode_setting(self.launch_config)
+        except ValueError as exc:
+            self._runtime_mode_config_error = str(exc)
+            logger.warning(
+                "Invalid UCM runtime_mode configuration (%s); keeping UCM enabled.",
+                exc,
+            )
+        self._report_runtime_mode_metric()
+
+    def _report_runtime_mode_metric(self) -> None:
+        ucmmetrics.update_stats(
+            {"connector_runtime_mode": mode_gauge_value(self._runtime_mode)}
+        )
+
+    def _runtime_mode_dp_rank(self) -> Optional[int]:
+        vllm_config = getattr(self, "_vllm_config", None)
+        parallel = getattr(vllm_config, "parallel_config", None)
+        if parallel is None:
+            return None
+        try:
+            return int(cache_dp_index(parallel))
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+    def get_runtime_mode_state(self) -> dict:
+        """Return the scheduler-side runtime switch state for EngineCore RPC."""
+        connector = getattr(self, "connector", None)
+        mode = getattr(self, "_runtime_mode", UCMRuntimeMode.ENABLED)
+        return {
+            "engine_id": getattr(self, "engine_id", None),
+            "dp_rank": self._runtime_mode_dp_rank(),
+            "mode": mode.value,
+            "enabled": mode is UCMRuntimeMode.ENABLED,
+            "supported": bool(getattr(self, "_runtime_mode_supported", False)),
+            "connector": type(connector).__name__ if connector is not None else None,
+            "config_error": getattr(self, "_runtime_mode_config_error", None),
+        }
+
+    def set_runtime_mode(self, enabled: bool) -> dict:
+        """Update the in-memory runtime mode and return the resulting state.
+
+        This runs on the EngineCore scheduler thread (utility RPC handler) and
+        has no ``await``, so the update is atomic there. Do not call it from
+        another thread without adding synchronization.
+        """
+        if not isinstance(enabled, bool):
+            raise ValueError("'enabled' must be a boolean")
+        state = self.get_runtime_mode_state()
+        if not state["supported"]:
+            state.update(
+                {
+                    "applied": False,
+                    "detail": "the UCM connector on this engine does not "
+                    "support online runtime mode control",
+                }
+            )
+            return state
+        previous = self._runtime_mode
+        new_mode = UCMRuntimeMode.ENABLED if enabled else UCMRuntimeMode.DISABLED
+        changed = new_mode is not previous
+        self._runtime_mode = new_mode
+        if changed:
+            logger.info(
+                "UCM runtime mode switched %s -> %s", previous.name, new_mode.name
+            )
+            ucmmetrics.update_stats({"connector_runtime_mode_transitions_total": 1.0})
+        self._report_runtime_mode_metric()
+        state = self.get_runtime_mode_state()
+        state.update(
+            {
+                "applied": True,
+                "changed": changed,
+                "previous_mode": previous.value,
+            }
+        )
+        return state
 
     @property
     def requires_kv_delivery(self) -> bool:
@@ -6112,6 +6266,26 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             the number of tokens that can be loaded from the
             external KV cache beyond what is already computed.
         """
+        if (
+            getattr(self, "_runtime_mode_supported", False)
+            and getattr(self, "_runtime_mode", UCMRuntimeMode.ENABLED)
+            is UCMRuntimeMode.DISABLED
+        ):
+            # Online bypass: answer as a full external miss so vLLM keeps its
+            # normal compute path. Drop scheduler-side plans left by an earlier
+            # lookup/preemption for this request before returning the miss.
+            bypass = getattr(self.connector, "_runtime_mode_bypass_request", None)
+            if callable(bypass):
+                bypass(request)
+            if request.request_id not in self._runtime_mode_bypassed_request_ids:
+                self._runtime_mode_bypassed_request_ids.add(request.request_id)
+                ucmmetrics.update_stats(
+                    {"connector_runtime_mode_bypassed_requests_total": 1.0}
+                )
+            logger.info_once(
+                "UCM runtime mode is disabled; bypassing external cache lookup."
+            )
+            return 0, False
         external_hit_tokens, need_load = self.connector.get_num_new_matched_tokens(
             request, num_computed_tokens
         )
@@ -6183,8 +6357,10 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         Args:
             scheduler_output (SchedulerOutput): the scheduler output object.
         """
-        if getattr(scheduler_output, "finished_req_ids", None):
+        finished_req_ids = getattr(scheduler_output, "finished_req_ids", None)
+        if finished_req_ids:
             self._force_next_stats_flush = True
+            self._runtime_mode_bypassed_request_ids.difference_update(finished_req_ids)
         return self.connector.build_connector_meta(scheduler_output)
 
     @_record_connector_interface_duration

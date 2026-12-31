@@ -8,6 +8,13 @@
 #
 # Alternatively, you can still use kv_connector_extra_config in KVTransferConfig
 # for backward compatibility.
+#
+# Optional in-memory online runtime mode switch (vLLM UCMConnector with
+# ENABLE_UCM_PATCH=1). runtime_mode is the only setting: it selects the initial
+# enabled/disabled state and is changed at runtime through the engine's
+# GET/POST /v1/ucm/runtime_mode HTTP endpoint. No files are read or written.
+# See docs/docs-site/docs/en/user-guide/observability/runtime-mode.md
+# runtime_mode: "enabled"             # enabled | disabled (default: enabled)
 
 ucm_connectors:
   - ucm_connector_name: "UcmPipelineStore"
