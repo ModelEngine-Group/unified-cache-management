@@ -415,7 +415,8 @@ struct LoopDevice final : Device {
     {
         REQUIRE(mr.addr && mr.size &&
                 (mr.memoryType == kv::MemoryType::HOST ||
-                 mr.memoryType == kv::MemoryType::HOST_PINNED));
+                 mr.memoryType == kv::MemoryType::HOST_PINNED ||
+                 mr.memoryType == kv::MemoryType::DEVICE));
         auto region = std::make_unique<LoopRegion>(peer);
         {
             std::lock_guard<std::mutex> guard(peer.mutex);

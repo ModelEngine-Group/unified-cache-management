@@ -66,9 +66,9 @@ Relative `view.config_path` values resolve from the working directory. When adap
 | Option | Default | Effect |
 | --- | --- | --- |
 | `provider.type` | `FAKE` | Select `FAKE` for in-memory storage, `cpu_roce` for verbs or `aiv_roce` for Ascend. |
-| `memory.type` | `host` for `cpu_roce` | Select `host`, `cuda` or `ascend`. CUDA and Ascend CPU-RoCE backends are reserved and currently return `UNSUPPORTED`. |
-| `memory.device.type` | `auto` | Reserved Ascend device family selector. Accepts `auto`, `a2`, `a3` or `a5`. |
-| `transport.device_id` | -1 | Logical ACL device ID for AIV-RoCE. The default uses the current context. |
+| `memory.type` | `host` for `cpu_roce` | Select `host`, `cuda` or `ascend`. CPU-RoCE supports all three memory backends. CUDA and Ascend device registration still require a peer-memory capable RoCE device. |
+| `memory.device.type` | `auto` | Ascend device family selector. Accepts `auto`, `a2`, `a3` or `a5` when `memory.type=ascend`. |
+| `transport.device_id` | -1 | Logical device ID for accelerator memory. The default uses the current context. |
 | `io.send.core.num`, `io.prepare.cores.per.send.core`, `io.response.core.num` | 1, 2, 1 | Send threads, workers per sender and response threads. |
 | `batch.io.num`, `sge.group.capacity` | 16, 1024 | Entries per command and slots per group. Group capacity ranges from 32 to 1024. |
 | `max.inflight.wqe`, `max.inflight.node` | 8192, 32 | Shared command and node credits. Use -1 for unlimited nodes. |
@@ -80,7 +80,7 @@ Relative `view.config_path` values resolve from the working directory. When adap
 | `wait_timeout_ms` | 100 | Caller wait limit when the timeout argument is zero. |
 
 The enabled provider and memory combinations are explicit. `FAKE` uses `host` memory,
-`cpu_roce` uses `host` memory, and `aiv_roce` uses `ascend` memory. The following
+`cpu_roce` supports `host`, `cuda` and `ascend` memory, and `aiv_roce` uses `ascend` memory. The following
 combinations are reserved and currently return `UNSUPPORTED`: `cuda_roce` with `cuda`,
 `aiv_ub` with `ascend`, and `aicpu_ub` with `ascend`. Any other provider and memory
 pair is rejected by configuration parsing. Set `memory.type` even when the default would
@@ -107,7 +107,7 @@ The [provider directory](src/provider/) separates implementations by device and 
 | Module | Current support |
 | --- | --- |
 | [fake](src/provider/fake/) | In-memory backend for local tests. |
-| [cpu_roce](src/provider/cpu_roce/) | Host RoCE implementation using libibverbs. |
+| [cpu_roce](src/provider/cpu_roce/) | CPU RoCE implementation using libibverbs, with host, CUDA and Ascend application-memory registration backends. |
 | [aiv_roce](src/provider/aiv_roce/) | Optional Ascend C sender with HCCP queue and memory registration support. |
 | [aiv_ub](src/provider/aiv_ub/) and [aicpu_ub](src/provider/aicpu_ub/) | UB sources kept outside the host build. Both use [ub_common](src/provider/ub_common/). |
 

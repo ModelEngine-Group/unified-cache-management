@@ -608,10 +608,8 @@ Status ParseConfig(const kv::KvClientConfig& input, RuntimeConfig& out)
             return Status::Error(StatusCode::INVALID_ARGUMENT,
                                  "aiv_roce requires memory.type=ascend");
         }
-        if ((parsed.providerType == kv::TransProviderType::FAKE &&
-             parsed.memoryBackend.type != MemoryBackendType::HOST) ||
-            (parsed.providerType == kv::TransProviderType::CPU_ROCE &&
-             parsed.memoryBackend.type != MemoryBackendType::HOST)) {
+        if (parsed.providerType == kv::TransProviderType::FAKE &&
+            parsed.memoryBackend.type != MemoryBackendType::HOST) {
             return Status::Error(StatusCode::UNSUPPORTED, "selected memory backend is not enabled");
         }
         if (parsed.providerType != kv::TransProviderType::FAKE &&
@@ -619,11 +617,13 @@ Status ParseConfig(const kv::KvClientConfig& input, RuntimeConfig& out)
             parsed.providerType != kv::TransProviderType::AIV_ROCE) {
             return Status::Error(StatusCode::UNSUPPORTED, "device provider is disabled");
         }
-        if (parsed.providerType == kv::TransProviderType::AIV_ROCE) {
+        if (parsed.providerType == kv::TransProviderType::AIV_ROCE ||
+            (parsed.providerType == kv::TransProviderType::CPU_ROCE &&
+             parsed.memoryBackend.type != MemoryBackendType::HOST)) {
             auto select = [&](int id) {
                 if (id == -1) { return; }
                 if (id < 0 || (parsed.deviceId != -1 && id != parsed.deviceId)) {
-                    throw std::invalid_argument("conflicting AIV device IDs");
+                    throw std::invalid_argument("conflicting device IDs");
                 }
                 parsed.deviceId = id;
             };
@@ -659,7 +659,9 @@ Status KvClientConfig::LoadFromFile(const std::string& file, KvClientConfig& con
             loaded.attrs["provider.type"] = kvclient::ProviderName(parsed.providerType);
             for (auto& dst : loaded.transportConfigs) {
                 dst.providerType = parsed.providerType;
-                if (parsed.providerType == kv::TransProviderType::AIV_ROCE) {
+                if (parsed.providerType == kv::TransProviderType::AIV_ROCE ||
+                    (parsed.providerType == kv::TransProviderType::CPU_ROCE &&
+                     parsed.memoryBackend.type != kvclient::MemoryBackendType::HOST)) {
                     dst.deviceId = parsed.deviceId;
                 }
             }

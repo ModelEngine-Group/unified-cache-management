@@ -49,6 +49,7 @@ bool missingBadWr{};
 unsigned failDeregAt{};
 ibv_qp_state failTransition = IBV_QPS_UNKNOWN;
 std::vector<ibv_sge> sent;
+void* lastRegistrationAddress{};
 
 void Emit(ibv_async_event event)
 {
@@ -180,8 +181,9 @@ int ibv_dealloc_pd(ibv_pd*)
     return 0;
 }
 
-ibv_mr* ibv_reg_mr(ibv_pd*, void*, std::size_t length, int access)
+ibv_mr* ibv_reg_mr(ibv_pd*, void* address, std::size_t length, int access)
 {
+    lastRegistrationAddress = address;
     if (length == kSqDepth * kMaxRequest) {
         REQUIRE(!access);
         if (failRegister) { return nullptr; }
@@ -344,6 +346,13 @@ void CheckLifetime(Device& device)
     REQUIRE(device.Register(memory, mr).code == StatusCode::INVALID_ARGUMENT);
     memory.size = reply.size();
     REQUIRE(device.Register(memory, mr).ok() && mr->rkey == 42);
+    MemoryRegion deviceMemory = memory;
+    deviceMemory.memoryType = kv::MemoryType::DEVICE;
+    deviceMemory.addr = 0x100000000ULL;
+    std::unique_ptr<Region> deviceMr;
+    REQUIRE(device.Register(deviceMemory, deviceMr).ok() &&
+            lastRegistrationAddress == reinterpret_cast<void*>(deviceMemory.addr));
+    REQUIRE(deviceMr->Deregister());
     failDereg = true;
     REQUIRE(!mr->Deregister() && mr->rkey == 42);
     failDereg = false;

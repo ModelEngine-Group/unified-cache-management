@@ -12,5 +12,7 @@ struct CpuRoceProviderImpl;
 // Host backend used by CpuRoceProvider. The provider keeps the transport-specific
 // state and lifetime lock, while this adapter owns the host memory operations.
 std::unique_ptr<HostMemoryBackend> MakeCpuRoceHostMemoryBackend(CpuRoceProviderImpl&);
+std::unique_ptr<CudaMemoryBackend> MakeCpuRoceCudaMemoryBackend(CpuRoceProviderImpl&);
+std::unique_ptr<AscendMemoryBackend> MakeCpuRoceAscendMemoryBackend(CpuRoceProviderImpl&);
 
 }  // namespace kvclient

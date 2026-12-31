@@ -42,7 +42,7 @@ Status KvClientInstance::Init(const kv::KvClientConfig& config)
             if (settings.providerType == kv::TransProviderType::FAKE) {
                 provider_ = std::make_unique<FakeProvider>();
             } else if (settings.providerType == kv::TransProviderType::CPU_ROCE) {
-                provider_ = std::make_unique<CpuRoceProvider>();
+                provider_ = std::make_unique<CpuRoceProvider>(settings.memoryBackend);
 #ifdef KVCLIENT_ENABLE_AIV_ROCE
             } else if (settings.providerType == kv::TransProviderType::AIV_ROCE) {
                 provider_.reset(new AivRoceProvider(settings.deviceId));

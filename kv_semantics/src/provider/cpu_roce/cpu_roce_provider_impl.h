@@ -6,6 +6,7 @@
 #include <bitset>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -80,15 +81,18 @@ struct CpuRoceProviderImpl {
         std::thread thread;
     };
     struct Allocation {
-        std::size_t bytes;
-        MemType type;
+        std::size_t bytes{};
+        MemType type{};
+        MemAddr address{};
+        std::function<Status()> release;
     };
 
     // Lifetime protects the ports and layout from shutdown while the public API is in use.
     // No registry lock is held over TCP setup or an acquisition of Connection::lock.
     std::shared_mutex lifetime;
     std::unordered_map<void*, Allocation> allocations;
-    std::unique_ptr<HostMemoryBackend> memoryBackend;
+    MemoryBackendConfig memoryConfig{};
+    std::unique_ptr<MemoryBackend> memoryBackend;
     std::vector<Port> ports;
     std::unique_ptr<Response[]> responses;
     ConnectionOptions options;

@@ -66,7 +66,7 @@ cmake --build build/kvclient-mooncake --target kvclient_mooncake_abi -j8
 | [completion](completion_ut.cc) | 命令槽绑定、QP 超时置错、保活结算、回收一次、乱序切片和整子任务错误优先级 |
 | [instance](instance_ut.cc) | 启动回滚、并发启停、注册转发及返回值、重启和重复停机 |
 | [fake](fake_ut.cc) | 内存、环合法性、线程启动失败清理、MR 批量一致性、协商、QP 错误、事件去重 |
-| [CPU-RoCE Provider](cpu_roce_ut.cc) | 真实 BufferManager 和 CPU 发送及轮询线程、握手边界、两端口的 MR 选择、失败清理与重启 |
+| [CPU-RoCE Provider](cpu_roce_ut.cc) | 真实 BufferManager 和 CPU 发送及轮询线程、握手边界、两端口的 MR 选择、Host/CUDA/Ascend 后端注册、失败清理与重启 |
 | [Buffer 编解码](buffer_codec_ut.cc) / [协议比对](buffer_protocol_ut.cc) | 独立字节样例检查 SQE、CQE、位图和逐项失败，另用协议请求逐字节核对 SQE |
 | [verbs 驱动](verbs_device_driver_ut.cc) / [真实库](verbs_device_ut.cc) | 启用硬件构建时运行。前者替换 verbs C 接口验证驱动行为，后者链接真实库验证无匹配设备的返回值 |
 | [cpu_roce](cpu_roce_contract_test.cc) / [aiv_roce](aiv_roce_contract_test.cc) | 具体类的 Host 链接桩、虚接口、析构和 AIV 空输入入口。此项不证明真机行为 |

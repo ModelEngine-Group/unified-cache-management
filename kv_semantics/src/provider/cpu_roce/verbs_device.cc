@@ -579,7 +579,8 @@ public:
     {
         if (adapter_->fatal || adapter_->stopping) { return {StatusCode::CONNECTION_ERROR, {}}; }
         if (memory.memoryType != kv::MemoryType::HOST &&
-            memory.memoryType != kv::MemoryType::HOST_PINNED) {
+            memory.memoryType != kv::MemoryType::HOST_PINNED &&
+            memory.memoryType != kv::MemoryType::DEVICE) {
             return {StatusCode::BUFFER_NOT_SUPPORTED, {}};
         }
         if (!memory.addr || !memory.size ||

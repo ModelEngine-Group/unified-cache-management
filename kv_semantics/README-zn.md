@@ -55,9 +55,9 @@ cmake --install build/host --prefix "$PWD/build/sdk"
 | 配置项 | 默认值 | 含义 |
 | --- | --- | --- |
 | `provider.type` | `FAKE` | 内存后端选 `FAKE`，verbs 后端选 `cpu_roce`，昇腾后端选 `aiv_roce`。 |
-| `memory.type` | `cpu_roce` 时为 `host` | 可选 `host`、`cuda` 或 `ascend`。CUDA 和 Ascend CPU-RoCE 后端暂只保留接口并返回 `UNSUPPORTED`。 |
-| `memory.device.type` | `auto` | 预留的昇腾设备族选择项，可选 `auto`、`a2`、`a3` 或 `a5`。 |
-| `transport.device_id` | -1 | AIV-RoCE 使用的 ACL 逻辑设备号。默认沿用当前上下文。 |
+| `memory.type` | `cpu_roce` 时为 `host` | 可选 `host`、`cuda` 或 `ascend`。CPU-RoCE 三种内存后端都可选，CUDA 和 Ascend 设备注册仍要求 RoCE 网卡支持相应的 peer-memory。 |
+| `memory.device.type` | `auto` | `memory.type=ascend` 时可选择昇腾设备族，可选 `auto`、`a2`、`a3` 或 `a5`。 |
+| `transport.device_id` | -1 | 加速器内存使用的逻辑设备号。默认沿用当前上下文。 |
 | `io.send.core.num`、`io.prepare.cores.per.send.core`、`io.response.core.num` | 1、2、1 | 发送线程数、每个发送线程的 Worker 数和响应扫描线程数。 |
 | `batch.io.num`、`sge.group.capacity` | 16、1024 | 每条命令的 IO 上限和每组槽位数。组容量可取 32 至 1024。 |
 | `max.inflight.wqe`、`max.inflight.node` | 8192、32 | 实例共享的命令和节点额度。节点数设为 -1 表示不限。 |
@@ -68,7 +68,7 @@ cmake --install build/host --prefix "$PWD/build/sdk"
 | `busy.duration.s` | 1 | 对端明确返回忙后，等待该时长再重试一次。 |
 | `wait_timeout_ms` | 100 | 调用方传入的等待超时为零时使用的时限。 |
 
-Provider 与 memory 的启用组合是固定的。`FAKE` 使用 `host`，`cpu_roce` 使用 `host`，
+Provider 与 memory 的启用组合是固定的。`FAKE` 使用 `host`，`cpu_roce` 支持 `host`、`cuda` 和 `ascend`，
 `aiv_roce` 使用 `ascend`。`cuda_roce` + `cuda`、`aiv_ub` + `ascend` 和
 `aicpu_ub` + `ascend` 目前只保留接口，会返回 `UNSUPPORTED`。其他 Provider 与 memory
 组合会在配置解析阶段拒绝。即使默认值已经正确，也建议显式写出 `memory.type`，方便确认部署组合。
@@ -92,7 +92,7 @@ kvns demo 7 8
 | 模块 | 当前支持情况 |
 | --- | --- |
 | [fake](src/provider/fake/) | 本地测试使用的内存后端。 |
-| [cpu_roce](src/provider/cpu_roce/) | 使用 libibverbs 的 Host RoCE 实现。 |
+| [cpu_roce](src/provider/cpu_roce/) | 使用 libibverbs 的 CPU RoCE 实现，支持 Host、CUDA 和 Ascend 应用内存注册后端。 |
 | [aiv_roce](src/provider/aiv_roce/) | 可选的 Ascend C 发送算子，使用 HCCP 创建队列和注册内存。 |
 | [aiv_ub](src/provider/aiv_ub/) 和 [aicpu_ub](src/provider/aicpu_ub/) | 保留 UB 源码，均使用 [ub_common](src/provider/ub_common/)，未纳入 Host 构建。 |
 

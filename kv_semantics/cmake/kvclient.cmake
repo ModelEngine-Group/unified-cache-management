@@ -18,6 +18,9 @@ endif()
 add_library(kvclient_common INTERFACE)
 target_compile_features(kvclient_common INTERFACE cxx_std_17)
 target_include_directories(kvclient_common INTERFACE include)
+if(CMAKE_DL_LIBS)
+    target_link_libraries(kvclient_common INTERFACE ${CMAKE_DL_LIBS})
+endif()
 
 # Each translation unit includes just one header, without a PCH or unity build.
 function(kvclient_probe target)
