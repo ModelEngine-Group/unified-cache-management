@@ -2,7 +2,7 @@
 
 # KVClient 使用指南
 
-[English](../../en/guide/kv-client-user-guide.md) · [架构](kv-client-design-zn.md) · [编译选项](../../../README-zn.md)
+[English](../../en/guide/kv-client-user-guide.md) · [编译选项](../../../README-zn.md)
 
 ## 快速开始
 

@@ -2,7 +2,7 @@
 
 # KVClient user guide
 
-[中文](../../zh/guide/kv-client-user-guide-zn.md) · [Architecture](kv-client-design.md) · [Build options](../../../README.md)
+[中文](../../zh/guide/kv-client-user-guide-zn.md) · [Build options](../../../README.md)
 
 ## Quick start
 

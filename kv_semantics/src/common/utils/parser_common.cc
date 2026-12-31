@@ -219,9 +219,7 @@ TransProviderType ParseConfigTransProviderType(std::string value)
     if (value == "AIV_ROCE" || value == "AIV-ROCE" || value == "NPU-ROCE") {
         return TransProviderType::AIV_ROCE;
     }
-    if (value == "CUDA_ROCE" || value == "CUDA-ROCE") {
-        return TransProviderType::CUDA_ROCE;
-    }
+    if (value == "CUDA_ROCE" || value == "CUDA-ROCE") { return TransProviderType::CUDA_ROCE; }
     if (value == "AIV" || value == "AIV_UB") { return TransProviderType::AIV_UB; }
     if (value == "AICPU" || value == "AICPU_UB") { return TransProviderType::AICPU_UB; }
     return TransProviderType::UNSUPPORTED;

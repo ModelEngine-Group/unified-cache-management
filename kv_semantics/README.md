@@ -2,7 +2,7 @@
 
 # KVClient
 
-[简体中文](README-zn.md) · [User guide](docs/en/guide/kv-client-user-guide.md) · [Architecture](docs/en/guide/kv-client-design.md) · [Tests](tests/README.md)
+[简体中文](README-zn.md) · [User guide](docs/en/guide/kv-client-user-guide.md) · [Tests](tests/README.md)
 
 KVClient provides asynchronous store, query, load and delete operations for registered memory.
 Start in `kv_semantics/`. This directory builds and runs on its own. The in-memory provider

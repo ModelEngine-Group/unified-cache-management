@@ -202,15 +202,7 @@ enum class Protocol {
 
 // AICPU_UB and AIV_UB select the UB backends. Keep their values distinct from RoCE.
 // CUDA_ROCE is reserved for the future CUDA sender and is currently unsupported.
-enum class TransProviderType {
-    AICPU_UB,
-    FAKE,
-    AIV_UB,
-    UNSUPPORTED,
-    CPU_ROCE,
-    AIV_ROCE,
-    CUDA_ROCE
-};
+enum class TransProviderType { AICPU_UB, FAKE, AIV_UB, UNSUPPORTED, CPU_ROCE, AIV_ROCE, CUDA_ROCE };
 
 struct NodeEndpoint {
     std::string ip;

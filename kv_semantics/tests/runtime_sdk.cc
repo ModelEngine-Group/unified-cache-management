@@ -47,8 +47,8 @@ void Lifecycle()
     invalidSource.attrs["refresh.interval.minute"] = "4294967295";
     REQUIRE(sdk->Init(invalidSource).code == StatusCode::INVALID_ARGUMENT);
     config.attrs["sge.group.capacity"] = "1024";
-    for (const auto* backend : {"aiv_roce", "NPU-RoCE", "cuda_roce", "aiv_ub", "aicpu_ub",
-                               "AIV", "AICPU"}) {
+    for (const auto* backend :
+         {"aiv_roce", "NPU-RoCE", "cuda_roce", "aiv_ub", "aicpu_ub", "AIV", "AICPU"}) {
         config.attrs["provider.type"] = backend;
         REQUIRE(sdk->Init(config).code == StatusCode::UNSUPPORTED);
     }

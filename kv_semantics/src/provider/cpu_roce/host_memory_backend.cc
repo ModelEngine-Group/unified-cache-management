@@ -1,11 +1,11 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "host_memory_backend.h"
 #include <limits>
 #include <new>
 #include "buffer/host_wire.h"
 #include "cpu_roce_provider_impl.h"
-#include "host_memory_backend.h"
 
 namespace kvclient {
 namespace {
@@ -27,9 +27,7 @@ public:
 
     Status Init(const MemoryBackendConfig& config) override
     {
-        if (config.type != MemoryBackendType::HOST) {
-            return {StatusCode::UNSUPPORTED, {}};
-        }
+        if (config.type != MemoryBackendType::HOST) { return {StatusCode::UNSUPPORTED, {}}; }
         return Status::OK();
     }
 
@@ -41,9 +39,7 @@ public:
     {
         std::lock_guard lock(state_.memory);
         for (auto& entry : state_.registrations) {
-            if (!Deregister(entry.second->regions)) {
-                return {StatusCode::IO_ERROR, {}};
-            }
+            if (!Deregister(entry.second->regions)) { return {StatusCode::IO_ERROR, {}}; }
         }
         return Status::OK();
     }

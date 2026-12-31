@@ -222,8 +222,8 @@ void AddDestination(const kv::TransportConfig& dst, const Attrs& attrs, GlobalVi
     const auto namespaceText = Get(dst.attrs, "kvns", Get(attrs, "kvns"));
     // An omitted or empty namespace is the explicit default route. Keep it in
     // the static view so requests using HashNamespace("") have a destination.
-    const auto namespaces = namespaceText.empty() ? std::vector<std::string>{""}
-                                                  : Split(namespaceText);
+    const auto namespaces =
+        namespaceText.empty() ? std::vector<std::string>{""} : Split(namespaceText);
     for (const auto& name : namespaces) {
         auto& ids = view.kvnsViews[kv::HashNamespace(name)];
         if (std::find(ids.begin(), ids.end(), dst.nodeId) == ids.end()) {
@@ -536,8 +536,8 @@ MemoryBackendConfig ReadMemoryBackend(const Attrs& attrs, kv::TransProviderType 
         }
     }
     value.clear();
-    for (auto key : {"memory.device.type", "memory.device_type", "ascend.device.type",
-                     "ascend.device_type"}) {
+    for (auto key :
+         {"memory.device.type", "memory.device_type", "ascend.device.type", "ascend.device_type"}) {
         auto it = attrs.find(key);
         if (it == attrs.end()) { continue; }
         auto candidate = kv::ToLower(Trim(it->second));
@@ -560,8 +560,7 @@ MemoryBackendConfig ReadMemoryBackend(const Attrs& attrs, kv::TransProviderType 
             throw std::invalid_argument("unknown memory.device.type");
         }
     }
-    if (config.ascendDevice != AscendDeviceType::AUTO &&
-        config.type != MemoryBackendType::ASCEND) {
+    if (config.ascendDevice != AscendDeviceType::AUTO && config.type != MemoryBackendType::ASCEND) {
         throw std::invalid_argument("memory.device.type requires memory.type=ascend");
     }
     return config;
@@ -613,8 +612,7 @@ Status ParseConfig(const kv::KvClientConfig& input, RuntimeConfig& out)
              parsed.memoryBackend.type != MemoryBackendType::HOST) ||
             (parsed.providerType == kv::TransProviderType::CPU_ROCE &&
              parsed.memoryBackend.type != MemoryBackendType::HOST)) {
-            return Status::Error(StatusCode::UNSUPPORTED,
-                                 "selected memory backend is not enabled");
+            return Status::Error(StatusCode::UNSUPPORTED, "selected memory backend is not enabled");
         }
         if (parsed.providerType != kv::TransProviderType::FAKE &&
             parsed.providerType != kv::TransProviderType::CPU_ROCE &&

@@ -11,9 +11,9 @@
 #include <shared_mutex>
 #include <thread>
 #include "device.h"
+#include "host_memory_backend.h"
 #include "kvclient/cpu_roce_provider.h"
 #include "kvclient/memory_backend.h"
-#include "host_memory_backend.h"
 #include "kvclient/wire.h"
 #include "roce_tcp_channel.h"
 

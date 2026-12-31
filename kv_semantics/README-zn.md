@@ -2,7 +2,7 @@
 
 # KVClient
 
-[English](README.md) · [使用指南](docs/zh/guide/kv-client-user-guide-zn.md) · [架构](docs/zh/guide/kv-client-design-zn.md) · [测试](tests/README-zn.md)
+[English](README.md) · [使用指南](docs/zh/guide/kv-client-user-guide-zn.md) · [测试](tests/README-zn.md)
 
 KVClient 提供异步写入、查询、读取和删除接口，支持注册内存。进入 `kv_semantics/` 即可独立构建和运行。
 内存后端无需外部存储服务。CPU 后端使用 libibverbs，可选的 AIV 后端使用昇腾设备内存。

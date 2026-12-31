@@ -25,8 +25,7 @@ public:
     virtual Status Shutdown() = 0;
     virtual Status Malloc(std::size_t bytes, MemType, MemAddr&) = 0;
     virtual Status Free(MemType, MemAddr&) = 0;
-    virtual Status RegisterRegions(Range<const MemoryRegion>,
-                                   std::vector<RegisteredMemory>&) = 0;
+    virtual Status RegisterRegions(Range<const MemoryRegion>, std::vector<RegisteredMemory>&) = 0;
     virtual Status UnregisterRegions(Range<const RegisteredMemory>) = 0;
 };
 

@@ -1,10 +1,10 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include "ascend_memory_backend.h"
 #include <limits>
 #include <new>
 #include "aiv_roce_provider_impl.h"
-#include "ascend_memory_backend.h"
 
 namespace kvclient {
 using namespace aiv_roce;
@@ -18,11 +18,8 @@ public:
 
     Status Init(const MemoryBackendConfig& config) override
     {
-        if (config.type != MemoryBackendType::ASCEND) {
-            return {StatusCode::UNSUPPORTED, {}};
-        }
-        if (config.deviceId != -1 && state_.deviceId != -1 &&
-            config.deviceId != state_.deviceId) {
+        if (config.type != MemoryBackendType::ASCEND) { return {StatusCode::UNSUPPORTED, {}}; }
+        if (config.deviceId != -1 && state_.deviceId != -1 && config.deviceId != state_.deviceId) {
             return {StatusCode::INVALID_ARGUMENT, {}};
         }
         return Status::OK();
@@ -35,9 +32,7 @@ public:
     {
         std::lock_guard lock(state_.memory);
         for (auto& entry : state_.registrations) {
-            if (!entry.second->Deregister()) {
-                return {StatusCode::IO_ERROR, {}};
-            }
+            if (!entry.second->Deregister()) { return {StatusCode::IO_ERROR, {}}; }
         }
         state_.registrations.clear();
         return Status::OK();
@@ -55,9 +50,8 @@ public:
         auto status = Allocate(size, type, out);
         if (out.hostAddr) {
             try {
-                state_.allocations.emplace(out.hostAddr,
-                                           AivRoceProviderImpl::Allocation{size, type,
-                                                                          out.deviceAddr});
+                state_.allocations.emplace(
+                    out.hostAddr, AivRoceProviderImpl::Allocation{size, type, out.deviceAddr});
             } catch (const std::bad_alloc&) {
                 Release(type, out);
                 return {StatusCode::RESOURCE_BUSY, {}};

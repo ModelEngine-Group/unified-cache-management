@@ -221,8 +221,7 @@ void ConfigFiles()
     REQUIRE(view.kvnsViews.at(kv::HashNamespace("alpha")) == std::vector<NodeId>{7});
     write(ip, "ip.config.path=host.cfg\n");
     for (auto bad :
-         {"ip.config.path=ip.cfg", "bad",
-          "a=", "[DstConfig]\nkvns=alpha", "inference.engine=other",
+         {"ip.config.path=ip.cfg", "bad", "a=", "[DstConfig]\nkvns=alpha", "inference.engine=other",
           "client.namespace_value_sizes=a:1,a:2", "dstIpConfig=a,1", "dstIpConfig=a,65536,1"}) {
         write(file, bad);
         REQUIRE(kv::KvClientConfig::LoadFromFile(file, cfg).code == StatusCode::INVALID_ARGUMENT);

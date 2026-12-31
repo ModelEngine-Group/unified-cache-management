@@ -7,10 +7,10 @@
 #include <condition_variable>
 #include <mutex>
 #include <shared_mutex>
+#include "ascend_memory_backend.h"
 #include "device.h"
 #include "kvclient/aiv_roce_provider.h"
 #include "kvclient/memory_backend.h"
-#include "ascend_memory_backend.h"
 #include "provider/cpu_roce/roce_tcp_channel.h"
 #include "ra_path.h"
 #include "runtime.h"
