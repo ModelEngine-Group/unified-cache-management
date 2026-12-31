@@ -74,7 +74,8 @@ curl -s -X POST http://127.0.0.1:8000/v1/ucm/runtime_mode \
 - **200** with `"applied": true`: the mode was applied. The response also includes `changed` and `previous_mode`, plus all fields of a `GET` response for the resulting state.
 - **400**: invalid or conflicting request body.
 - **409** with `"applied": false`: the selected connector does not support the switch; the error body includes the current state and `supported: false`.
-- **503**: the vLLM engine client is unavailable, the EngineCore RPC failed, or it timed out (10 s).
+- **415**: `Content-Type` is not `application/json` (parameters such as `; charset=utf-8` are allowed).
+- **503**: the vLLM engine client is unavailable, the EngineCore RPC failed, or it timed out (10 s). For a multi-EngineCore client, the body distinguishes full and partial failure: `failed_engines` lists `{"index", "error"}` entries (index in `core_engines` order), `engines` contains the cores that replied successfully, and `applied` is `false`; `partial_applied`, `changed`, and `previous_mode` are included when at least one core replied. A partial fan-out is not rolled back. A 503 does not mean that no core changed: before retrying, call `GET` to check each core, or retry the same payload (POST is idempotent and converges all reachable cores). A timed-out core's state is unknown until `GET` succeeds.
 
 ## Configuration
 

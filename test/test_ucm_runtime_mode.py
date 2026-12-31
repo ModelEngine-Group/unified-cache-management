@@ -230,13 +230,16 @@ class FakeEngineClient:
 class FakeMultiCore:
     """EngineCore client exposing several cores like vLLM DP clients do."""
 
-    def __init__(self, states):
+    def __init__(self, states, failing=()):
         self.states = [dict(state) for state in states]
         self.core_engines = list(range(len(states)))
         self.calls = []
+        self.failing = set(failing)
 
     async def _call_utility_async(self, method, *args, engine):
         self.calls.append((engine, method, args))
+        if engine in self.failing:
+            raise RuntimeError("engine core is dead")
         if method == ENGINE_GET_METHOD:
             return dict(self.states[engine])
         if method == ENGINE_SET_METHOD:
@@ -327,6 +330,9 @@ class TestRuntimeModeHttpService:
         status, body = asyncio.run(service.get_state())
         assert status == 503
         assert "engine core is dead" in body["detail"]
+        assert body["failed_engines"] == [
+            {"index": 0, "error": "RuntimeError: engine core is dead"}
+        ]
 
     def test_unsupported_connector_get_ok_and_post_409(self):
         core = FakeEngineCore(
@@ -391,6 +397,61 @@ class TestRuntimeModeHttpService:
         assert body["mode"] is None
         assert len(body["engines"]) == 2
 
+    def test_multi_core_partial_failure_reports_applied_and_failed_cores(self):
+        core = FakeMultiCore(
+            [
+                _enabled_state(engine_id="engine-0", dp_rank=0),
+                _enabled_state(engine_id="engine-1", dp_rank=1),
+            ],
+            failing={1},
+        )
+        service = RuntimeModeHttpService(FakeEngineClient(core))
+        status, body = asyncio.run(service.set_mode({"enabled": False}))
+        assert status == 503
+        assert body["applied"] is False
+        assert body["partial_applied"] is True
+        assert [entry["engine_id"] for entry in body["engines"]] == ["engine-0"]
+        assert body["engines"][0]["mode"] == "disabled"
+        assert body["failed_engines"] == [
+            {"index": 1, "error": "RuntimeError: engine core is dead"}
+        ]
+        assert "failed on 1 of 2" in body["detail"]
+        assert core.states[0]["mode"] == "disabled"
+        assert core.states[1]["mode"] == "enabled"
+
+    def test_multi_core_all_failed_returns_503_without_partial_applied(self):
+        core = FakeMultiCore(
+            [
+                _enabled_state(engine_id="engine-0", dp_rank=0),
+                _enabled_state(engine_id="engine-1", dp_rank=1),
+            ],
+            failing={0, 1},
+        )
+        service = RuntimeModeHttpService(FakeEngineClient(core))
+        status, body = asyncio.run(service.set_mode({"enabled": False}))
+        assert status == 503
+        assert body["applied"] is False
+        assert body["partial_applied"] is False
+        assert "engines" not in body
+        assert [item["index"] for item in body["failed_engines"]] == [0, 1]
+
+    def test_multi_core_get_partial_failure_lists_reached_and_failed(self):
+        core = FakeMultiCore(
+            [
+                _enabled_state(engine_id="engine-0", dp_rank=0),
+                _enabled_state(engine_id="engine-1", dp_rank=1),
+            ],
+            failing={1},
+        )
+        service = RuntimeModeHttpService(FakeEngineClient(core))
+        status, body = asyncio.run(service.get_state())
+        assert status == 503
+        assert [entry["engine_id"] for entry in body["engines"]] == ["engine-0"]
+        assert body["failed_engines"] == [
+            {"index": 1, "error": "RuntimeError: engine core is dead"}
+        ]
+        assert "mode" not in body
+
     def test_missing_call_utility_api_returns_503(self):
         core = SimpleNamespace(core_engines=[object()])
         service = RuntimeModeHttpService(FakeEngineClient(core))
@@ -410,6 +471,8 @@ class TestRuntimeModeHttpService:
         status, body = asyncio.run(service.get_state())
         assert status == 503
         assert "timed out" in body["detail"]
+        assert body["failed_engines"][0]["index"] == 0
+        assert "timed out" in body["failed_engines"][0]["error"]
 
 
 # ---------------------------------------------------------------------------

@@ -74,7 +74,8 @@ curl -s -X POST http://127.0.0.1:8000/v1/ucm/runtime_mode \
 - **200** 且 `"applied": true`：切换已生效；响应还包含 `changed`、`previous_mode`，以及切换后的完整 `GET` 状态字段。
 - **400**：请求体非法或字段冲突。
 - **409** 且 `"applied": false`：当前连接器不支持该开关；响应包含当前状态和 `supported: false`。
-- **503**：vLLM engine client 不可用、EngineCore RPC 失败或超时（10 秒）。
+- **415**：`Content-Type` 不是 `application/json`（允许 `; charset=utf-8` 等参数）。
+- **503**：vLLM engine client 不可用、EngineCore RPC 失败或超时（10 秒）。多 EngineCore 的 client 会在响应体中区分全部失败与部分成功：`failed_engines` 列出 `{"index", "error"}`（`index` 为 `core_engines` 中的序号），`engines` 包含成功回复的 core，`applied` 为 `false`；至少有一个 core 回复时还会包含 `partial_applied`、`changed`、`previous_mode`。部分成功不会自动回滚。收到 503 不代表没有任何 core 已生效：重试前请先调用 `GET` 核对各 core，或用相同请求体重试（POST 幂等，会收敛所有可达 core）。超时的 core 在 `GET` 成功前状态未知。
 
 ## 配置项
 

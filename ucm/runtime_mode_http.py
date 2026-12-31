@@ -117,7 +117,7 @@ def _engine_core_of(engine_client: Any) -> Any:
 
 async def _call_engine_utility(
     engine_client: Any, method: str, *args: Any
-) -> list[Any]:
+) -> tuple[list[Any], list[dict[str, Any]], int]:
     """Call ``method`` on every EngineCore managed by this engine client.
 
     vLLM exposes those calls through ``EngineCoreClient.call_utility_async``.
@@ -125,6 +125,12 @@ async def _call_engine_utility(
     the same client; call each core explicitly so every scheduler-side switch
     is updated (``call_utility_async`` itself targets only the first core for
     some clients).
+
+    Returns ``(results, failures, total)`` where ``results`` contains the
+    successful replies in ``core_engines`` order and ``failures`` contains
+    ``{"index": <position in core_engines>, "error": <text>}`` entries. A
+    partial fan-out is reported instead of discarding the replies from the
+    cores that already completed.
     """
     core = _engine_core_of(engine_client)
     if core is None:
@@ -137,20 +143,35 @@ async def _call_engine_utility(
     engines = getattr(core, "core_engines", None)
     call_one = getattr(core, "_call_utility_async", None)
     if isinstance(engines, (list, tuple)) and len(engines) > 1 and callable(call_one):
-        coros = [call_one(method, *args, engine=engine) for engine in engines]
-        try:
-            results = await asyncio.wait_for(asyncio.gather(*coros), RPC_TIMEOUT_S)
-        except asyncio.TimeoutError as exc:
-            raise RuntimeModeRpcError(
-                503, f"UCM runtime mode RPC {method!r} timed out"
-            ) from exc
-        except Exception as exc:
-            raise RuntimeModeRpcError(
-                503,
-                f"UCM runtime mode RPC {method!r} failed: "
-                f"{type(exc).__name__}: {exc}",
-            ) from exc
-        return list(results)
+
+        async def _invoke(engine: Any) -> Any:
+            return await call_one(method, *args, engine=engine)
+
+        tasks = [asyncio.ensure_future(_invoke(engine)) for engine in engines]
+        done, pending = await asyncio.wait(tasks, timeout=RPC_TIMEOUT_S)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        results: list[Any] = []
+        failures: list[dict[str, Any]] = []
+        for index, task in enumerate(tasks):
+            if task in done and not task.cancelled():
+                exc = task.exception()
+                if exc is None:
+                    results.append(task.result())
+                else:
+                    failures.append(
+                        {"index": index, "error": f"{type(exc).__name__}: {exc}"}
+                    )
+            elif task in pending:
+                failures.append(
+                    {"index": index, "error": f"timed out after {RPC_TIMEOUT_S:g}s"}
+                )
+            else:
+                failures.append({"index": index, "error": "cancelled"})
+        return results, failures, len(engines)
 
     call = getattr(core, "call_utility_async", None)
     if not callable(call):
@@ -159,16 +180,41 @@ async def _call_engine_utility(
         )
     try:
         result = await asyncio.wait_for(call(method, *args), RPC_TIMEOUT_S)
-    except asyncio.TimeoutError as exc:
-        raise RuntimeModeRpcError(
-            503, f"UCM runtime mode RPC {method!r} timed out"
-        ) from exc
+    except asyncio.TimeoutError:
+        return [], [{"index": 0, "error": f"timed out after {RPC_TIMEOUT_S:g}s"}], 1
     except Exception as exc:
-        raise RuntimeModeRpcError(
-            503,
-            f"UCM runtime mode RPC {method!r} failed: " f"{type(exc).__name__}: {exc}",
-        ) from exc
-    return [result]
+        return [], [{"index": 0, "error": f"{type(exc).__name__}: {exc}"}], 1
+    return [result], [], 1
+
+
+def _rpc_failure_detail(method: str, failures: list[dict[str, Any]], total: int) -> str:
+    details = "; ".join(
+        f"engine[{failure['index']}]: {failure['error']}" for failure in failures
+    )
+    return (
+        f"UCM runtime mode RPC {method!r} failed on "
+        f"{len(failures)} of {total} EngineCore(s): {details}"
+    )
+
+
+def _apply_summary(states: list[Any]) -> dict[str, Any]:
+    """Summarize ``applied`` / ``changed`` / ``previous_mode`` for replies."""
+    raw_states = [state for state in states if isinstance(state, dict)]
+    applied = bool(raw_states) and all(
+        state.get("applied") is True for state in raw_states
+    )
+    changed = any(bool(state.get("changed")) for state in raw_states)
+    previous_modes = {
+        state.get("previous_mode")
+        for state in raw_states
+        if state.get("previous_mode") is not None
+    }
+    previous_mode = next(iter(previous_modes)) if len(previous_modes) == 1 else None
+    return {
+        "applied": applied,
+        "changed": changed,
+        "previous_mode": previous_mode,
+    }
 
 
 def _aggregate_states(states: list[Any]) -> dict[str, Any]:
@@ -228,9 +274,22 @@ class RuntimeModeHttpService:
         if client is None:
             return 503, {"detail": "vLLM engine client is unavailable"}
         try:
-            states = await _call_engine_utility(client, ENGINE_GET_METHOD)
+            states, failures, total = await _call_engine_utility(
+                client, ENGINE_GET_METHOD
+            )
         except RuntimeModeRpcError as exc:
             return exc.response()
+        if failures:
+            body: dict[str, Any] = {
+                "detail": _rpc_failure_detail(ENGINE_GET_METHOD, failures, total),
+                "failed_engines": failures,
+            }
+            if states:
+                try:
+                    body["engines"] = _aggregate_states(states)["engines"]
+                except ValueError:
+                    pass
+            return 503, body
         try:
             return 200, _aggregate_states(states)
         except ValueError as exc:
@@ -248,35 +307,42 @@ class RuntimeModeHttpService:
         if client is None:
             return 503, {"detail": "vLLM engine client is unavailable"}
         try:
-            states = await _call_engine_utility(
+            states, failures, total = await _call_engine_utility(
                 client, ENGINE_SET_METHOD, mode is UCMRuntimeMode.ENABLED
             )
         except RuntimeModeRpcError as exc:
             return exc.response()
+        if failures:
+            body = {
+                "detail": _rpc_failure_detail(ENGINE_SET_METHOD, failures, total),
+                "applied": False,
+                "partial_applied": False,
+                "failed_engines": failures,
+            }
+            if states:
+                try:
+                    aggregated = _aggregate_states(states)
+                except ValueError as exc:
+                    body["detail"] += f"; invalid EngineCore state: {exc}"
+                else:
+                    summary = _apply_summary(states)
+                    raw_states = [state for state in states if isinstance(state, dict)]
+                    body["engines"] = aggregated["engines"]
+                    body["partial_applied"] = any(
+                        state.get("applied") is True for state in raw_states
+                    )
+                    body["changed"] = summary["changed"]
+                    body["previous_mode"] = summary["previous_mode"]
+            return 503, body
         try:
             body = _aggregate_states(states)
         except ValueError as exc:
             return 500, {"detail": str(exc)}
 
+        summary = _apply_summary(states)
         raw_states = [state for state in states if isinstance(state, dict)]
-        applied = bool(raw_states) and all(
-            state.get("applied") is True for state in raw_states
-        )
-        changed = any(bool(state.get("changed")) for state in raw_states)
-        previous_modes = {
-            state.get("previous_mode")
-            for state in raw_states
-            if state.get("previous_mode") is not None
-        }
-        previous_mode = next(iter(previous_modes)) if len(previous_modes) == 1 else None
-        body.update(
-            {
-                "applied": applied,
-                "changed": changed,
-                "previous_mode": previous_mode,
-            }
-        )
-        if not applied:
+        body.update(summary)
+        if not summary["applied"]:
             details = {
                 str(state.get("detail")) for state in raw_states if state.get("detail")
             }
