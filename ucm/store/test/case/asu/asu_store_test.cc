@@ -290,8 +290,6 @@ UC::Detail::Dictionary MakeBaseConfig()
     config.SetNumber("block_size", std::size_t{64});
     config.SetNumber("asu_wait_timeout_ms", std::uint64_t{1000});
     config.SetNumber("asu_query_timeout_ms", std::uint64_t{500});
-    config.SetNumber("asu_client_max_inflight_tasks", std::uint64_t{16});
-    config.SetNumber("asu_transport_max_inflight_tasks", std::uint64_t{16});
     config.Set("asu_trans_provider_backend", std::string{"fake"});
     return config;
 }
@@ -621,6 +619,8 @@ TEST(UCAsuStoreTest, ParsesKvNamespaces)
         EXPECT_EQ(state->queryNamespaces, std::vector<std::string>{expected});
     };
     check("");
+    config.Set("kv_ns_ids", std::string{});
+    check("");
     config.Set("kv_ns_ids", std::string{"100"});
     check("100");
     config.Set("kv_ns_ids", NamespaceMap{
@@ -631,6 +631,11 @@ TEST(UCAsuStoreTest, ParsesKvNamespaces)
     check("100");
     config.Set("unique_id", std::string{"prod_fawa_wa"});
     check("101");
+    config.Set("kv_ns_ids", NamespaceMap{
+                                {"fa", "100"},
+                                {"wa", ""   }
+    });
+    check("");
 }
 
 TEST(UCAsuStoreTest, RejectsInvalidNamespaceBeforeClientInit)
@@ -639,15 +644,13 @@ TEST(UCAsuStoreTest, RejectsInvalidNamespaceBeforeClientInit)
     const auto state = UseFakeClient(store);
     auto config = MakeBaseConfig();
     config.Set("asu_ids", std::vector<ssize_t>{1001});
-    config.Set("kv_ns_ids", std::string{});
-    EXPECT_TRUE(store.Setup(config).Failure());
     config.Set("kv_ns_ids", std::vector<ssize_t>{100, 101});
     EXPECT_TRUE(store.Setup(config).Failure());
     config.Set("kv_ns_ids", NamespaceMap{
                                 {"fa", "100"},
-                                {"wa", ""   }
+                                {"wa", "101"}
     });
-    for (const auto* id : {"fa", "engine_", "engine_missing", "engine_wa"}) {
+    for (const auto* id : {"fa", "engine_", "engine_missing"}) {
         config.Set("unique_id", std::string{id});
         EXPECT_TRUE(store.Setup(config).Failure()) << id;
     }
@@ -723,25 +726,21 @@ TEST(UCAsuStoreTest, PropagatesMaxErrorCountToTransport)
     EXPECT_EQ(transportConfig.maxErrorCount, std::uint32_t{7});
 }
 
-TEST(UCAsuStoreTest, PropagatesSeparateMaxInflightTasks)
+TEST(UCAsuStoreTest, PropagatesBatchSettings)
 {
     UC::AsuStore::AsuStore store;
     auto state = UseFakeClient(store);
     auto config = MakeBaseConfig();
     config.Set("asu_ids", std::vector<ssize_t>{1001});
-    config.SetNumber("asu_client_max_inflight_tasks", std::uint64_t{17});
     config.Set("asu_use_batch_io_for_single_key", false);
-    config.SetNumber("asu_transport_max_inflight_tasks", std::uint64_t{23});
     config.SetNumber("asu_completion_poll_spin_limit", std::uint64_t{19});
 
     ASSERT_TRUE(store.Setup(config).Success());
     ASSERT_FALSE(state->initConfigs.empty());
 
     const auto asuConfig = UC::AsuStore::BuildKvClientConfig(state->initConfigs.back());
-    EXPECT_EQ(asuConfig.maxInflightTasks, std::uint32_t{17});
     EXPECT_FALSE(asuConfig.useBatchIoForSingleKey);
     ASSERT_EQ(asuConfig.transportConfigs.size(), std::size_t{1});
-    EXPECT_EQ(asuConfig.transportConfigs.front().maxInflightTasks, std::uint32_t{23});
     EXPECT_EQ(asuConfig.transportConfigs.front().completionPollSpinLimit, std::size_t{19});
 }
 
@@ -905,24 +904,6 @@ TEST(UCAsuStoreTest, RejectsAsuIntegerOverflow)
         UC::AsuStore::AsuStore store;
         auto config = MakeBaseConfig();
         config.Set("asu_ids", std::vector<ssize_t>{1001});
-        config.SetNumber("asu_client_max_inflight_tasks",
-                         std::uint64_t{std::numeric_limits<std::uint32_t>::max()} + 1);
-
-        EXPECT_TRUE(store.Setup(config).Failure());
-    }
-    {
-        UC::AsuStore::AsuStore store;
-        auto config = MakeBaseConfig();
-        config.Set("asu_ids", std::vector<ssize_t>{1001});
-        config.SetNumber("asu_transport_max_inflight_tasks",
-                         std::uint64_t{std::numeric_limits<std::uint32_t>::max()} + 1);
-
-        EXPECT_TRUE(store.Setup(config).Failure());
-    }
-    {
-        UC::AsuStore::AsuStore store;
-        auto config = MakeBaseConfig();
-        config.Set("asu_ids", std::vector<ssize_t>{1001});
         config.SetNumber("block_size",
                          std::uint64_t{std::numeric_limits<std::uint32_t>::max()} + 1);
 
@@ -932,7 +913,7 @@ TEST(UCAsuStoreTest, RejectsAsuIntegerOverflow)
 
 TEST(UCAsuStoreTest, SchedulerTransportsUseDeviceZero)
 {
-    const std::vector<std::string> backends{"aicpu", "aiv", "fake"};
+    const std::vector<std::string> backends{"aicpu", "aiv", "fake", "cpu_roce", "aiv_roce"};
     for (const auto& backend : backends) {
         UC::AsuStore::AsuStore store;
         auto state = UseFakeClient(store);
@@ -1295,7 +1276,7 @@ TEST(UCAsuStoreTest, ClientModeConfigPathSmoke)
     {
         std::ofstream configFile{kConfigPath};
         ASSERT_TRUE(configFile.is_open());
-        configFile << "clientId=asu-store-test\n";
+        configFile << "provider.type=cpu_roce\n";
         configFile << "transport.asuIds=1001,1002\n";
         configFile << "wait_timeout_ms=1000\n";
     }
@@ -1303,7 +1284,7 @@ TEST(UCAsuStoreTest, ClientModeConfigPathSmoke)
     UC::AsuStore::AsuStore store;
     UseFakeClient(store);
     auto config = MakeBaseConfig();
-    config.Set("asu_trans_provider_backend", std::string{"aicpu"});
+    config.Set("asu_trans_provider_backend", std::string{"cpu_roce"});
     config.Set("asu_config_path", std::string{kConfigPath});
     std::array<std::byte, kv::kAlignmentBytes> buffer{};
     RegisterPersistentRanges(config, {
@@ -1324,16 +1305,15 @@ TEST(UCAsuStoreTest, TransportModeConfigPathSmoke)
     {
         std::ofstream configFile{kConfigPath};
         ASSERT_TRUE(configFile.is_open());
-        configFile << "nodeId=1001\n";
-        configFile << "nodeName=asu-store-test\n";
-        configFile << "endpoint=127.0.0.1:12345:tcp\n";
-        configFile << "maxInflightTasks=16\n";
+        configFile << "provider.type=cpu_roce\n";
+        configFile << "transport.asuIds=1001\n";
+        configFile << "asuInfo.1001=127.0.0.1:12345:tcp\n";
     }
 
     UC::AsuStore::AsuStore store;
     UseFakeClient(store);
     auto config = MakeBaseConfig();
-    config.Set("asu_trans_provider_backend", std::string{"aicpu"});
+    config.Set("asu_trans_provider_backend", std::string{"cpu_roce"});
     config.Set("asu_mode", std::string{"transport"});
     config.Set("asu_config_path", std::string{kConfigPath});
     std::array<std::byte, kv::kAlignmentBytes> buffer{};
@@ -1992,13 +1972,14 @@ TEST(UCAsuSharedClientTest, LoadsClientFileOnceAndPreservesTransportNamespaces)
     {
         std::ofstream file{path};
         ASSERT_TRUE(file.is_open());
-        file << "transport.asuIds=501,502\n"
+        file << "provider.type=cpu_roce\n"
+                "transport.asuIds=501,502\n"
                 "transport.kv_ns_id=999\n"
                 "asuInfo.501=127.0.0.1:19001:tcp\n"
                 "asuInfo.502=127.0.0.2:19002:tcp\n";
     }
     auto faConfig = MakeSharedConfig("fa");
-    faConfig.Set("asu_trans_provider_backend", std::string{"aicpu"});
+    faConfig.Set("asu_trans_provider_backend", std::string{"cpu_roce"});
     faConfig.Set("asu_config_path", path.string());
     auto waConfig = faConfig;
     waConfig.Set("unique_id", std::string{"engine_fawa_wa"});

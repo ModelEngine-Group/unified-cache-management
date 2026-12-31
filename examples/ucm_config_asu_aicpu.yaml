@@ -39,7 +39,7 @@ ucm_connectors:
       #   wa: "101"
       # Keys match the nonempty text after the last '_' in unique_id
       # exactly (case-sensitive, no wildcards or '_' in the suffix).
-      # Omitting kv_ns_ids uses the transport's configured kv_ns_id or 0.
+      # Omitting kv_ns_ids uses the empty namespace as the default route.
       asu_sc: false
 
       asu_router_type: "RING_HASH"
@@ -49,8 +49,6 @@ ucm_connectors:
       asu_wait_timeout_ms: 50000
       asu_query_timeout_ms: 50000
       asu_aicpu_send_timeout_ms: 30000
-      asu_client_max_inflight_tasks: 1024
-
 enable_event_sync: true
 use_layerwise: false
 persist_token_threshold: 0

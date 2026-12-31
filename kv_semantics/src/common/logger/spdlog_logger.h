@@ -73,7 +73,7 @@ public:
         std::signal(SIGILL, &_signal_handler);
         std::signal(SIGINT, &_signal_handler);
     }
-    static void _signal_handler(int signum) { Logger::GetInstance().Flush(); }
+    static void _signal_handler(int) { Logger::GetInstance().Flush(); }
 
     void Log(Level&& lv, SourceLocation&& loc, std::string&& msg);
     void LogFileOnly(Level&& lv, SourceLocation&& loc, std::string&& msg);

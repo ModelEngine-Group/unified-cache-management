@@ -1,32 +1,29 @@
-include(GoogleTest)
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# SPDX-License-Identifier: MIT
 
-file(GLOB KV_TEST_SOURCE_FILES CONFIGURE_DEPENDS
-    *.cc
-    client/*.cc
-    common/*.cc
-    metrics/*.cc
-    transport/*.cc
-)
-add_executable(kv.test ${KV_TEST_SOURCE_FILES})
-target_include_directories(kv.test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/common/utils
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/common/layout
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/common/ds
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/common
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/client
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/trans
-)
-target_link_libraries(kv.test PRIVATE
-    kv_client
-    kv_buffer_runtime
-    kv_metrics_standalone
-    gtest
-)
-gtest_discover_tests(kv.test)
+add_executable(kvclient_components_gtest
+    client/parser_common_test.cc
+    common/kv_offset_map_test.cc
+    common/model_spec_test.cc
+    common/spsc_ring_queue_test.cc
+    transport/kv_protocol_test.cc)
+target_include_directories(kvclient_components_gtest PRIVATE
+    ../src ../src/common ../src/common/ds ../src/common/layout ../src/common/utils)
+target_link_libraries(kvclient_components_gtest PRIVATE kv_client GTest::gtest_main)
+add_test(NAME kvclient_components_gtest COMMAND kvclient_components_gtest)
+set_tests_properties(kvclient_components_gtest PROPERTIES LABELS "common;ut" TIMEOUT 90)
 
-if(TARGET kvclient_mooncake_plugin AND BUILD_KV_CLIENT_PROVIDER_FAKE AND RUNTIME_ENVIRONMENT STREQUAL "simu")
+add_executable(kvclient_metrics_gtest metrics/standalone_metrics_test.cc)
+target_compile_features(kvclient_metrics_gtest PRIVATE cxx_std_17)
+target_link_libraries(kvclient_metrics_gtest PRIVATE
+    kv_metrics_standalone kv_metrics GTest::gtest_main)
+add_test(NAME kvclient_metrics_gtest COMMAND kvclient_metrics_gtest)
+set_tests_properties(kvclient_metrics_gtest PROPERTIES LABELS "metrics;ut" TIMEOUT 90)
+
+if(TARGET kvclient_mooncake_plugin)
     set(MOONCAKE_BUILD_DIR "" CACHE PATH "Matching Mooncake Store build for the plugin integration test")
     if(MOONCAKE_BUILD_DIR)
+        include(GoogleTest)
         add_subdirectory(mooncake)
     endif()
 endif()

@@ -131,8 +131,11 @@ const char* TransProviderBackendName(kv::TransProviderType providerType)
 {
     switch (providerType) {
         case kv::TransProviderType::FAKE: return "fake";
-        case kv::TransProviderType::AIV: return "aiv";
-        case kv::TransProviderType::AICPU: return "aicpu";
+        case kv::TransProviderType::AIV_UB: return "aiv";
+        case kv::TransProviderType::AICPU_UB: return "aicpu";
+        case kv::TransProviderType::CPU_ROCE: return "cpu_roce";
+        case kv::TransProviderType::AIV_ROCE: return "aiv_roce";
+        case kv::TransProviderType::CUDA_ROCE: return "cuda_roce";
         case kv::TransProviderType::UNSUPPORTED: return "unsupported";
     }
     return "unknown";
@@ -143,8 +146,15 @@ kv::TransProviderType ParseTransProviderBackend(std::string backend)
     std::transform(backend.begin(), backend.end(), backend.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
     if (backend == "FAKE") { return kv::TransProviderType::FAKE; }
-    if (backend == "AIV") { return kv::TransProviderType::AIV; }
-    if (backend == "AICPU") { return kv::TransProviderType::AICPU; }
+    if (backend == "AIV") { return kv::TransProviderType::AIV_UB; }
+    if (backend == "AICPU") { return kv::TransProviderType::AICPU_UB; }
+    if (backend == "CPU_ROCE" || backend == "CPU-ROCE") { return kv::TransProviderType::CPU_ROCE; }
+    if (backend == "AIV_ROCE" || backend == "AIV-ROCE" || backend == "NPU-ROCE") {
+        return kv::TransProviderType::AIV_ROCE;
+    }
+    if (backend == "CUDA_ROCE" || backend == "CUDA-ROCE") {
+        return kv::TransProviderType::CUDA_ROCE;
+    }
     return kv::TransProviderType::UNSUPPORTED;
 }
 
@@ -208,7 +218,6 @@ Status ResolveNamespace(const Detail::Dictionary& inConfig, const std::string& u
         }
         kvns = it->second;
     }
-    if (kvns.empty()) { return Status::InvalidParam("kv_ns_ids namespace must not be empty"); }
     return Status::OK();
 }
 
@@ -225,7 +234,6 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     transportConfig.deviceId = config.deviceId >= 0 ? config.deviceId : 0;
     transportConfig.timeoutMs = config.waitTimeoutMs;
     transportConfig.maxErrorCount = static_cast<std::uint32_t>(config.maxErrorCount);
-    transportConfig.maxInflightTasks = static_cast<std::uint32_t>(config.transportMaxInflightTasks);
     transportConfig.completionPollSpinLimit =
         static_cast<std::size_t>(config.completionPollSpinLimit);
     transportConfig.maxInflightBytes = config.maxInflightBytes;
@@ -234,7 +242,7 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     if (!config.localIp.empty()) { transportConfig.attrs["localIp"] = config.localIp; }
     transportConfig.attrs["sc"] = config.sc ? "true" : "false";
 
-    if (config.transProviderType == kv::TransProviderType::AICPU) {
+    if (config.transProviderType == kv::TransProviderType::AICPU_UB) {
         transportConfig.attrs["aicpu_hcomm_protocol"] = config.aicpuHcommProtocol;
         const std::string addressPrefix =
             config.aicpuHcommProtocol == "ubg" ? "aicpu_local_eid." : "aicpu_local_ip.";
@@ -281,22 +289,30 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     return transportConfig;
 }
 
-kv::KvClientConfig BuildKvClientConfig(const Config& config)
+kv::KvClientConfig BuildKvClientConfig(const Config& config, const std::string& kvns = {})
 {
     kv::KvClientConfig asuConfig;
     asuConfig.clientId = config.clientId;
     asuConfig.viewServiceAddrs = config.viewServiceAddrs;
-    asuConfig.maxInflightTasks = static_cast<std::uint32_t>(config.clientMaxInflightTasks);
     asuConfig.defaultWaitTimeoutMs = config.waitTimeoutMs;
     asuConfig.timeoutMs = config.waitTimeoutMs;
     asuConfig.useBatchIoForSingleKey = config.useBatchIoForSingleKey;
     asuConfig.sharedProviderMode = static_cast<kv::SharedProviderMode>(config.sharedProviderMode);
     asuConfig.attrs = config.clientAttrs;
+    asuConfig.attrs["kvns"] = kvns;
     asuConfig.transportConfigs.reserve(config.asuIds.size());
     for (std::size_t i = 0; i < config.asuIds.size(); ++i) {
         asuConfig.transportConfigs.emplace_back(BuildTransportConfig(config, i));
     }
     return asuConfig;
+}
+
+void ApplyAsuClientConfig(kv::KvClientConfig& config, const std::string& kvns)
+{
+    config.attrs["kvns"] = kvns;
+    const auto iter = config.attrs.find("transport.kv_ns_id");
+    if (iter == config.attrs.end()) { return; }
+    for (auto& transport : config.transportConfigs) { transport.attrs["kv_ns_id"] = iter->second; }
 }
 
 class AsuStore final : public StoreV1 {
@@ -452,10 +468,11 @@ private:
         if (client) { return Status::OK(); }
 
         auto created = CreateClient(config);
-        auto asuConfig = BuildKvClientConfig(config);
+        auto asuConfig = BuildKvClientConfig(config, kvns_);
         auto status = config.configPath.empty()
                           ? kv::Status::OK()
                           : kv::KvClientConfig::LoadFromFile(config.configPath, asuConfig);
+        if (status.ok()) { ApplyAsuClientConfig(asuConfig, kvns_); }
         if (status.ok()) { status = created->Init(asuConfig); }
         if (!status.ok()) {
             UC_ERROR("Failed to init ASU client: {}.", status.message);
@@ -619,9 +636,7 @@ private:
         inConfig.GetNumber("asu_wait_timeout_ms", config.waitTimeoutMs);
         inConfig.GetNumber("asu_query_timeout_ms", config.queryTimeoutMs);
         inConfig.GetNumber("asu_max_error_count", config.maxErrorCount);
-        inConfig.GetNumber("asu_client_max_inflight_tasks", config.clientMaxInflightTasks);
         inConfig.Get("asu_use_batch_io_for_single_key", config.useBatchIoForSingleKey);
-        inConfig.GetNumber("asu_transport_max_inflight_tasks", config.transportMaxInflightTasks);
         inConfig.GetNumber("asu_completion_poll_spin_limit", config.completionPollSpinLimit);
         inConfig.GetNumber("asu_max_inflight_bytes", config.maxInflightBytes);
         inConfig.GetNumbers("gpu_kv_buffer_addrs", config.gpuKvBufferAddrs);
@@ -634,7 +649,8 @@ private:
         if (TryGetStringLike(inConfig, "asu_trans_provider_backend", providerBackend)) {
             config.transProviderType = ParseTransProviderBackend(providerBackend);
         }
-        if (config.transProviderType == kv::TransProviderType::AICPU && config.configPath.empty()) {
+        if (config.transProviderType == kv::TransProviderType::AICPU_UB &&
+            config.configPath.empty()) {
             inConfig.Get("asu_aicpu_hcomm_protocol", config.aicpuHcommProtocol);
             std::transform(config.aicpuHcommProtocol.begin(), config.aicpuHcommProtocol.end(),
                            config.aicpuHcommProtocol.begin(),
@@ -754,7 +770,8 @@ private:
         if (config.transProviderType == kv::TransProviderType::UNSUPPORTED) {
             return Status::Unsupported();
         }
-        if (config.transProviderType == kv::TransProviderType::AICPU && config.configPath.empty()) {
+        if (config.transProviderType == kv::TransProviderType::AICPU_UB &&
+            config.configPath.empty()) {
             const auto& protocol = config.aicpuHcommProtocol;
             if (protocol != "ubg" && protocol != "ubc_ctp" && protocol != "ub" &&
                 protocol != "ub_ctp") {
@@ -800,12 +817,6 @@ private:
             config.fakeBackendWorkerThreads == 0) {
             return Status::InvalidParam(
                 "asu_fake_backend_worker_threads must be greater than zero");
-        }
-        if (config.clientMaxInflightTasks > std::numeric_limits<std::uint32_t>::max()) {
-            return Status::InvalidParam("asu_client_max_inflight_tasks exceeds uint32 range");
-        }
-        if (config.transportMaxInflightTasks > std::numeric_limits<std::uint32_t>::max()) {
-            return Status::InvalidParam("asu_transport_max_inflight_tasks exceeds uint32 range");
         }
         if (config.completionPollSpinLimit == 0 ||
             config.completionPollSpinLimit > std::numeric_limits<std::size_t>::max()) {

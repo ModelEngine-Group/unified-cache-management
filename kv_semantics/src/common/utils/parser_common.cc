@@ -215,47 +215,14 @@ TransProviderType ParseConfigTransProviderType(std::string value)
     std::transform(value.begin(), value.end(), value.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
     if (value == "FAKE") { return TransProviderType::FAKE; }
-    if (value == "AIV") { return TransProviderType::AIV; }
-    if (value == "AICPU") { return TransProviderType::AICPU; }
+    if (value == "CPU_ROCE" || value == "CPU-ROCE") { return TransProviderType::CPU_ROCE; }
+    if (value == "AIV_ROCE" || value == "AIV-ROCE" || value == "NPU-ROCE") {
+        return TransProviderType::AIV_ROCE;
+    }
+    if (value == "CUDA_ROCE" || value == "CUDA-ROCE") { return TransProviderType::CUDA_ROCE; }
+    if (value == "AIV" || value == "AIV_UB") { return TransProviderType::AIV_UB; }
+    if (value == "AICPU" || value == "AICPU_UB") { return TransProviderType::AICPU_UB; }
     return TransProviderType::UNSUPPORTED;
-}
-
-bool ApplyTransportBufferConfigField(TransportConfig& config, const std::string& key,
-                                     const std::string& value)
-{
-    if (key == "sendBufferSlotSize" || key == "send_buffer_slot_size" ||
-        key == "ioBuffer.sendBufferSlotSize" || key == "io_buffer.send_buffer_slot_size") {
-        config.sendBufferSlotSize = static_cast<std::size_t>(ParseConfigUint64(value));
-    } else if (key == "sendBufferSlotNum" || key == "send_buffer_slot_num" ||
-               key == "ioBuffer.sendBufferSlotNum" || key == "io_buffer.send_buffer_slot_num") {
-        config.sendBufferSlotNum = static_cast<std::size_t>(ParseConfigUint64(value));
-    } else if (key == "flagBufferSlotSize" || key == "flag_buffer_slot_size" ||
-               key == "ioBuffer.flagBufferSlotSize" || key == "io_buffer.flag_buffer_slot_size") {
-        config.flagBufferSlotSize = static_cast<std::size_t>(ParseConfigUint64(value));
-    } else if (key == "flagBufferSlotNum" || key == "flag_buffer_slot_num" ||
-               key == "ioBuffer.flagBufferSlotNum" || key == "io_buffer.flag_buffer_slot_num") {
-        config.flagBufferSlotNum = static_cast<std::size_t>(ParseConfigUint64(value));
-    } else {
-        return false;
-    }
-    return true;
-}
-
-bool ApplyTransportIoNumConfigField(TransportConfig& config, const std::string& key,
-                                    const std::string& value)
-{
-    if (key == "batchLoadIoNum" || key == "batch_load_io_num") {
-        config.batchLoadIoNum = static_cast<std::size_t>(ParseConfigUint64(value));
-    } else if (key == "batchStoreIoNum" || key == "batch_store_io_num") {
-        config.batchStoreIoNum = static_cast<std::size_t>(ParseConfigUint64(value));
-    } else if (key == "deleteIoNum" || key == "delete_io_num") {
-        config.deleteIoNum = static_cast<std::size_t>(ParseConfigUint64(value));
-    } else if (key == "queryIoNum" || key == "query_io_num") {
-        config.queryIoNum = static_cast<std::size_t>(ParseConfigUint64(value));
-    } else {
-        return false;
-    }
-    return true;
 }
 
 bool ApplyTransportCompletionConfigField(TransportConfig& config, const std::string& key,

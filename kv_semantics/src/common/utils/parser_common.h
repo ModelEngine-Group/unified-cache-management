@@ -28,7 +28,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include "kv_transport.h"
+#include "kv_types.h"
 
 namespace kv {
 
@@ -63,10 +63,6 @@ bool GetUint64Attr(const std::unordered_map<std::string, std::string>& attrs,
 bool GetBoolAttr(const std::unordered_map<std::string, std::string>& attrs, const std::string& key,
                  bool& value);
 
-bool ApplyTransportBufferConfigField(TransportConfig& config, const std::string& key,
-                                     const std::string& value);
-bool ApplyTransportIoNumConfigField(TransportConfig& config, const std::string& key,
-                                    const std::string& value);
 bool ApplyTransportCompletionConfigField(TransportConfig& config, const std::string& key,
                                          const std::string& value);
 bool ApplyTransportProviderConfigField(TransportConfig& config, const std::string& key,

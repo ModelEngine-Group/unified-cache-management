@@ -10,11 +10,10 @@ import re
 from decimal import Decimal
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
-SOURCE = ROOT / "kv_semantics/metrics/config/kv_metrics.yaml"
-DEFAULT_HEADER = (
-    ROOT / "kv_semantics/metrics/include/kv_metrics/default_metric_descriptors.h"
-)
+METRICS_DIR = Path(__file__).resolve().parents[1]
+ROOT = METRICS_DIR.parents[1]
+SOURCE = METRICS_DIR / "config/kv_metrics.yaml"
+DEFAULT_HEADER = METRICS_DIR / "include/kv_metrics/default_metric_descriptors.h"
 SECTIONS = ("counter", "gauge", "histogram")
 UCM_YAML = ROOT / "examples/metrics/metrics_configs.yaml"
 UCM_DEFAULTS = ROOT / "ucm/default_metrics_config.py"
@@ -394,7 +393,14 @@ def main() -> int:
     parser.add_argument(
         "--ucm-config", type=Path, help="validate a deployment YAML (requires PyYAML)"
     )
+    parser.add_argument(
+        "--standalone",
+        action="store_true",
+        help="limit --check to the local KV descriptor header",
+    )
     args = parser.parse_args()
+    if args.standalone and (not args.check or args.sync_ucm):
+        parser.error("--standalone requires --check and excludes --sync-ucm")
     if args.ucm_config and (args.check or args.sync_ucm):
         parser.error("--ucm-config cannot be combined with --check or --sync-ucm")
     definitions = load_definitions()
@@ -407,7 +413,7 @@ def main() -> int:
             print(error)
         return int(bool(errors))
     outputs = {DEFAULT_HEADER: render_default_header(definitions)}
-    if args.check or args.sync_ucm:
+    if (args.check and not args.standalone) or args.sync_ucm:
         for path, python in ((UCM_YAML, False), (UCM_DEFAULTS, True)):
             outputs[path] = render_ucm_config(
                 path.read_text(encoding="utf-8"), definitions, python
@@ -420,9 +426,10 @@ def main() -> int:
         if args.check:
             print(f"out of date: {path.relative_to(ROOT)}")
         else:
-            path.write_text(content, encoding="utf-8", newline="\n")
+            with path.open("w", encoding="utf-8", newline="\n") as output:
+                output.write(content)
             print(f"generated {path.relative_to(ROOT)}")
-    if args.check:
+    if args.check and not args.standalone:
         errors = check_metric_documents(definitions, outputs[UCM_DEFAULTS])
         for error in errors:
             print(error)

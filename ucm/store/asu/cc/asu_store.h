@@ -29,9 +29,7 @@ struct Config {
     std::uint64_t waitTimeoutMs{100};
     std::uint64_t queryTimeoutMs{500};
     std::uint64_t maxErrorCount{2};
-    std::uint64_t clientMaxInflightTasks{1024};
     bool useBatchIoForSingleKey{true};
-    std::uint64_t transportMaxInflightTasks{1024};
     std::uint64_t completionPollSpinLimit{16};
     std::uint64_t maxInflightBytes{1ULL << 30};
     std::vector<std::size_t> tensorSizes;
@@ -41,7 +39,7 @@ struct Config {
     std::size_t blockSize{0};
     std::int32_t deviceId{-1};
     std::string tensorLayout;
-    kv::TransProviderType transProviderType{kv::TransProviderType::AICPU};
+    kv::TransProviderType transProviderType{kv::TransProviderType::AICPU_UB};
     std::string aicpuHcommProtocol;
     std::vector<std::string> aicpuLocalAddrs;
     std::optional<std::uint64_t> aicpuSendTimeoutMs;

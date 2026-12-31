@@ -21,7 +21,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
-#include "proto/kv_protocol.h"
+#include "buffer/kv_protocol.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -204,16 +204,14 @@ TEST_F(KvProtocolPackTest, BatchStoreProtocolPackMatchesProtocol)
     expected[11] = kLr ? (1U << 31) : 0;
 
     expected[16] = entry1.offset;
-    std::memcpy(&expected[17], CacheKeyView(entry1.key).data(),
-                std::min(CacheKeyView(entry1.key).size(), kCacheKeySizeBytes));
+    std::memcpy(&expected[17], entry1.key.data(), entry1.key.size());
     expected[21] = entry1.buffer_addr & 0xFFFFFFFFULL;
     expected[22] = (entry1.buffer_addr >> 32) & 0xFFFFFFFFULL;
     expected[23] = ((entry1.mr_key & 0xFF) << 24) | (entry1.length & 0xFFFFFF);
     expected[24] = (0x40 << 24) | ((entry1.mr_key >> 8) & 0xFFFFFF);
 
     expected[25] = entry2.offset;
-    std::memcpy(&expected[26], CacheKeyView(entry2.key).data(),
-                std::min(CacheKeyView(entry2.key).size(), kCacheKeySizeBytes));
+    std::memcpy(&expected[26], entry2.key.data(), entry2.key.size());
     expected[30] = entry2.buffer_addr & 0xFFFFFFFFULL;
     expected[31] = (entry2.buffer_addr >> 32) & 0xFFFFFFFFULL;
     expected[32] = ((entry2.mr_key & 0xFF) << 24) | (entry2.length & 0xFFFFFF);
@@ -266,8 +264,7 @@ TEST_F(KvProtocolPackTest, BatchRetrieveProtocolPackMatchesProtocol)
     expected[9] = 0x01 << 24;
     expected[10] = 1;
     expected[16] = entry.offset;
-    std::memcpy(&expected[17], CacheKeyView(entry.key).data(),
-                std::min(CacheKeyView(entry.key).size(), kCacheKeySizeBytes));
+    std::memcpy(&expected[17], entry.key.data(), entry.key.size());
     expected[21] = entry.buffer_addr & 0xFFFFFFFFULL;
     expected[22] = (entry.buffer_addr >> 32) & 0xFFFFFFFFULL;
     expected[23] = ((entry.mr_key & 0xFF) << 24) | (entry.length & 0xFFFFFF);
@@ -310,10 +307,8 @@ TEST_F(KvProtocolPackTest, DeleteProtocolPackMatchesProtocol)
     expected[8] = 2 * 16;
     expected[9] = 0x01 << 24;
     expected[10] = 2;
-    std::memcpy(&expected[16], CacheKeyView(req.keys[0]).data(),
-                std::min(CacheKeyView(req.keys[0]).size(), kCacheKeySizeBytes));
-    std::memcpy(&expected[20], CacheKeyView(req.keys[1]).data(),
-                std::min(CacheKeyView(req.keys[1]).size(), kCacheKeySizeBytes));
+    std::memcpy(&expected[16], req.keys[0].data(), req.keys[0].size());
+    std::memcpy(&expected[20], req.keys[1].data(), req.keys[1].size());
 
     ASSERT_EQ(packed.size(), expected.size());
     for (std::size_t i = 0; i < expected.size(); ++i) {
@@ -354,8 +349,7 @@ TEST_F(KvProtocolPackTest, ExistProtocolPackMatchesProtocol)
     expected[8] = 1 * 16;
     expected[9] = 0x01 << 24;
     expected[10] = 1 | (kSc ? (1U << 16) : 0);
-    std::memcpy(&expected[16], CacheKeyView(req.keys[0]).data(),
-                std::min(CacheKeyView(req.keys[0]).size(), kCacheKeySizeBytes));
+    std::memcpy(&expected[16], req.keys[0].data(), req.keys[0].size());
 
     ASSERT_EQ(packed.size(), expected.size());
     for (std::size_t i = 0; i < expected.size(); ++i) {

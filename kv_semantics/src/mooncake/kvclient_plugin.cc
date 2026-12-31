@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <exception>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -285,7 +286,7 @@ int32_t Remove(void* instance, const mc_store_object* objects, size_t count, voi
 int32_t Exists(void* instance, const mc_store_object* objects, size_t count, void** handle) noexcept
 {
     return SubmitKeys<&kv::KvClient::QueryAsync>(instance, objects, count, handle,
-                                                 kv::QueryMode::PREFIX);
+                                                 kv::QueryMode::EXACT);
 }
 
 int32_t Wait(void* instance, void* handle, mc_store_result* results, size_t count) noexcept
@@ -295,7 +296,12 @@ int32_t Wait(void* instance, void* handle, mc_store_result* results, size_t coun
         auto& backend = *static_cast<Backend*>(instance);
         kv::TaskResult completed;
         kv::Status status;
-        if (task->id) status = backend.client->Wait(task->id, 0, completed);
+        if (task->id) {
+            // Mooncake can release the buffers as soon as wait returns. A caller-side SDK
+            // timeout consumes the task before IO drains, so wait for terminal completion.
+            status =
+                backend.client->Wait(task->id, std::numeric_limits<uint64_t>::max(), completed);
+        }
         if (count != task->results.size() || (count && !results)) return MC_STORE_INVALID;
         std::copy(task->results.begin(), task->results.end(), results);
         const bool perEntry = status.ok() || status.code == kv::StatusCode::PARTIAL_FAILED;
@@ -308,10 +314,16 @@ int32_t Wait(void* instance, void* handle, mc_store_result* results, size_t coun
             const auto& raw = perEntry ? completed.entryStatus[i] : status;
             auto& result = results[task->objectIndices[i]];
             if (result.status != MC_STORE_OK) continue;
-            // Queries carry queryResult even without sizes. Only ENTRY_KEY_EXIST is a hit.
-            result.status = completed.queryResult && raw.code == kv::StatusCode::OK
-                                ? MC_STORE_MISSING
-                                : Code(raw);
+            result.status = Code(raw);
+            if (completed.queryResult && raw.ok()) {
+                // The bitmap follows the submitted keys, excluding invalid input objects.
+                const auto& exists = completed.queryResult->exists;
+                if (i >= exists.size()) {
+                    result.status = MC_STORE_IO_ERROR;
+                } else if (!exists[i]) {
+                    result.status = MC_STORE_MISSING;
+                }
+            }
             if (result.status != MC_STORE_OK) {
                 result.actual_size = 0;
             } else if (completed.queryResult && i < completed.queryResult->valueSizes.size()) {
