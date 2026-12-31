@@ -18,6 +18,7 @@ endif()
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 option(BUILD_MOONCAKE_PLUGIN "Build the Mooncake external store plugin" OFF)
+option(KVCLIENT_ENABLE_AIV_ROCE "Build the Ascend A2/A3 device RoCE provider" OFF)
 option(KVCLIENT_ENABLE_CPU_ROCE "Enable the Linux ibverbs backend" OFF)
 
 # Full UCM builds supply these targets through ucm/shared/vendor.

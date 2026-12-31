@@ -9,7 +9,7 @@
 
 namespace kvclient::cpu_roce {
 
-// A loopback 26A peer and a process-local replacement for the verbs device.
+// A loopback disk peer and a process-local replacement for the verbs device.
 // All SDK, provider, batching, timeout and completion code stays in the test.
 class CpuRoceAppliance final {
 public:

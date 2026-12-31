@@ -9,6 +9,9 @@ namespace kvclient {
 
 struct AivRoceProviderImpl : test::Provider {};
 AivRoceProvider::AivRoceProvider() : impl_(std::make_unique<AivRoceProviderImpl>()) {}
+AivRoceProvider::AivRoceProvider(int) : AivRoceProvider() {}
+bool AivRoceProvider::TryConfirm(WRGroupId, SlotId, PathId) noexcept { return true; }
+std::shared_ptr<const std::atomic<bool>> AivRoceProvider::DrainFlag(PathId) { return {}; }
 AivRoceProvider::~AivRoceProvider() = default;
 StatusCode AivRoceProvider::AcquireCommandResources(PathId path, const SlotKey& key,
                                                     const SubBatch& batch, CommandResources& keys)

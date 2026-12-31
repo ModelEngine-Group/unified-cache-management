@@ -51,8 +51,9 @@ export MC_EXTERNAL_STORE_OPTIONS="$(python3 -c 'import json, os; print(json.dump
 
 ## 注册内存并传输
 
-- 在提交切片前，通过 Mooncake 注册完整的主机内存区域。客户端支持主机内存和锁页主机内存。
-  AIV-RoCE 和两种 UB 后端均未启用。
+- 在提交切片前，通过 Mooncake 注册完整内存区域。CPU-RoCE 和 FAKE 使用 `MC_STORE_HOST`。
+  构建时启用 [AIV-RoCE](../../../README-zn.md#aiv-roce) 后，使用 `MC_STORE_DEVICE` 和
+  HBM 所在的逻辑设备号。加载插件的进程需在创建客户端前初始化 ACL，并保持到客户端退出完成。
 - 普通传输用之前各切片长度之和计算对象偏移。范围传输使用每个切片的 `object_offset`。
   每个非空切片都必须落在已注册区域内。
 - 插件通过 `CacheKey::FromString` 解析键。不同进程应使用一致的引擎和布局配置。
@@ -77,4 +78,4 @@ ldd "$MC_EXTERNAL_STORE_PLUGIN"
    使用 `FAKE` 时在同一实例内完成整个检查，退出时数据会被释放。
 
 注册失败时检查切片是否超出注册区间，或是否传入了设备缓冲区。对象缺失时核对租户、
-命名空间、键编码及路由配置。连接故障参阅 [CPU-RoCE 要求](kv-client-user-guide-zn.md#cpu-roce-与故障排查)。
+命名空间、键编码及路由配置。连接故障参阅 [RoCE 要求](kv-client-user-guide-zn.md#roce-与故障排查)。

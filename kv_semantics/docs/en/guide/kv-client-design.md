@@ -26,7 +26,9 @@ The [Mooncake plugin](mooncake-deployment.md) is an optional adapter.
    entries up to the configured, peer, MTU and QP limits. The pipeline charges the actual entry count
    after encoding. A command may cover slices from several tasks.
 4. The buffer manager owns the send rings and paired response groups. Sealing publishes a nonempty
-   group to the provider. The CPU-RoCE sender posts SQEs with SEND. The peer returns the response via
+   group to the provider. The CPU-RoCE sender and AIV-RoCE kernel post SQEs with SEND.
+   The AIV kernel polls the send CQ only when an insertion finds the SQ window full.
+   The peer returns the response via
    RDMA WRITE into the registered response slot. A local send completion alone cannot determine a
    storage result.
 5. `WriteRspLooper` settles individual commands, returns credits and associates the results with
@@ -74,6 +76,7 @@ pending device I/O.
 
 The caller owns application memory and must keep it registered until work has finished. A registered
 region can cover multiple entries. Each entry's address and length must lie within the registration.
-The CPU-RoCE and in-memory providers accept host and pinned host memory. During shutdown the instance
+The CPU-RoCE and in-memory providers accept host and pinned host memory. AIV-RoCE registers HBM
+on the selected device. Keep the ACL context alive until shutdown completes. During shutdown the instance
 stops submissions, drains outstanding work and stops the transport before tearing down connections
 and releasing provider memory. See the [API and lifetime rules](kv-client-user-guide.md#asynchronous-io).

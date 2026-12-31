@@ -72,6 +72,14 @@ kvclient_module_tests(fake REAL src/provider/fake/fake_provider.cc ${buffer_code
 # Keep the isolated provider stub contracts separate from the real implementation.
 kvclient_module_tests(cpu_roce STUBS cpu_roce_provider CASES contract_test)
 kvclient_module_tests(aiv_roce STUBS aiv_roce_provider CASES contract_test)
+if("aiv_roce" IN_LIST selected_modules)
+    foreach(name aiv_in_die_ut)
+        add_executable(kvclient_${name} tests/${name}.cc)
+        target_link_libraries(kvclient_${name} PRIVATE kvclient_test_headers)
+        add_test(NAME kvclient_${name} COMMAND kvclient_${name})
+        set_tests_properties(kvclient_${name} PROPERTIES LABELS "aiv_roce;ut" TIMEOUT 30)
+    endforeach()
+endif()
 
 if(KVCLIENT_MODULE STREQUAL "all")
     list(APPEND selected_modules sdk_stub)

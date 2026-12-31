@@ -1,51 +1,83 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 // SPDX-License-Identifier: MIT
 #pragma once
-
-// AIV consumes published HBM groups, posts SQ entries and rings each affected QP. It copies the
-// head back to the host once a group is reusable.
-
+#include <cstdint>
+#include "device/in_die_types.h"
+#if !defined(KVCLIENT_AIV_DEVICE) && !defined(__CCE_AICORE__)
 #include "kvclient/wire.h"
-
+#endif
 namespace kvclient {
-
-// Device-facing declarations only. No host STL containers or runtime includes.
-struct AivRing {
-    RingProgress* hbm;
-    RingPosition* mappedHostHead;
-    const std::byte* sendBuffer;
-    std::byte* mappedResponses;
-    std::size_t sgesPerGroup;  // Use SGEGroup::Bytes and WRGroup::Bytes for byte strides.
+#if defined(KVCLIENT_AIV_DEVICE) || defined(__CCE_AICORE__)
+struct alignas(64) RingPosition {
+    std::uint64_t groupId;
+};
+struct RingProgress {
+    RingPosition head;
+    RingPosition tail;
+};
+#endif
+struct alignas(64) AivRing {
+    RingProgress progress;
+    std::uint64_t mappedHostHead;
+    std::uint64_t sendBuffer;
+    std::uint64_t mappedResponses;
     std::uint64_t first;
     std::uint64_t last;
     std::uint64_t stride;
-    std::uint64_t consecutiveEmptyPolls;  // Per Worker, independent of the other rings.
+    std::uint32_t sgesPerGroup;
+    std::uint32_t consecutiveEmptyPolls;
+    std::uint32_t nextSlot;
 };
-// Device addresses for the doorbells and lookup tables populated by the host provider.
+namespace aiv_roce {
+constexpr std::uint32_t kWindow = 128;
+constexpr std::uint32_t kSgeGroupHeaderBytes = 256;
+constexpr std::uint32_t kSgeBufferBytes = 4168;
+constexpr std::uint32_t kSgeBufferPayloadOffset = 8;
+constexpr std::uint32_t kSgeBufferPayloadBytes = 4160;
+constexpr std::uint32_t kWriteRspGroupHeaderBytes = 256;
+constexpr std::uint32_t kWriteRspBytes = 80;
+#if defined(KVCLIENT_AIV_DEVICE) || defined(__CCE_AICORE__)
+constexpr std::uint32_t kFailureByte = kWriteRspBytes - 1;
+#else
+constexpr std::uint32_t kFailureByte = sizeof(WriteRsp) - 1;
+#endif
+constexpr std::uint32_t kRingIdlePolls = 10000;
+struct alignas(64) QueueState {
+    InDieQueue queue;
+    std::uint64_t notice;
+    std::uint64_t nextDirty;
+    std::uint32_t lkey;
+    std::uint32_t posted;
+    std::uint32_t doorbelled;
+    std::uint32_t retired;
+    std::uint32_t consumer;
+    std::uint32_t unsignaled;
+    std::uint64_t response[kWindow];
+};
+struct alignas(64) Notice {
+    std::uint32_t fault;
+    std::uint32_t outstandingSignals;
+};
+struct alignas(64) ConnectionEntry {
+    std::uint64_t queues;
+    std::uint32_t count;
+};
+constexpr std::uint32_t kMaxConnections = 1U << 16;
+}  // namespace aiv_roce
 struct DeviceResources {
-    std::uint64_t doorbells;
     std::uint64_t qpTable;
-    std::uint64_t mrTable;
+    std::uint32_t workersPerCore;
+    std::uint32_t cores;
 };
 class AivSender {
 public:
-    // Poll the assigned rings for new groups. Exit after 1 ms of inactivity or the
-    // equivalent number of idle polls across the assigned rings.
+#if defined(KVCLIENT_AIV_DEVICE) || defined(__CCE_AICORE__)
+    __aicore__ inline void Run(__gm__ AivRing*, std::size_t count, const DeviceResources&);
+#else
     void Run(AivRing*, std::size_t count, const DeviceResources&);
-
-private:
-    // Invalidate the tail cache line and reread it every ten consecutive empty polls.
-    void RefreshTail(AivRing&);
-
-    // Turn valid SGEs into SQ entries in order and ring each affected QP after the barrier.
-    // Poll the CQ on SQ insertion failure.
-    void PostGroup(const std::byte* group, const DeviceResources&);
-
-    // Write confirmed CQE failures to the original slots in mapped host memory.
-    void PollCQE(const DeviceResources&);
-
-    // After the group becomes reusable, copy the updated HBM head to the mapped host head.
-    void CopyHeadToHost(AivRing&);
+#endif
 };
-
+namespace aiv_roce {
+bool Launch(void* stream, AivRing* rings, const DeviceResources& resources) noexcept;
+}  // namespace aiv_roce
 }  // namespace kvclient

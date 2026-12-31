@@ -21,7 +21,8 @@ KVClient 在调用方进程内执行请求。应用提供键、命名空间和�
 3. Transport 将每个节点映射给一个 Worker。Worker 通过 SendPipeline 选定连接，取得节点额度，再从已选候选集中
    确定 QP。可合批条目数受配置、对端上限、MTU 和 QP 额度共同限制。SendPipeline 编码后按实际条目数扣额。
    一条命令可以包含多个 Task 的切片。
-4. BufferManager 管理发送环和配对的响应组。非空组封组后发布给 Provider。CPU-RoCE 发送线程用 SEND 提交 SQE，
+4. BufferManager 管理发送环和配对的响应组。非空组封组后发布给 Provider。CPU-RoCE 发送线程和
+   AIV-RoCE 算子均用 SEND 提交 SQE。AIV 算子只在尝试插入时发现 SQ 窗口已满才轮询发送 CQ。
    对端用 RDMA WRITE 将响应写入已注册的响应槽。本地发送完成时，存储操作的结果仍可能未知。
 5. `WriteRspLooper` 逐条结算命令，归还额度，并将结果关联到原始输入切片。`CompletionLooper` 检查
    Scheduler 持有的任务记录，上报完成的 Task。Scheduler 汇总结果，并返回本次路由使用的 epoch。
@@ -60,5 +61,6 @@ Router 对每个命名空间的节点 ID 排序并去重。CRC32-IEEE 的输入�
 ## 内存与退出
 
 应用管理业务内存，并在任务完成前保持注册。一个注册区可以覆盖多个条目，每条的地址和长度必须在注册范围内。
-CPU-RoCE 和内存模拟后端支持主机内存和锁页主机内存。实例退出时先停止接收请求，排空已有工作并停止 Transport，
+CPU-RoCE 和内存模拟后端支持主机内存和锁页主机内存。AIV-RoCE 在所选设备上注册 HBM，
+需保留 ACL 上下文直到客户端退出完成。实例退出时先停止接收请求，排空已有工作并停止 Transport，
 再断开连接并释放 Provider 内存。参阅[异步调用与内存生命周期](kv-client-user-guide-zn.md#异步调用)。

@@ -96,12 +96,23 @@ void FlatFiles(const fs::path& path)
     REQUIRE(parsed.view.virtualNodes == 128 && parsed.providerType == kv::TransProviderType::FAKE);
     RoundTrip(config, "tenantA_group0_pp0");
 
-    std::ofstream(path) << "provider.type=aiv_roce\ntransport.provider_type=NPU-RoCE\n"
-                           "transport.asu_ids=1\nasu_info.1=127.0.0.1:19001\nkvns=demo\n";
+    std::ofstream(path)
+        << "provider.type=aiv_roce\ntransport.provider_type=NPU-RoCE\ntransport.device_id=3\n"
+           "transport.asu_ids=1\nasu_info.1=127.0.0.1:19001\nkvns=demo\n";
     REQUIRE(kv::KvClientConfig::LoadFromFile(path, config).ok());
     REQUIRE(config.attrs.at("provider.type") == "aiv_roce");
     REQUIRE(config.transportConfigs.at(0).providerType == kv::TransProviderType::AIV_ROCE);
+    REQUIRE(config.transportConfigs.at(0).deviceId == 3);
+    REQUIRE(kvclient::ParseConfig(config, parsed).ok() && parsed.deviceId == 3);
+    auto direct = config;
+    direct.attrs.erase("transport.device_id");
+    direct.transportConfigs.at(0).deviceId = 5;
+    REQUIRE(kvclient::ParseConfig(direct, parsed).ok() && parsed.deviceId == 5);
+    direct.attrs["transport.device_id"] = "4";
+    REQUIRE(kvclient::ParseConfig(direct, parsed).code == kv::StatusCode::INVALID_ARGUMENT);
+#ifndef KVCLIENT_ENABLE_AIV_ROCE
     REQUIRE(kv::CreateKvClient()->Init(config).code == kv::StatusCode::UNSUPPORTED);
+#endif
 
     // The external store plugin supplies the tenant and its size in the client file.
     std::ofstream(path) << "transport.provider_type=FAKE\ntransport.asu_ids=1\n"

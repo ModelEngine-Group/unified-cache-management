@@ -540,6 +540,17 @@ Status ParseConfig(const kv::KvClientConfig& input, RuntimeConfig& out)
             parsed.providerType != kv::TransProviderType::AIV_ROCE) {
             return Status::Error(StatusCode::UNSUPPORTED, "device provider is disabled");
         }
+        if (parsed.providerType == kv::TransProviderType::AIV_ROCE) {
+            auto select = [&](int id) {
+                if (id == -1) { return; }
+                if (id < 0 || (parsed.deviceId != -1 && id != parsed.deviceId)) {
+                    throw std::invalid_argument("conflicting AIV device IDs");
+                }
+                parsed.deviceId = id;
+            };
+            select(Number<int>(input.attrs, "transport.device_id", -1, -1));
+            for (const auto& node : input.transportConfigs) { select(node.deviceId); }
+        }
         ReadIo(input.attrs, parsed.io);
         ReadConnections(input.attrs, parsed.connection);
         ReadView(input, parsed);
@@ -566,7 +577,12 @@ Status KvClientConfig::LoadFromFile(const std::string& file, KvClientConfig& con
         auto status = kvclient::ParseConfig(loaded, parsed);
         if (status.ok()) {
             loaded.attrs["provider.type"] = kvclient::ProviderName(parsed.providerType);
-            for (auto& dst : loaded.transportConfigs) { dst.providerType = parsed.providerType; }
+            for (auto& dst : loaded.transportConfigs) {
+                dst.providerType = parsed.providerType;
+                if (parsed.providerType == kv::TransProviderType::AIV_ROCE) {
+                    dst.deviceId = parsed.deviceId;
+                }
+            }
             config = std::move(loaded);
         }
         return status;

@@ -6,44 +6,17 @@
 #include <algorithm>
 #include <cstring>
 #include "kvclient/dispatch.h"
-#include "kvclient/wire.h"
+#include "slot_layout.h"
 
 namespace kvclient::hostwire {
 
-// The send and response headers share path and operation. Bytes 4..5 hold
-// the send length on SGEBuffer and the number of IOs on WriteRsp.
-inline constexpr std::size_t kConnection = 0;
-inline constexpr std::size_t kQp = 2;
-inline constexpr std::size_t kCommand = 3;
-inline constexpr std::size_t kSendBytes = 4;
-inline constexpr std::size_t kCount = 4;
-inline constexpr std::size_t kSignal = 6;
-inline constexpr std::size_t kEncoded = 7;
-inline constexpr std::size_t kReady = 6;  // WriteRsp only.
-
-// Byte 7 is host-owned on WriteRsp.
-inline constexpr std::size_t kRetriesLeft = 7;
-
-inline constexpr std::byte kRejected{2};  // Allocated but cannot be posted.
-inline constexpr std::byte kRemoteReply{2};  // Confirmed, unmodified device reply.
+inline constexpr std::byte kRejected{2};
+inline constexpr std::byte kRemoteReply{2};
 
 inline void PublishReply(WriteRsp& slot) noexcept
-{ __atomic_store_n(&slot.meta[kReady], kRemoteReply, __ATOMIC_RELEASE); }
-
-inline constexpr std::size_t kSharePrefix = 4096;
-
-// Group metadata. The release publication byte in a WRGroup protects the
-// immutable slot count, paths, send time and response bindings.
-inline constexpr std::size_t kSealed = 0;
-inline constexpr std::size_t kSlots = 2;
-inline constexpr std::size_t kSettled = 4;     // WRGroup
-inline constexpr std::size_t kSendTime = 8;    // WRGroup
-inline constexpr std::size_t kSendGroup = 16;  // WRGroup
-inline constexpr std::size_t kBitmap = 24;     // WRGroup
-inline constexpr std::size_t kWrGroup = 4;     // SGEGroup
-inline constexpr std::size_t kWrAddress = 8;   // SGEGroup
-static_assert(kBitmap + kSlotsPerGroup / 8 <= sizeof(WRGroup::meta));
-static_assert(sizeof(SGEBuffer::payload) <= UINT16_MAX);
+{
+    __atomic_store_n(&slot.meta[kReady], kRemoteReply, __ATOMIC_RELEASE);
+}
 
 template <typename T>
 inline T Read(const std::byte* src, std::size_t offset) noexcept
@@ -110,7 +83,9 @@ inline PathId Path(const std::byte* header) noexcept
 }
 inline std::byte Bit(std::size_t i) noexcept { return static_cast<std::byte>(1U << (i % 8)); }
 inline std::uint16_t SendBytes(const SGEBuffer& slot) noexcept
-{ return Read<std::uint16_t>(slot.meta, kSendBytes); }
+{
+    return Read<std::uint16_t>(slot.meta, kSendBytes);
+}
 inline void Complete(WriteRsp& rsp, StatusCode code) noexcept
 {
     Write(rsp.payload, 0, static_cast<std::uint32_t>(code));

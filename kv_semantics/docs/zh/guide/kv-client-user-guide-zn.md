@@ -115,7 +115,7 @@ kv::Status Query(kv::TaskResult& result)
 
 | 操作 | 调用方注意事项 |
 | --- | --- |
-| `RegisterRegions` | 保存返回的注册句柄。每个子区间必须位于已注册的主机内存或锁页主机内存内。 |
+| `RegisterRegions` | 保存返回的注册句柄，确保每个子区间都在注册范围内。CPU-RoCE 和 FAKE 使用主机内存或锁页主机内存，AIV-RoCE 使用设备内存。 |
 | `StoreAsync` / `LoadAsync` | 每个键提供包含句柄、地址、长度和偏移的 `KVBuffer`。数据和前置回调捕获的资源需要在操作完成前保持有效。 |
 | `QueryAsync` | `PREFIX` 统计连续前缀命中，`REVERSED` 统计连续后缀命中，`EXACT` 统计全部命中，包含重复条目。 |
 | `DeleteAsync` | 等待完成并检查每个条目的状态，尤其是返回 `PARTIAL_FAILED` 时。 |
@@ -135,16 +135,20 @@ kv::Status Query(kv::TaskResult& result)
 `kv_client_store_entries_total` 可估算每次提交的平均条目数。
 排查请求失败时，同时检查提交错误和 `kv_client_wait_errors_total`。指标的导出或收集方式由应用选择。
 
-## CPU-RoCE 与故障排查
+## RoCE 与故障排查
 
 构建时启用 verbs 后，才能使用 `provider.type=cpu_roce`。按部署环境核对源 IP、GID 索引、
 HCA 端口和对端协商端口。启动应用前先检查设备访问权限和内存注册限额。
 [软件 RoCE 指南](../../../tests/rxe/README-zn.md) 用于在本地验证协议流程。
 物理网卡选择、对端协商、DMA 可见性和断链恢复还需在目标集群验证。
 
+使用 [AIV-RoCE](../../../README-zn.md#aiv-roce) 时，在构建时启用 `KVCLIENT_ENABLE_AIV_ROCE`，
+配置 `provider.type=aiv_roce`。先初始化 ACL，确保 `transport.device_id`、ACL 上下文和 HBM
+分配使用同一逻辑设备。分别检查主机 TCP 和 NPU RoCE 的连通性。客户端退出失败时仍需保留 HBM。
+
 - `NOT_FOUND` 时检查命名空间成员、epoch 和节点地址。
 - `BUFFER_NOT_REGISTERED` 时检查句柄、注册生命周期和子区间。
 - `TIMEOUT` 时区分上层等待上限、路由不可用时的 `io.send.timeout.ms` 和提交后的响应期限。
   记录任务 ID、epoch 和相关路径。
-- `UNSUPPORTED` 时检查后端类型、内存类型和对端键长。AIV-RoCE 和两种 UB 后端均未启用。
+- `UNSUPPORTED` 时检查已启用的后端、内存类型和对端键长。两种 UB 后端均未启用。
   启动前可通过 `KV_LOG_LEVEL` 调整客户端日志级别。

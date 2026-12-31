@@ -122,7 +122,7 @@ kv::Status Query(kv::TaskResult& result)
 
 | Operation | Caller responsibility |
 | --- | --- |
-| `RegisterRegions` | Keep the returned registration handle. Every submitted subrange must lie within the registered host or pinned host memory. |
+| `RegisterRegions` | Keep the returned registration handle. Every submitted subrange must lie within the registration. Use host or pinned host memory for CPU-RoCE and FAKE, and device memory for AIV-RoCE. |
 | `StoreAsync` / `LoadAsync` | Supply a `KVBuffer` per key with the handle, address, length and offset. Keep data and any captured prerequisite state valid through completion. |
 | `QueryAsync` | `PREFIX` counts leading hits, `REVERSED` counts trailing hits, and `EXACT` counts all hits in input order, including duplicates. |
 | `DeleteAsync` | Wait for completion and inspect per-entry status, especially after `PARTIAL_FAILED`. |
@@ -143,7 +143,7 @@ For example, compare `kv_client_store_requests_total` and `kv_client_store_entri
 estimate the submitted batch size. Check both submission errors and `kv_client_wait_errors_total`
 when investigating failed requests. Applications choose how to expose or collect the updates.
 
-## CPU-RoCE and troubleshooting
+## RoCE and troubleshooting
 
 Select `provider.type=cpu_roce` only with the verbs build. Match the source IP, GID index, HCA
 port and destination capability port to your deployment. Check device access and memory registration
@@ -151,9 +151,14 @@ limits before running an application. Use the [software RoCE guide](../../../tes
 for a local protocol exercise. Physical adapter selection, peer negotiation, DMA visibility and
 link recovery require independent testing on the target cluster.
 
+For [AIV-RoCE](../../../README.md#aiv-roce), enable `KVCLIENT_ENABLE_AIV_ROCE` and choose
+`provider.type=aiv_roce`. Initialize ACL and use the same logical device for
+`transport.device_id`, the ACL context and HBM allocations. Verify host TCP reachability
+and NPU RoCE reachability separately. A failed shutdown is not permission to release HBM.
+
 - For `NOT_FOUND`, check the namespace membership, epoch and node addresses.
 - For `BUFFER_NOT_REGISTERED`, verify the handle, registration lifetime and subrange.
 - For `TIMEOUT`, distinguish the caller's wait limit from `io.send.timeout.ms` for unavailable
   routes and the response deadline after submission. Collect the task ID, epoch and affected path.
-- For `UNSUPPORTED`, verify the backend, memory type and peer key length. AIV-RoCE and both UB backends are disabled.
+- For `UNSUPPORTED`, verify the enabled providers, memory type and peer key length. Both UB backends are disabled.
   Set `KV_LOG_LEVEL` before startup to adjust client logging.

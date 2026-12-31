@@ -3,6 +3,9 @@
 
 #include "kv_client_instance.h"
 #include "config.h"
+#ifdef KVCLIENT_ENABLE_AIV_ROCE
+#include "kvclient/aiv_roce_provider.h"
+#endif
 #include "kvclient/cpu_roce_provider.h"
 #include "kvclient/fake_provider.h"
 #include "logger.h"
@@ -40,11 +43,19 @@ Status KvClientInstance::Init(const kv::KvClientConfig& config)
                 provider_ = std::make_unique<FakeProvider>();
             } else if (settings.providerType == kv::TransProviderType::CPU_ROCE) {
                 provider_ = std::make_unique<CpuRoceProvider>();
+#ifdef KVCLIENT_ENABLE_AIV_ROCE
+            } else if (settings.providerType == kv::TransProviderType::AIV_ROCE) {
+                provider_.reset(new AivRoceProvider(settings.deviceId));
+#endif
             } else {
                 return Status::Error(StatusCode::UNSUPPORTED, "unsupported provider.type");
             }
         } else if ((dynamic_cast<FakeProvider*>(provider_.get()) &&
                     settings.providerType != kv::TransProviderType::FAKE) ||
+#ifdef KVCLIENT_ENABLE_AIV_ROCE
+                   (dynamic_cast<AivRoceProvider*>(provider_.get()) &&
+                    settings.providerType != kv::TransProviderType::AIV_ROCE) ||
+#endif
                    (dynamic_cast<CpuRoceProvider*>(provider_.get()) &&
                     settings.providerType != kv::TransProviderType::CPU_ROCE)) {
             return Status::Error(StatusCode::UNSUPPORTED,

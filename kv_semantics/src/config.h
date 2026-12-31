@@ -21,6 +21,7 @@ inline const char* ProviderName(kv::TransProviderType type) noexcept
 // Parsed once at startup, before any backend resource is allocated.
 struct RuntimeConfig {
     kv::TransProviderType providerType{kv::TransProviderType::FAKE};
+    int deviceId{-1};
     IoLimits io{};
     ConnectionOptions connection{};
     ViewConfig view{};

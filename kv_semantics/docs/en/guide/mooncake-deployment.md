@@ -59,8 +59,10 @@ native store.
 
 ## Register and transfer buffers
 
-- Register the complete host memory region with Mooncake before submitting slices. The
-  client accepts host and pinned host memory. AIV-RoCE and both UB backends are disabled.
+- Register the complete memory region with Mooncake before submitting slices. Use
+  `MC_STORE_HOST` with CPU-RoCE or FAKE. With an [AIV-RoCE build](../../../README.md#aiv-roce),
+  use `MC_STORE_DEVICE` and the logical device ID of the HBM allocation. The embedding
+  process must initialize ACL before creating the client and keep it active until shutdown.
 - Ordinary transfers use cumulative slice lengths for object offsets. Range transfers
   use each slice's `object_offset`. Each nonempty slice must fit a registered region.
 - The plugin resolves keys through `CacheKey::FromString`. Keep engine and layout options
@@ -89,4 +91,4 @@ ldd "$MC_EXTERNAL_STORE_PLUGIN"
 
 An invalid registration often indicates a slice outside the registered range or a device
 buffer. A missing key can also result from a tenant, namespace, key encoding or routing
-mismatch. For connection failures, check the [CPU-RoCE requirements](kv-client-user-guide.md#cpu-roce-and-troubleshooting).
+mismatch. For connection failures, check the [RoCE requirements](kv-client-user-guide.md#roce-and-troubleshooting).
