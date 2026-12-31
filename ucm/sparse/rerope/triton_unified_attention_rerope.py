@@ -551,10 +551,10 @@ def kernel_unified_attention_3d(
 
         # compute running maximum
         # m_j : (BLOCK_M,)
-        m_j = tl.maximum(M, tl.max(S, axis=1))
-        # For sliding window there's a chance the max is -inf due to masking of
-        # the entire row. In this case we need to set m_j 0 to avoid NaN
-        m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
+        next_max = tl.maximum(M, tl.max(S, axis=1))
+        # Use zero only for the subtraction. An empty block must not raise
+        # the running maximum for the next block or the segment reduction.
+        m_j = tl.where(next_max > float("-inf"), next_max, 0.0)
 
         # P : (BLOCK_M, BLOCK_SIZE,)
         P = tl.exp(S - m_j[:, None])
@@ -570,7 +570,7 @@ def kernel_unified_attention_3d(
 
         # update constants
         L = L * alpha + l_j
-        M = m_j
+        M = next_max
 
         # acc : (BLOCK_M, HEAD_SIZE_PADDED)
         acc += tl.dot(P.to(V.dtype), V)
@@ -631,25 +631,28 @@ def reduce_segments(
     blocks_per_segment = cdiv_fn(seq_len, num_segments * BLOCK_SIZE)
 
     # create masks for subsequent loads
-    act_num_segments = cdiv_fn(seq_len, blocks_per_segment * BLOCK_SIZE)
+    # An empty sequence has no blocks. Keep the divisor nonzero so its mask is empty.
+    act_num_segments = cdiv_fn(seq_len, tl.maximum(blocks_per_segment, 1) * BLOCK_SIZE)
     segm_mask = tl.arange(0, NUM_SEGMENTS_PER_SEQ) < tl.full(
         [NUM_SEGMENTS_PER_SEQ], act_num_segments, dtype=tl.int32
     )
     dim_mask = tl.where(tl.arange(0, HEAD_SIZE_PADDED) < HEAD_SIZE, 1, 0).to(tl.int1)
 
-    # load segment maxima
+    # A fully masked segment can have a placeholder maximum of zero. Including
+    # it in the reduction can underflow the weights of valid, negative scores.
     segm_offset = (
         query_token_idx.to(tl.int64) * (num_query_heads * NUM_SEGMENTS_PER_SEQ)
         + query_head_idx * NUM_SEGMENTS_PER_SEQ
         + tl.arange(0, NUM_SEGMENTS_PER_SEQ)
     )
     segm_max = tl.load(segm_max_ptr + segm_offset, mask=segm_mask, other=float("-inf"))
-    overall_max = tl.max(segm_max)
-
-    # load and rescale segment exp sums
     segm_expsum = tl.load(segm_expsum_ptr + segm_offset, mask=segm_mask, other=0.0)
-    segm_expsum = segm_expsum * tl.exp(segm_max - overall_max)
-    overall_expsum = tl.sum(segm_expsum)
+    segm_max = tl.where(segm_expsum == 0.0, float("-inf"), segm_max)
+    overall_max = tl.max(segm_max)
+    # With no contributing segments, exp(-inf - 0) gives zero for every weight.
+    overall_max = tl.where(overall_max == float("-inf"), 0.0, overall_max)
+    weights = tl.exp(segm_max - overall_max)
+    overall_expsum = tl.sum(segm_expsum * weights)
 
     # load, rescale, and add segment attention outputs
     segm_output_offset = (
@@ -664,7 +667,7 @@ def reduce_segments(
         mask=segm_mask[:, None] & dim_mask[None, :],
         other=0.0,
     )
-    segm_output *= tl.exp(segm_max - overall_max)[:, None]
+    segm_output *= weights[:, None]
     acc_sum = tl.sum(segm_output, axis=0)
     # safely divide by overall_expsum, returning 0.0 if overall_expsum is 0
     acc = tl.where(overall_expsum == 0.0, 0.0, acc_sum / overall_expsum)
