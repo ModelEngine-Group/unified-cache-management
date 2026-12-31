@@ -31,7 +31,7 @@ ucm_connectors:
       #   wa: "101"
       # Keys match the nonempty text after the last '_' in unique_id
       # exactly (case-sensitive, no wildcards or '_' in the suffix).
-      # Omitting kv_ns_ids uses the transport's configured kv_ns_id or 0.
+      # Omitting kv_ns_ids uses the empty namespace as the default route.
 
       # cpu ip where mock server runs
       # Multi-ASU example: asu_ips: ["223.223.8.11", "223.223.8.12"]
@@ -54,8 +54,6 @@ ucm_connectors:
       asu_wait_timeout_ms: 5000
       asu_query_timeout_ms: 500
       asu_max_error_count: 2
-      asu_client_max_inflight_tasks: 1024
-      asu_transport_max_inflight_tasks: 1024
       asu_sc: true
       asu_completion_poll_spin_limit: 16
 
