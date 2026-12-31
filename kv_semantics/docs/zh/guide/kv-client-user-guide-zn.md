@@ -33,6 +33,12 @@ build/kvclient/kvclient_roundtrip examples/host.cfg
 `cuda` 或 `ascend`。CUDA 和 Ascend CPU-RoCE 内存后端，以及 CUDA-RoCE 和 UB Provider 当前只保留接口并返回 `UNSUPPORTED`。
 昇腾设备可通过 `memory.device.type` 预留选择 `auto`、`a2`、`a3` 或 `a5`，默认值为 `auto`。
 
+当前启用的组合是 `provider.type=FAKE` + `memory.type=host`、
+`provider.type=cpu_roce` + `memory.type=host`，以及 `provider.type=aiv_roce` +
+`memory.type=ascend`。`cuda_roce` + `cuda`、`aiv_ub` + `ascend` 和 `aicpu_ub` +
+`ascend` 只保留接口并返回 `UNSUPPORTED`，其他 Provider 与 memory 组合会被拒绝。
+部署配置中请显式写出 `memory.type`。
+
 示例文件按节组织，含 `[SrcConfig]` 和 `[DstConfig]`。每个源地址使用
 `srcIpConfig = ip,port,master|slaver,gidIndex,rocePort`。每个目的端点使用
 `dstIpConfig = ip,port,nodeId`，在 `kvns` 中列出该目标组服务的命名空间。

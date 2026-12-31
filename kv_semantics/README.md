@@ -79,6 +79,13 @@ Relative `view.config_path` values resolve from the working directory. When adap
 | `busy.duration.s` | 1 | Delay before one retry after the peer explicitly rejects a command as busy. |
 | `wait_timeout_ms` | 100 | Caller wait limit when the timeout argument is zero. |
 
+The enabled provider and memory combinations are explicit. `FAKE` uses `host` memory,
+`cpu_roce` uses `host` memory, and `aiv_roce` uses `ascend` memory. The following
+combinations are reserved and currently return `UNSUPPORTED`: `cuda_roce` with `cuda`,
+`aiv_ub` with `ascend`, and `aicpu_ub` with `ascend`. Any other provider and memory
+pair is rejected by configuration parsing. Set `memory.type` even when the default would
+select the same backend so the intended combination is visible in deployment files.
+
 For a file-backed view, use `view.mode=1` and `view.file`. Publish a complete snapshot by
 atomic replacement and increase the epoch on each update.
 

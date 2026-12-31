@@ -68,6 +68,11 @@ cmake --install build/host --prefix "$PWD/build/sdk"
 | `busy.duration.s` | 1 | 对端明确返回忙后，等待该时长再重试一次。 |
 | `wait_timeout_ms` | 100 | 调用方传入的等待超时为零时使用的时限。 |
 
+Provider 与 memory 的启用组合是固定的。`FAKE` 使用 `host`，`cpu_roce` 使用 `host`，
+`aiv_roce` 使用 `ascend`。`cuda_roce` + `cuda`、`aiv_ub` + `ascend` 和
+`aicpu_ub` + `ascend` 目前只保留接口，会返回 `UNSUPPORTED`。其他 Provider 与 memory
+组合会在配置解析阶段拒绝。即使默认值已经正确，也建议显式写出 `memory.type`，方便确认部署组合。
+
 使用文件更新视图时，设置 `view.mode=1` 和 `view.file`。更新时递增版本号，原子替换完整快照文件。
 
 ```text

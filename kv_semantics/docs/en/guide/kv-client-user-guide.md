@@ -37,6 +37,12 @@ namespace lists. Select `provider.type` explicitly. `memory.type` accepts `host`
 providers, are reserved interfaces and currently return `UNSUPPORTED`.
 For Ascend hardware, `memory.device.type` reserves `auto`, `a2`, `a3` and `a5`; `auto` is the default.
 
+The enabled combinations are `provider.type=FAKE` with `memory.type=host`,
+`provider.type=cpu_roce` with `memory.type=host`, and `provider.type=aiv_roce` with
+`memory.type=ascend`. `cuda_roce` + `cuda`, `aiv_ub` + `ascend`, and `aicpu_ub` +
+`ascend` are reserved combinations and return `UNSUPPORTED`. Other provider and memory
+pairings are rejected. Write `memory.type` explicitly in deployment files.
+
 The example file uses sections, including `[SrcConfig]` and `[DstConfig]`. Each source line
 uses `srcIpConfig = ip,port,master|slaver,gidIndex,rocePort`. In a destination group use one
 `dstIpConfig = ip,port,nodeId` per endpoint and list the group's namespaces in `kvns`.
