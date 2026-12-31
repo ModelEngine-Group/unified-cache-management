@@ -67,7 +67,7 @@ curl -s -X POST http://127.0.0.1:8000/v1/ucm/runtime_mode \
   -d '{"enabled": true}'
 ```
 
-`{"mode": "enabled"}` / `{"mode": "disabled"}`（以及 `on` / `off` 等别名）与 `{"enabled": true}` / `{"enabled": false}` 等价。同时提供两个字段时，只有取值一致才会被接受。
+`{"mode": "enabled"}` / `{"mode": "disabled"}` 与 `{"enabled": true}` / `{"enabled": false}` 等价。`mode` 去除首尾空白后不区分大小写，并接受以下别名：启用方向 `enable`、`on`、`true`、`1`、`full`；禁用方向 `disable`、`off`、`false`、`0`、`bypass`。`enabled` 字段接受 JSON 布尔值或字符串 `"true"` / `"false"`。同时提供两个字段时，只有取值一致才会被接受。`runtime_mode` 配置项同样接受上述规范值与别名。
 
 `POST` 通过 EngineCore utility RPC 同步执行，收到响应时所有调度侧连接器的内存状态都已经更新：
 

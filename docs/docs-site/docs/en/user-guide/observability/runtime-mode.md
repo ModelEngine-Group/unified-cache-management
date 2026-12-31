@@ -67,7 +67,7 @@ curl -s -X POST http://127.0.0.1:8000/v1/ucm/runtime_mode \
   -d '{"enabled": true}'
 ```
 
-`{"mode": "enabled"}` / `{"mode": "disabled"}` (plus aliases such as `on` / `off`) are equivalent to `{"enabled": true}` / `{"enabled": false}`. If both fields are provided they must agree.
+`{"mode": "enabled"}` / `{"mode": "disabled"}` are equivalent to `{"enabled": true}` / `{"enabled": false}`. `mode` is matched case-insensitively after trimming whitespace and also accepts these aliases: enabled direction `enable`, `on`, `true`, `1`, `full`; disabled direction `disable`, `off`, `false`, `0`, `bypass`. The `enabled` field accepts a JSON boolean or the strings `"true"` / `"false"`. If both fields are provided they must agree. The same canonical values and aliases are accepted by the `runtime_mode` configuration option.
 
 `POST` calls the EngineCore utility RPC synchronously and returns after every scheduler-side connector has updated its in-memory state:
 

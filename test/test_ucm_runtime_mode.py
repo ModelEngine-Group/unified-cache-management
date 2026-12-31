@@ -155,6 +155,13 @@ class TestModeFromPayload:
             with pytest.raises(ValueError):
                 mode_from_payload(payload)
 
+    def test_invalid_mode_error_lists_accepted_aliases(self):
+        with pytest.raises(ValueError) as exc_info:
+            mode_from_payload({"mode": "lite"})
+        message = str(exc_info.value)
+        for alias in ("enabled", "on", "full", "disabled", "off", "bypass"):
+            assert alias in message
+
 
 # ---------------------------------------------------------------------------
 # EngineCore RPC / HTTP service (no FastAPI required)

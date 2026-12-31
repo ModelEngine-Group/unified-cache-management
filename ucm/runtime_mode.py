@@ -40,6 +40,7 @@ __all__ = [
     "mode_gauge_value",
     "parse_runtime_mode",
     "resolve_runtime_mode_setting",
+    "runtime_mode_aliases",
 ]
 
 
@@ -77,8 +78,18 @@ _MODE_ALIASES: dict[str, UCMRuntimeMode] = {
 }
 
 
+def runtime_mode_aliases() -> tuple[str, ...]:
+    """Return every string value accepted by :func:`parse_runtime_mode`."""
+    return tuple(_MODE_ALIASES)
+
+
 def parse_runtime_mode(value: Any) -> Optional[UCMRuntimeMode]:
-    """Return the mode for ``value`` or ``None`` when it is not recognized."""
+    """Return the mode for ``value`` or ``None`` when it is not recognized.
+
+    ``value`` is matched case-insensitively after stripping whitespace against
+    :func:`runtime_mode_aliases`; canonical values are ``enabled`` and
+    ``disabled``.
+    """
     if isinstance(value, UCMRuntimeMode):
         return value
     if not isinstance(value, str):
@@ -104,7 +115,7 @@ def resolve_runtime_mode_setting(
     if mode is None:
         raise ValueError(
             "Invalid 'runtime_mode' value "
-            f"{raw_mode!r}; expected one of "
-            f"{[item.value for item in UCMRuntimeMode]}."
+            f"{raw_mode!r}; expected 'enabled' or 'disabled' "
+            f"(accepted aliases: {', '.join(runtime_mode_aliases())})."
         )
     return mode

@@ -37,7 +37,7 @@ import asyncio
 from typing import Any, Optional
 
 from ucm.logger import init_logger
-from ucm.runtime_mode import UCMRuntimeMode, parse_runtime_mode
+from ucm.runtime_mode import UCMRuntimeMode, parse_runtime_mode, runtime_mode_aliases
 
 logger = init_logger(__name__)
 
@@ -78,15 +78,16 @@ def mode_from_payload(payload: Any) -> UCMRuntimeMode:
         elif isinstance(raw, str) and raw.strip().lower() in {"true", "false"}:
             candidate = parse_runtime_mode(raw)
         else:
-            raise ValueError("'enabled' must be a JSON boolean (true or false)")
+            raise ValueError(
+                "'enabled' must be a JSON boolean or the string 'true'/'false'"
+            )
         assert candidate is not None
         selected = candidate
     if "mode" in payload:
         candidate = parse_runtime_mode(payload.get("mode"))
         if candidate is None:
             raise ValueError(
-                "'mode' must be one of: "
-                + ", ".join(mode.value for mode in UCMRuntimeMode)
+                "'mode' must be one of: " + ", ".join(runtime_mode_aliases())
             )
         if selected is not None and selected is not candidate:
             raise ValueError("'enabled' and 'mode' conflict")
