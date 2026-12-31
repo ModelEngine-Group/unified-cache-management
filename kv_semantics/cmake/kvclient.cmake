@@ -58,7 +58,8 @@ kvclient_module(router router.h router/router_impl.h)
 kvclient_module(scheduler scheduler.h scheduler/scheduler_impl.h)
 kvclient_module(connection connection_manager.h connection/connection_manager_impl.h)
 kvclient_module(buffer buffer_manager.h buffer/buffer_manager_impl.h)
-kvclient_module(cpu_roce cpu_roce_provider.h provider/cpu_roce/cpu_roce_provider_impl.h)
+kvclient_module(cpu_roce cpu_roce_provider.h provider/cpu_roce/cpu_roce_provider_impl.h
+                 provider/cpu_roce/host_memory_backend.h)
 kvclient_module(aiv_roce aiv_roce_provider.h provider/aiv_roce/aiv_roce_provider_impl.h provider/aiv_roce/device.h)
 kvclient_module(cuda_roce cuda_roce_provider.h kvclient/unsupported_provider.h)
 kvclient_module(aiv_ub aiv_ub_provider.h kvclient/unsupported_provider.h)
@@ -93,6 +94,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
 endif()
 set(cpu_roce_sources
     src/provider/cpu_roce/cpu_roce_provider.cc
+    src/provider/cpu_roce/host_memory_backend.cc
     src/provider/cpu_roce/connection.cc
     src/provider/cpu_roce/send.cc
     src/provider/cpu_roce/roce_wire.cc

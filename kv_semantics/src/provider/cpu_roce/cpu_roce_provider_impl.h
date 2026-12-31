@@ -12,6 +12,8 @@
 #include <thread>
 #include "device.h"
 #include "kvclient/cpu_roce_provider.h"
+#include "kvclient/memory_backend.h"
+#include "host_memory_backend.h"
 #include "kvclient/wire.h"
 #include "roce_tcp_channel.h"
 
@@ -86,6 +88,7 @@ struct CpuRoceProviderImpl {
     // No registry lock is held over TCP setup or an acquisition of Connection::lock.
     std::shared_mutex lifetime;
     std::unordered_map<void*, Allocation> allocations;
+    std::unique_ptr<HostMemoryBackend> memoryBackend;
     std::vector<Port> ports;
     std::unique_ptr<Response[]> responses;
     ConnectionOptions options;

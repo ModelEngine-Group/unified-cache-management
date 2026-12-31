@@ -12,8 +12,6 @@
 namespace kvclient {
 namespace {
 
-std::atomic<kv::MRHandle> nextHandle{1};
-
 bool ValidLayout(const IoLimits& io, const ConnectionOptions& config, const BufferLayout& layout)
 {
     if (!io.sendCores || !io.workersPerCore || !io.maxInflightWqe || !config.dataQps ||
@@ -47,18 +45,12 @@ bool ValidLayout(const IoLimits& io, const ConnectionOptions& config, const Buff
     return true;
 }
 
-bool Deregister(std::vector<std::unique_ptr<cpu_roce::Region>>& regions)
-{
-    for (auto& region : regions) {
-        if (region && !region->Deregister()) { return false; }
-        region.reset();
-    }
-    return true;
-}
-
 }  // namespace
 
-CpuRoceProvider::CpuRoceProvider() : impl_(std::make_unique<CpuRoceProviderImpl>()) {}
+CpuRoceProvider::CpuRoceProvider() : impl_(std::make_unique<CpuRoceProviderImpl>())
+{
+    impl_->memoryBackend = MakeCpuRoceHostMemoryBackend(*impl_);
+}
 CpuRoceProvider::~CpuRoceProvider() = default;
 
 CpuRoceProviderImpl::~CpuRoceProviderImpl()
@@ -73,40 +65,12 @@ CpuRoceProviderImpl::~CpuRoceProviderImpl()
 
 Status CpuRoceProvider::Malloc(std::size_t bytes, MemType type, MemAddr& out)
 {
-    if (!bytes || (type != MemType::Mirror && type != MemType::Share)) {
-        return {StatusCode::INVALID_ARGUMENT, {}};
-    }
-    std::unique_lock guard(impl_->lifetime);
-    constexpr auto alignment = std::align_val_t{alignof(RingProgress)};
-    auto* ptr = ::operator new(bytes, alignment, std::nothrow);
-    if (!ptr) { return {StatusCode::RESOURCE_BUSY, {}}; }
-    try {
-        impl_->allocations.emplace(ptr, CpuRoceProviderImpl::Allocation{bytes, type});
-    } catch (const std::bad_alloc&) {
-        ::operator delete(ptr, alignment);
-        return {StatusCode::RESOURCE_BUSY, {}};
-    }
-    out = {ptr, ptr};
-    return Status::OK();
+    return impl_->memoryBackend->Malloc(bytes, type, out);
 }
 
 Status CpuRoceProvider::Free(MemType type, MemAddr& address)
 {
-    auto& state = *impl_;
-    std::unique_lock guard(state.lifetime);
-    auto it = state.allocations.find(address.hostAddr);
-    if (it == state.allocations.end() || it->second.type != type ||
-        address.hostAddr != address.deviceAddr) {
-        return {StatusCode::INVALID_ARGUMENT, {}};
-    }
-    if (state.layout.mirrorAddr.hostAddr == address.hostAddr ||
-        state.layout.shareAddr.hostAddr == address.hostAddr) {
-        return {StatusCode::RESOURCE_BUSY, {}};
-    }
-    ::operator delete(address.hostAddr, std::align_val_t{alignof(RingProgress)});
-    state.allocations.erase(it);
-    address = {};
-    return Status::OK();
+    return impl_->memoryBackend->Free(type, address);
 }
 
 Status CpuRoceProvider::Init(const IoLimits& io, const ConnectionOptions& config,
@@ -116,7 +80,8 @@ Status CpuRoceProvider::Init(const IoLimits& io, const ConnectionOptions& config
     if (impl_->running || impl_->layout.shareAddr.hostAddr) {
         return {StatusCode::RESOURCE_BUSY, {}};
     }
-    Status result;
+    Status result = impl_->memoryBackend->Init(MemoryBackendConfig{});
+    if (!result.ok()) { return result; }
     try {
         result = impl_->Start(io, config, layout);
     } catch (const std::bad_alloc&) {
@@ -218,17 +183,15 @@ bool CpuRoceProviderImpl::Stop() noexcept
     }
     if (!closed) { return false; }
     responses.reset();
-    for (auto& item : registrations) {
-        if (!Deregister(item.second->regions)) { return false; }
-    }
+    if (memoryBackend && !memoryBackend->Shutdown().ok()) { return false; }
     for (auto& port : ports) {
         if (!port.device->ReleaseSendBuffers()) { return false; }
         if (port.replies && !port.replies->Deregister()) { return false; }
         port.replies.reset();
     }
+    registrations.clear();
     workers.clear();
     conns.clear();
-    registrations.clear();
     ports.clear();
     pollers.clear();
     senders.clear();
@@ -249,76 +212,12 @@ Status CpuRoceProvider::Shutdown()
 Status CpuRoceProvider::RegisterRegions(Range<const MemoryRegion> input,
                                         std::vector<RegisteredMemory>& out)
 {
-    auto& state = *impl_;
-    std::shared_lock life(state.lifetime);
-    if (!state.running) { return {StatusCode::NOT_INITIALIZED, {}}; }
-    if (input.size && !input.data) { return {StatusCode::INVALID_ARGUMENT, {}}; }
-    std::lock_guard lock(state.memory);
-    std::vector<RegisteredMemory> records;
-    // Publish no handles until the entire batch is pinned on every configured port.
-    try {
-        records.reserve(input.size);
-        decltype(state.registrations) additions;
-        for (std::size_t i = 0; i < input.size; ++i) {
-            const auto& region = input.data[i];
-            if (region.memoryType != kv::MemoryType::HOST &&
-                region.memoryType != kv::MemoryType::HOST_PINNED) {
-                return {StatusCode::BUFFER_NOT_SUPPORTED, {}};
-            }
-            if (!region.addr || !region.size ||
-                region.size - 1 > std::numeric_limits<std::uintptr_t>::max() - region.addr) {
-                return {StatusCode::INVALID_ARGUMENT, {}};
-            }
-            auto mr = std::make_shared<CpuRoceProviderImpl::Registration>();
-            for (auto& port : state.ports) {
-                std::unique_ptr<cpu_roce::Region> registration;
-                auto status = port.device->Register(region, registration);
-                if (!status.ok()) { return status; }
-                mr->regions.push_back(std::move(registration));
-            }
-            const auto handle = nextHandle.fetch_add(1, std::memory_order_relaxed);
-            if (!handle || state.registrations.count(handle)) {
-                return {StatusCode::RESOURCE_BUSY, {}};
-            }
-            mr->record = {region, handle, mr->regions.front()->rkey};
-            records.push_back(mr->record);
-            additions.emplace(handle, std::move(mr));
-        }
-        state.registrations.reserve(state.registrations.size() + input.size);
-        state.registrations.merge(additions);
-    } catch (const std::bad_alloc&) {
-        return {StatusCode::RESOURCE_BUSY, {}};
-    }
-    out = std::move(records);
-    return Status::OK();
+    return impl_->memoryBackend->RegisterRegions(input, out);
 }
 
 Status CpuRoceProvider::UnregisterRegions(Range<const RegisteredMemory> input)
 {
-    auto& state = *impl_;
-    std::shared_lock life(state.lifetime);
-    if (!state.running) { return {StatusCode::NOT_INITIALIZED, {}}; }
-    if (input.size && !input.data) { return {StatusCode::INVALID_ARGUMENT, {}}; }
-    std::lock_guard lock(state.memory);
-    for (std::size_t i = 0; i < input.size; ++i) {
-        const auto& record = input.data[i];
-        auto it = state.registrations.find(record.handle);
-        if (it == state.registrations.end() || it->second->record.tokenId != record.tokenId) {
-            return {StatusCode::BUFFER_NOT_REGISTERED, {}};
-        }
-        if (it->second.use_count() != 1) { return {StatusCode::RESOURCE_BUSY, {}}; }
-    }
-    for (std::size_t i = 0; i < input.size; ++i) {
-        state.registrations.at(input.data[i].handle)->retiring = true;
-    }
-    for (std::size_t i = 0; i < input.size; ++i) {
-        auto& mr = *state.registrations.at(input.data[i].handle);
-        if (!Deregister(mr.regions)) { return {StatusCode::IO_ERROR, {}}; }
-    }
-    for (std::size_t i = 0; i < input.size; ++i) {
-        state.registrations.erase(input.data[i].handle);
-    }
-    return Status::OK();
+    return impl_->memoryBackend->UnregisterRegions(input);
 }
 
 }  // namespace kvclient
