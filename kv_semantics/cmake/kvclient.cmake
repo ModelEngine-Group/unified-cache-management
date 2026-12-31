@@ -60,7 +60,8 @@ kvclient_module(connection connection_manager.h connection/connection_manager_im
 kvclient_module(buffer buffer_manager.h buffer/buffer_manager_impl.h)
 kvclient_module(cpu_roce cpu_roce_provider.h provider/cpu_roce/cpu_roce_provider_impl.h
                  provider/cpu_roce/host_memory_backend.h)
-kvclient_module(aiv_roce aiv_roce_provider.h provider/aiv_roce/aiv_roce_provider_impl.h provider/aiv_roce/device.h)
+kvclient_module(aiv_roce aiv_roce_provider.h provider/aiv_roce/aiv_roce_provider_impl.h
+                provider/aiv_roce/device.h provider/aiv_roce/ascend_memory_backend.h)
 kvclient_module(cuda_roce cuda_roce_provider.h kvclient/unsupported_provider.h)
 kvclient_module(aiv_ub aiv_ub_provider.h kvclient/unsupported_provider.h)
 kvclient_module(aicpu_ub aicpu_ub_provider.h kvclient/unsupported_provider.h)
@@ -122,6 +123,7 @@ endif()
 if("aiv_roce" IN_LIST selected_modules AND (BUILD_UNIT_TESTS OR KVCLIENT_ENABLE_AIV_ROCE))
     add_library(kvclient_aiv_host OBJECT
         src/provider/aiv_roce/aiv_roce_provider.cc
+        src/provider/aiv_roce/ascend_memory_backend.cc
         src/provider/aiv_roce/connection.cc
         src/provider/aiv_roce/send.cc)
     target_include_directories(kvclient_aiv_host PRIVATE src src/common)

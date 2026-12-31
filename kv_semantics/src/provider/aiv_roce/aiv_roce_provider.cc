@@ -10,7 +10,6 @@
 namespace kvclient {
 using namespace aiv_roce;
 namespace {
-std::atomic<kv::MRHandle> nextHandle{1};
 
 bool ValidLayout(const IoLimits& io, const ConnectionOptions& options, const BufferLayout& layout)
 {
@@ -44,6 +43,7 @@ AivRoceProvider::AivRoceProvider() : AivRoceProvider(-1) {}
 AivRoceProvider::AivRoceProvider(int id) : impl_(std::make_unique<AivRoceProviderImpl>())
 {
     impl_->deviceId = id;
+    impl_->memoryBackend = MakeAivRoceAscendMemoryBackend(*impl_);
 }
 
 AivRoceProvider::~AivRoceProvider()
@@ -68,47 +68,12 @@ AivRoceProvider::~AivRoceProvider()
 
 Status AivRoceProvider::Malloc(std::size_t size, MemType type, MemAddr& out)
 {
-    auto& s = *impl_;
-    std::unique_lock lock(s.lifetime);
-    if (!s.context.handle) {
-        auto status = OpenContext(s.deviceId, s.context);
-        if (!status.ok()) { return status; }
-    }
-    ScopedContext scope(s.context);
-    if (!scope) { return {StatusCode::NOT_INITIALIZED, {}}; }
-    auto status = Allocate(size, type, out);
-    if (out.hostAddr) {
-        try {
-            s.allocations.emplace(out.hostAddr,
-                                  AivRoceProviderImpl::Allocation{size, type, out.deviceAddr});
-        } catch (const std::bad_alloc&) {
-            Release(type, out);
-            return {StatusCode::RESOURCE_BUSY, {}};
-        }
-    }
-    return status;
+    return impl_->memoryBackend->Malloc(size, type, out);
 }
 
 Status AivRoceProvider::Free(MemType type, MemAddr& addr)
 {
-    auto& s = *impl_;
-    std::unique_lock lock(s.lifetime);
-    auto it = s.allocations.find(addr.hostAddr);
-    if (it == s.allocations.end() || it->second.type != type ||
-        it->second.device != addr.deviceAddr) {
-        return {StatusCode::INVALID_ARGUMENT, {}};
-    }
-    if (addr.hostAddr == s.layout.mirrorAddr.hostAddr ||
-        addr.hostAddr == s.layout.shareAddr.hostAddr) {
-        return {StatusCode::RESOURCE_BUSY, {}};
-    }
-    ScopedContext scope(s.context);
-    if (!scope || !Release(type, addr)) {
-        it->second.device = addr.deviceAddr;
-        return {StatusCode::IO_ERROR, {}};
-    }
-    s.allocations.erase(it);
-    return Status::OK();
+    return impl_->memoryBackend->Free(type, addr);
 }
 
 Status AivRoceProvider::Init(const IoLimits& io, const ConnectionOptions& options,
@@ -119,6 +84,11 @@ Status AivRoceProvider::Init(const IoLimits& io, const ConnectionOptions& option
     if (s.layout.shareAddr.hostAddr) { return {StatusCode::RESOURCE_BUSY, {}}; }
     ScopedContext scope(s.context);
     if (!scope) { return {StatusCode::NOT_INITIALIZED, {}}; }
+    MemoryBackendConfig memoryConfig;
+    memoryConfig.type = MemoryBackendType::ASCEND;
+    memoryConfig.deviceId = s.deviceId;
+    auto memoryStatus = s.memoryBackend->Init(memoryConfig);
+    if (!memoryStatus.ok()) { return memoryStatus; }
     Status result;
     try {
         result = s.Start(io, options, layout);
@@ -231,10 +201,7 @@ bool AivRoceProviderImpl::Stop() noexcept
     }
     conns.clear();
     responses.reset();
-    for (auto& item : registrations) {
-        if (!item.second->Deregister()) { return false; }
-    }
-    registrations.clear();
+    if (memoryBackend && !memoryBackend->Shutdown().ok()) { return false; }
     for (auto& port : ports) {
         if ((port.send && !port.send->Deregister()) ||
             (port.replies && !port.replies->Deregister())) {
@@ -279,69 +246,12 @@ bool AivRoceProviderImpl::Registration::Deregister() noexcept
 Status AivRoceProvider::RegisterRegions(Range<const MemoryRegion> input,
                                         std::vector<RegisteredMemory>& out)
 {
-    auto& s = *impl_;
-    std::shared_lock life(s.lifetime);
-    if (!s.running) { return {StatusCode::NOT_INITIALIZED, {}}; }
-    if (input.size && !input.data) { return {StatusCode::INVALID_ARGUMENT, {}}; }
-    ScopedContext scope(s.context);
-    if (!scope) { return {StatusCode::IO_ERROR, {}}; }
-    std::lock_guard lock(s.memory);
-    std::vector<RegisteredMemory> result;
-    decltype(s.registrations) additions;
-    try {
-        result.reserve(input.size);
-        for (std::size_t i = 0; i < input.size; ++i) {
-            const auto& region = input.data[i];
-            if (region.memoryType != kv::MemoryType::DEVICE ||
-                (region.deviceId != -1 && region.deviceId != s.context.device)) {
-                return {StatusCode::BUFFER_NOT_SUPPORTED, {}};
-            }
-            if (!region.addr || !region.size || region.size - 1 > UINT64_MAX - region.addr) {
-                return {StatusCode::INVALID_ARGUMENT, {}};
-            }
-            auto mr = std::make_shared<AivRoceProviderImpl::Registration>();
-            for (auto& port : s.ports) {
-                auto& reg = mr->regions.emplace_back();
-                auto status = port.device->Register(region, reg);
-                if (!status.ok()) { return status; }
-            }
-            const auto handle = nextHandle.fetch_add(1);
-            mr->record = {region, handle, mr->regions.front()->rkey};
-            result.push_back(mr->record);
-            additions.emplace(handle, std::move(mr));
-        }
-        s.registrations.reserve(s.registrations.size() + input.size);
-        s.registrations.merge(additions);
-        out = std::move(result);
-        return Status::OK();
-    } catch (const std::bad_alloc&) {
-        return {StatusCode::RESOURCE_BUSY, {}};
-    }
+    return impl_->memoryBackend->RegisterRegions(input, out);
 }
 
 Status AivRoceProvider::UnregisterRegions(Range<const RegisteredMemory> input)
 {
-    auto& s = *impl_;
-    std::shared_lock life(s.lifetime);
-    if (!s.running) { return {StatusCode::NOT_INITIALIZED, {}}; }
-    if (input.size && !input.data) { return {StatusCode::INVALID_ARGUMENT, {}}; }
-    ScopedContext scope(s.context);
-    if (!scope) { return {StatusCode::IO_ERROR, {}}; }
-    std::lock_guard lock(s.memory);
-    for (std::size_t i = 0; i < input.size; ++i) {
-        const auto& record = input.data[i];
-        auto it = s.registrations.find(record.handle);
-        if (it == s.registrations.end() || it->second->record.tokenId != record.tokenId) {
-            return {StatusCode::BUFFER_NOT_REGISTERED, {}};
-        }
-        if (it->second.use_count() != 1) { return {StatusCode::RESOURCE_BUSY, {}}; }
-    }
-    for (std::size_t i = 0; i < input.size; ++i) {
-        auto& mr = *s.registrations.at(input.data[i].handle);
-        mr.retiring = true;
-        if (!mr.Deregister()) { return {StatusCode::IO_ERROR, {}}; }
-    }
-    for (std::size_t i = 0; i < input.size; ++i) { s.registrations.erase(input.data[i].handle); }
-    return Status::OK();
+    return impl_->memoryBackend->UnregisterRegions(input);
 }
+
 }  // namespace kvclient
