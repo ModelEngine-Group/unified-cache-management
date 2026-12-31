@@ -2168,6 +2168,15 @@ class UCMDirectConnector(KVConnectorBase_V1):
         the id from ``_async_dump_req_ids``, and the remaining worker-side
         sets are not touched by the scheduler. ``_invalid_block_ids`` is
         vLLM block-id scoped, not request-scoped.
+
+        Subclasses that inherit this method (HLA, FAWA, CP, layer-wise) keep
+        their scheduler-side request state in ``requests_meta`` and the two
+        async-load containers cleared above. Their own ``_pending_*_loads`` /
+        ``_failed_*_loads`` containers are written and polled only by the
+        worker-side ``start_load_kv()`` / ``get_finished()`` paths, which have
+        no runtime-mode gate, so the scheduler-side bypass leaves them alone.
+        A subclass that adds scheduler-side request bookkeeping must override
+        this method and clear it after calling ``super()``.
         """
         request_id = request.request_id
         self._pending_async_load_dispatches.pop(request_id, None)

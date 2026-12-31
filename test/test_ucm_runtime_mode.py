@@ -721,6 +721,46 @@ class TestConnectorFacadeRuntimeMode:
         assert connector._load_failed_req_ids == {"req-2"}
         assert list(connector.requests_meta) == ["req-2"]
 
+    def test_direct_connector_bypass_keeps_dump_and_worker_side_state(self):
+        """Pin which request-id sets the bypass must leave untouched.
+
+        Final-dump / delayed-free entries belong to a finished request and
+        must survive so the release is still tracked; ``_async_dump_req_ids``
+        is already updated on the preemption edge; the worker-side sets and
+        the HLA/FAWA load containers are not scheduler state.
+        """
+        connector = object.__new__(UCMDirectConnector)
+        final = {"req-1": object()}
+        delay_free = {"req-1"}
+        async_dump = {"req-1"}
+        worker_side = {"req-1"}
+        invalid_blocks = {7, 9}
+        connector._pending_final_dump_dispatches = final
+        connector._delay_free_req_ids = delay_free
+        connector._async_dump_req_ids = async_dump
+        connector._finished_async_load_req_ids = set(worker_side)
+        connector._flushed_final_dump_req_ids = set(worker_side)
+        connector._pending_dump_tasks = []
+        connector._invalid_block_ids = set(invalid_blocks)
+        connector._pending_async_load_dispatches = {"req-1": object()}
+        connector._async_load_req_ids = {"req-1"}
+        connector._load_failed_req_ids = {"req-1"}
+        connector.requests_meta = {"req-1": object()}
+
+        connector._runtime_mode_bypass_request(_request("req-1"))
+
+        assert connector._pending_final_dump_dispatches is final
+        assert connector._delay_free_req_ids is delay_free
+        assert connector._async_dump_req_ids is async_dump
+        assert connector._finished_async_load_req_ids == set(worker_side)
+        assert connector._flushed_final_dump_req_ids == set(worker_side)
+        assert connector._pending_dump_tasks == []
+        assert connector._invalid_block_ids == invalid_blocks
+        assert connector._pending_async_load_dispatches == {}
+        assert connector._async_load_req_ids == set()
+        assert connector._load_failed_req_ids == set()
+        assert connector.requests_meta == {}
+
     def test_support_flags(self):
         assert UCMDirectConnector.supports_runtime_mode_control is True
         assert UCMPDConnector.supports_runtime_mode_control is False
