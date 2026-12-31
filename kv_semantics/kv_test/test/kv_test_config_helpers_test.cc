@@ -9,13 +9,13 @@ TEST(KvTestConfigHelpersTest, AivProviderDoesNotEnableFakeBackend)
 {
     KvTestConfig config;
     kv::TransportConfig transportConfig;
-    transportConfig.providerType = kv::TransProviderType::AIV;
+    transportConfig.providerType = kv::TransProviderType::AIV_UB;
     config.asuClientConfig.transportConfigs.emplace_back(std::move(transportConfig));
 
     EXPECT_FALSE(HasFakeProvider(config));
     MaybePrepareFakeBackend(config);
     EXPECT_EQ(config.asuClientConfig.transportConfigs.front().providerType,
-              kv::TransProviderType::AIV);
+              kv::TransProviderType::AIV_UB);
     EXPECT_TRUE(config.asuClientConfig.transportConfigs.front().attrs.empty());
     EXPECT_EQ(AllocationPolicyForConfig(config), DeviceAllocationPolicy::AIV_REGISTERABLE);
 }
@@ -32,7 +32,7 @@ TEST(KvTestConfigHelpersTest, FakeDefaultsDoNotModifyAivTransport)
 
     kv::TransportConfig aivConfig;
     aivConfig.nodeId = 2;
-    aivConfig.providerType = kv::TransProviderType::AIV;
+    aivConfig.providerType = kv::TransProviderType::AIV_UB;
     aivConfig.attrs["sentinel"] = "unchanged";
     config.asuClientConfig.transportConfigs.emplace_back(std::move(aivConfig));
 
@@ -48,7 +48,7 @@ TEST(KvTestConfigHelpersTest, FakeDefaultsDoNotModifyAivTransport)
     EXPECT_EQ(patchedFake.attrs.at("fake_backend.complete_immediately"), "true");
 
     const auto& unchangedAiv = config.asuClientConfig.transportConfigs[1];
-    EXPECT_EQ(unchangedAiv.providerType, kv::TransProviderType::AIV);
+    EXPECT_EQ(unchangedAiv.providerType, kv::TransProviderType::AIV_UB);
     EXPECT_EQ(unchangedAiv.attrs.size(), 1);
     EXPECT_EQ(unchangedAiv.attrs.at("sentinel"), "unchanged");
     EXPECT_EQ(AllocationPolicyForConfig(config), DeviceAllocationPolicy::AIV_REGISTERABLE);

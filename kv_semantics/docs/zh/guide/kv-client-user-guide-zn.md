@@ -29,7 +29,9 @@ build/kvclient/kvclient_roundtrip examples/host.cfg
 
 文件方式先调用 `kv::KvClientConfig::LoadFromFile(path, config)` 并检查返回状态，再调用 `Init`。
 也可以在 C++ 中直接填写 `KvClientConfig`。`attrs` 保存实例配置，`transportConfigs` 保存节点、
-端点和各节点提供的命名空间。建议显式设置 `provider.type`。
+端点和各节点提供的命名空间。建议显式设置 `provider.type`。`memory.type` 可设置为 `host`、
+`cuda` 或 `ascend`。CUDA 和 Ascend CPU-RoCE 内存后端，以及 CUDA-RoCE 和 UB Provider 当前只保留接口并返回 `UNSUPPORTED`。
+昇腾设备可通过 `memory.device.type` 预留选择 `auto`、`a2`、`a3` 或 `a5`，默认值为 `auto`。
 
 示例文件按节组织，含 `[SrcConfig]` 和 `[DstConfig]`。每个源地址使用
 `srcIpConfig = ip,port,master|slaver,gidIndex,rocePort`。每个目的端点使用

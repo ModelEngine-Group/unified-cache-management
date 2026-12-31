@@ -151,14 +151,16 @@ TEST(ParserCommonTest, ParseConfigProtocolIsCaseInsensitive)
 TEST(ParserCommonTest, ParseConfigTransProviderTypeIsCaseInsensitive)
 {
     EXPECT_EQ(ParseConfigTransProviderType("fake"), TransProviderType::FAKE);
-    EXPECT_EQ(ParseConfigTransProviderType("AIV"), TransProviderType::AIV);
-    EXPECT_EQ(ParseConfigTransProviderType("aicpu"), TransProviderType::AICPU);
+    EXPECT_EQ(ParseConfigTransProviderType("AIV"), TransProviderType::AIV_UB);
+    EXPECT_EQ(ParseConfigTransProviderType("aicpu"), TransProviderType::AICPU_UB);
     EXPECT_EQ(ParseConfigTransProviderType("cpu_roce"), TransProviderType::CPU_ROCE);
     EXPECT_EQ(ParseConfigTransProviderType("CPU-RoCE"), TransProviderType::CPU_ROCE);
     EXPECT_EQ(ParseConfigTransProviderType("aiv_roce"), TransProviderType::AIV_ROCE);
     EXPECT_EQ(ParseConfigTransProviderType("NPU-RoCE"), TransProviderType::AIV_ROCE);
-    EXPECT_EQ(ParseConfigTransProviderType("aiv_ub"), TransProviderType::AIV);
-    EXPECT_EQ(ParseConfigTransProviderType("aicpu_ub"), TransProviderType::AICPU);
+    EXPECT_EQ(ParseConfigTransProviderType("cuda_roce"), TransProviderType::CUDA_ROCE);
+    EXPECT_EQ(ParseConfigTransProviderType("CUDA-RoCE"), TransProviderType::CUDA_ROCE);
+    EXPECT_EQ(ParseConfigTransProviderType("aiv_ub"), TransProviderType::AIV_UB);
+    EXPECT_EQ(ParseConfigTransProviderType("aicpu_ub"), TransProviderType::AICPU_UB);
     EXPECT_EQ(ParseConfigTransProviderType("unknown"), TransProviderType::UNSUPPORTED);
     EXPECT_EQ(ParseConfigTransProviderType(""), TransProviderType::UNSUPPORTED);
 }
@@ -237,7 +239,7 @@ TEST(ParserCommonTest, ApplyTransportProviderConfigFieldHandlesAliases)
 
     TransportConfig config;
     EXPECT_TRUE(ApplyTransportProviderConfigField(config, "provider_type", "AIV"));
-    EXPECT_EQ(config.providerType, TransProviderType::AIV);
+    EXPECT_EQ(config.providerType, TransProviderType::AIV_UB);
     EXPECT_TRUE(ApplyTransportProviderConfigField(config, "provider_type", "unknown"));
     EXPECT_EQ(config.providerType, TransProviderType::UNSUPPORTED);
     EXPECT_FALSE(ApplyTransportProviderConfigField(config, "provider", "FAKE"));

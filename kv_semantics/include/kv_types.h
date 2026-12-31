@@ -200,8 +200,17 @@ enum class Protocol {
     TCP = 2,
 };
 
-// AICPU and AIV select the UB backends. Keep their values distinct from RoCE.
-enum class TransProviderType { AICPU, FAKE, AIV, UNSUPPORTED, CPU_ROCE, AIV_ROCE };
+// AICPU_UB and AIV_UB select the UB backends. Keep their values distinct from RoCE.
+// CUDA_ROCE is reserved for the future CUDA sender and is currently unsupported.
+enum class TransProviderType {
+    AICPU_UB,
+    FAKE,
+    AIV_UB,
+    UNSUPPORTED,
+    CPU_ROCE,
+    AIV_ROCE,
+    CUDA_ROCE
+};
 
 struct NodeEndpoint {
     std::string ip;
@@ -220,7 +229,7 @@ struct TransportConfig {
     std::int32_t deviceId{-1};
     std::vector<NodeEndpoint> endpoints;
 
-    TransProviderType providerType{TransProviderType::AICPU};
+    TransProviderType providerType{TransProviderType::AICPU_UB};
 
     std::uint32_t maxInflightTasks{1024};
     std::uint64_t maxInflightBytes{1ULL << 30};

@@ -54,12 +54,12 @@ bool HasFakeProvider(const KvTestConfig& config)
 
 bool IsAivProviderMode(const KvTestConfig& config)
 {
-    return HasProvider(config, kv::TransProviderType::AIV);
+    return HasProvider(config, kv::TransProviderType::AIV_UB);
 }
 
 bool IsAicpuProviderMode(const KvTestConfig& config)
 {
-    return HasProvider(config, kv::TransProviderType::AICPU);
+    return HasProvider(config, kv::TransProviderType::AICPU_UB);
 }
 
 DeviceAllocationPolicy AllocationPolicyForConfig(const KvTestConfig& config)

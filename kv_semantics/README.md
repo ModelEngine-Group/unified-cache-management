@@ -66,6 +66,8 @@ Relative `view.config_path` values resolve from the working directory. When adap
 | Option | Default | Effect |
 | --- | --- | --- |
 | `provider.type` | `FAKE` | Select `FAKE` for in-memory storage, `cpu_roce` for verbs or `aiv_roce` for Ascend. |
+| `memory.type` | `host` for `cpu_roce` | Select `host`, `cuda` or `ascend`. CUDA and Ascend CPU-RoCE backends are reserved and currently return `UNSUPPORTED`. |
+| `memory.device.type` | `auto` | Reserved Ascend device family selector. Accepts `auto`, `a2`, `a3` or `a5`. |
 | `transport.device_id` | -1 | Logical ACL device ID for AIV-RoCE. The default uses the current context. |
 | `io.send.core.num`, `io.prepare.cores.per.send.core`, `io.response.core.num` | 1, 2, 1 | Send threads, workers per sender and response threads. |
 | `batch.io.num`, `sge.group.capacity` | 16, 1024 | Entries per command and slots per group. Group capacity ranges from 32 to 1024. |
@@ -102,7 +104,9 @@ The [provider directory](src/provider/) separates implementations by device and 
 | [aiv_roce](src/provider/aiv_roce/) | Optional Ascend C sender with HCCP queue and memory registration support. |
 | [aiv_ub](src/provider/aiv_ub/) and [aicpu_ub](src/provider/aicpu_ub/) | UB sources kept outside the host build. Both use [ub_common](src/provider/ub_common/). |
 
-Configuration accepts `CPU-RoCE` and `NPU-RoCE` as aliases for `cpu_roce` and `aiv_roce`.
+Configuration accepts `CPU-RoCE`, `NPU-RoCE` and `CUDA-RoCE` as aliases for `cpu_roce`, `aiv_roce`
+and `cuda_roce`. The `cuda_roce`, `aiv_ub` and `aicpu_ub` provider interfaces are reserved and
+currently return `UNSUPPORTED`.
 The names `AIV` and `AICPU` refer to the UB backends. Selecting a disabled backend returns
 `UNSUPPORTED`. C++ callers can select `kv::TransProviderType::CPU_ROCE` or
 `kv::TransProviderType::AIV_ROCE` in each transport entry. Use the same provider and, for

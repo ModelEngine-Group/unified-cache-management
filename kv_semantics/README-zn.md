@@ -55,6 +55,8 @@ cmake --install build/host --prefix "$PWD/build/sdk"
 | 配置项 | 默认值 | 含义 |
 | --- | --- | --- |
 | `provider.type` | `FAKE` | 内存后端选 `FAKE`，verbs 后端选 `cpu_roce`，昇腾后端选 `aiv_roce`。 |
+| `memory.type` | `cpu_roce` 时为 `host` | 可选 `host`、`cuda` 或 `ascend`。CUDA 和 Ascend CPU-RoCE 后端暂只保留接口并返回 `UNSUPPORTED`。 |
+| `memory.device.type` | `auto` | 预留的昇腾设备族选择项，可选 `auto`、`a2`、`a3` 或 `a5`。 |
 | `transport.device_id` | -1 | AIV-RoCE 使用的 ACL 逻辑设备号。默认沿用当前上下文。 |
 | `io.send.core.num`、`io.prepare.cores.per.send.core`、`io.response.core.num` | 1、2、1 | 发送线程数、每个发送线程的 Worker 数和响应扫描线程数。 |
 | `batch.io.num`、`sge.group.capacity` | 16、1024 | 每条命令的 IO 上限和每组槽位数。组容量可取 32 至 1024。 |

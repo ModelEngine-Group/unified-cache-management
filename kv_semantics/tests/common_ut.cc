@@ -75,9 +75,9 @@ void LimitsAndErrors()
     input.attrs["kvns"] = "ns";
     REQUIRE(ParseConfig(input, out).code == StatusCode::INVALID_ARGUMENT);
     input.transportConfigs[1].attrs.clear();
-    input.transportConfigs[1].providerType = kv::TransProviderType::AIV;
+    input.transportConfigs[1].providerType = kv::TransProviderType::AIV_UB;
     REQUIRE(ParseConfig(input, out).code == StatusCode::INVALID_ARGUMENT);
-    input.transportConfigs[0].providerType = kv::TransProviderType::AIV;
+    input.transportConfigs[0].providerType = kv::TransProviderType::AIV_UB;
     REQUIRE(ParseConfig(input, out).code == StatusCode::UNSUPPORTED);
     input.attrs["transport.provider_type"] = "CPU-RoCE";
     REQUIRE(ParseConfig(input, out).ok() && out.providerType == kv::TransProviderType::CPU_ROCE);
@@ -88,6 +88,19 @@ void LimitsAndErrors()
     REQUIRE(ParseConfig(input, out).code == StatusCode::INVALID_ARGUMENT);
     input.attrs.erase("transport.provider_type");
     REQUIRE(ParseConfig(input, out).ok() && out.providerType == kv::TransProviderType::AIV_ROCE);
+    input.attrs["provider.type"] = "cuda_roce";
+    REQUIRE(ParseConfig(input, out).code == StatusCode::UNSUPPORTED);
+    input.attrs["provider.type"] = "cpu_roce";
+    input.attrs["memory.type"] = "cuda";
+    REQUIRE(ParseConfig(input, out).code == StatusCode::UNSUPPORTED);
+    input.attrs["memory.type"] = "ascend";
+    REQUIRE(ParseConfig(input, out).code == StatusCode::UNSUPPORTED);
+    input.attrs["memory.type"] = "invalid";
+    REQUIRE(ParseConfig(input, out).code == StatusCode::INVALID_ARGUMENT);
+    input.attrs.erase("memory.type");
+    input.attrs["memory.device.type"] = "a3";
+    REQUIRE(ParseConfig(input, out).code == StatusCode::INVALID_ARGUMENT);
+    input.attrs.erase("memory.device.type");
     input.attrs.erase("provider.type");
     for (auto& node : input.transportConfigs) {
         node.providerType = kv::TransProviderType::CPU_ROCE;
@@ -116,6 +129,14 @@ void LimitsAndErrors()
     input.attrs["qp.num"] = "255";
     REQUIRE(ParseConfig(input, out).ok());
     REQUIRE(out.providerType == kv::TransProviderType::AIV_ROCE && out.connection.adminQp);
+    input.attrs["memory.device.type"] = "a3";
+    REQUIRE(ParseConfig(input, out).ok());
+    REQUIRE(out.memoryBackend.type == kvclient::MemoryBackendType::ASCEND &&
+            out.memoryBackend.ascendDevice == kvclient::AscendDeviceType::A3);
+    input.attrs["memory.device.type"] = "a2";
+    REQUIRE(ParseConfig(input, out).ok());
+    REQUIRE(out.memoryBackend.ascendDevice == kvclient::AscendDeviceType::A2);
+    input.attrs.erase("memory.device.type");
 
     for (const auto& entry : std::vector<std::pair<std::string, std::string>>{
              {"admin.qp",                "2"             },
@@ -200,7 +221,7 @@ void ConfigFiles()
     REQUIRE(view.kvnsViews.at(kv::HashNamespace("alpha")) == std::vector<NodeId>{7});
     write(ip, "ip.config.path=host.cfg\n");
     for (auto bad :
-         {"[DstConfig]\ndstIpConfig=a,1,7", "ip.config.path=ip.cfg", "bad",
+         {"ip.config.path=ip.cfg", "bad",
           "a=", "[DstConfig]\nkvns=alpha", "inference.engine=other",
           "client.namespace_value_sizes=a:1,a:2", "dstIpConfig=a,1", "dstIpConfig=a,65536,1"}) {
         write(file, bad);

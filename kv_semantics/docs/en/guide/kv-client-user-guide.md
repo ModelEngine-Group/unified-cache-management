@@ -32,7 +32,10 @@ and link to `kv_client`. The [kv-test CLI](kv-test.md) is a separate tool.
 Call `kv::KvClientConfig::LoadFromFile(path, config)` before `Init` to load a file. Check its
 return status. To configure a client in C++, fill `KvClientConfig` directly. The `attrs` map
 holds instance options and `transportConfigs` contains the nodes, endpoints and per-node
-namespace lists. Select `provider.type` explicitly.
+namespace lists. Select `provider.type` explicitly. `memory.type` accepts `host`, `cuda` or
+`ascend`. The CUDA and Ascend CPU-RoCE memory backends, as well as the CUDA-RoCE and UB
+providers, are reserved interfaces and currently return `UNSUPPORTED`.
+For Ascend hardware, `memory.device.type` reserves `auto`, `a2`, `a3` and `a5`; `auto` is the default.
 
 The example file uses sections, including `[SrcConfig]` and `[DstConfig]`. Each source line
 uses `srcIpConfig = ip,port,master|slaver,gidIndex,rocePort`. In a destination group use one

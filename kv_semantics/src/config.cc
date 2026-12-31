@@ -504,6 +504,69 @@ std::optional<kv::TransProviderType> ReadProvider(const Attrs& attrs)
     return provider;
 }
 
+MemoryBackendConfig ReadMemoryBackend(const Attrs& attrs, kv::TransProviderType provider)
+{
+    MemoryBackendConfig config;
+    std::string value;
+    for (auto key : {"memory.type", "memory_type", "memory.backend", "memory_backend"}) {
+        auto it = attrs.find(key);
+        if (it == attrs.end()) { continue; }
+        auto candidate = kv::ToLower(Trim(it->second));
+        std::replace(candidate.begin(), candidate.end(), '-', '_');
+        if (!value.empty() && value != candidate) {
+            throw std::invalid_argument("conflicting memory backend settings");
+        }
+        value = std::move(candidate);
+    }
+    if (value.empty()) {
+        config.type = provider == kv::TransProviderType::AIV_ROCE ||
+                              provider == kv::TransProviderType::AIV_UB ||
+                              provider == kv::TransProviderType::AICPU_UB
+                          ? MemoryBackendType::ASCEND
+                          : MemoryBackendType::HOST;
+    } else {
+        if (value == "host" || value == "host_pinned") {
+            config.type = MemoryBackendType::HOST;
+        } else if (value == "cuda" || value == "cuda_device") {
+            config.type = MemoryBackendType::CUDA;
+        } else if (value == "ascend" || value == "ascend_device" || value == "npu") {
+            config.type = MemoryBackendType::ASCEND;
+        } else {
+            throw std::invalid_argument("unknown memory.type");
+        }
+    }
+    value.clear();
+    for (auto key : {"memory.device.type", "memory.device_type", "ascend.device.type",
+                     "ascend.device_type"}) {
+        auto it = attrs.find(key);
+        if (it == attrs.end()) { continue; }
+        auto candidate = kv::ToLower(Trim(it->second));
+        std::replace(candidate.begin(), candidate.end(), '-', '_');
+        if (!value.empty() && value != candidate) {
+            throw std::invalid_argument("conflicting memory device settings");
+        }
+        value = std::move(candidate);
+    }
+    if (!value.empty()) {
+        if (value == "auto" || value == "default") {
+            config.ascendDevice = AscendDeviceType::AUTO;
+        } else if (value == "a2" || value == "ascend_a2") {
+            config.ascendDevice = AscendDeviceType::A2;
+        } else if (value == "a3" || value == "ascend_a3") {
+            config.ascendDevice = AscendDeviceType::A3;
+        } else if (value == "a5" || value == "ascend_a5") {
+            config.ascendDevice = AscendDeviceType::A5;
+        } else {
+            throw std::invalid_argument("unknown memory.device.type");
+        }
+    }
+    if (config.ascendDevice != AscendDeviceType::AUTO &&
+        config.type != MemoryBackendType::ASCEND) {
+        throw std::invalid_argument("memory.device.type requires memory.type=ascend");
+    }
+    return config;
+}
+
 }  // namespace
 
 Status ReadSgeGroupCapacity(const kv::KvClientConfig& config, IoLimits& limits)
@@ -540,6 +603,19 @@ Status ParseConfig(const kv::KvClientConfig& input, RuntimeConfig& out)
             }
             parsed.providerType = backend;
         }
+        parsed.memoryBackend = ReadMemoryBackend(input.attrs, parsed.providerType);
+        if (parsed.providerType == kv::TransProviderType::AIV_ROCE &&
+            parsed.memoryBackend.type != MemoryBackendType::ASCEND) {
+            return Status::Error(StatusCode::INVALID_ARGUMENT,
+                                 "aiv_roce requires memory.type=ascend");
+        }
+        if ((parsed.providerType == kv::TransProviderType::FAKE &&
+             parsed.memoryBackend.type != MemoryBackendType::HOST) ||
+            (parsed.providerType == kv::TransProviderType::CPU_ROCE &&
+             parsed.memoryBackend.type != MemoryBackendType::HOST)) {
+            return Status::Error(StatusCode::UNSUPPORTED,
+                                 "selected memory backend is not enabled");
+        }
         if (parsed.providerType != kv::TransProviderType::FAKE &&
             parsed.providerType != kv::TransProviderType::CPU_ROCE &&
             parsed.providerType != kv::TransProviderType::AIV_ROCE) {
@@ -556,6 +632,7 @@ Status ParseConfig(const kv::KvClientConfig& input, RuntimeConfig& out)
             select(Number<int>(input.attrs, "transport.device_id", -1, -1));
             for (const auto& node : input.transportConfigs) { select(node.deviceId); }
         }
+        parsed.memoryBackend.deviceId = parsed.deviceId;
         ReadIo(input.attrs, parsed.io);
         ReadConnections(input.attrs, parsed.connection);
         ReadView(input, parsed);

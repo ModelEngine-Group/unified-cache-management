@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 
 set(KVCLIENT_MODULE "all" CACHE STRING "Module to check or all")
-set(modules common view router scheduler transport worker connection buffer cpu_roce aiv_roce fake completion pipeline instance)
+set(modules common view router scheduler transport worker connection buffer cpu_roce aiv_roce
+            cuda_roce aiv_ub aicpu_ub fake completion pipeline instance)
 if(NOT KVCLIENT_MODULE STREQUAL "all" AND NOT KVCLIENT_MODULE IN_LIST modules)
     message(FATAL_ERROR "Unknown KVCLIENT_MODULE: ${KVCLIENT_MODULE}")
 endif()
@@ -34,7 +35,9 @@ endfunction()
 
 # The common selection builds only the SDK and shared header probes.
 kvclient_probe(kvclient_headers kv_client.h kv_types.h kvclient/base.h kvclient/view.h
-               kvclient/transport_provider.h kvclient/fake_provider.h kvclient/tasks.h kvclient/dispatch.h kvclient/wire.h)
+               kvclient/transport_provider.h kvclient/fake_provider.h kvclient/unsupported_provider.h
+               kvclient/memory_backend.h kvclient/cuda_roce_provider.h kvclient/aiv_ub_provider.h
+               kvclient/aicpu_ub_provider.h kvclient/tasks.h kvclient/dispatch.h kvclient/wire.h)
 
 # Check public and private headers separately for each selected module.
 function(kvclient_module name public_header)
@@ -57,6 +60,9 @@ kvclient_module(connection connection_manager.h connection/connection_manager_im
 kvclient_module(buffer buffer_manager.h buffer/buffer_manager_impl.h)
 kvclient_module(cpu_roce cpu_roce_provider.h provider/cpu_roce/cpu_roce_provider_impl.h)
 kvclient_module(aiv_roce aiv_roce_provider.h provider/aiv_roce/aiv_roce_provider_impl.h provider/aiv_roce/device.h)
+kvclient_module(cuda_roce cuda_roce_provider.h kvclient/unsupported_provider.h)
+kvclient_module(aiv_ub aiv_ub_provider.h kvclient/unsupported_provider.h)
+kvclient_module(aicpu_ub aicpu_ub_provider.h kvclient/unsupported_provider.h)
 if("fake" IN_LIST selected_modules)
     kvclient_probe(kvclient_fake kvclient/fake_provider.h)
 endif()
