@@ -729,12 +729,13 @@ class Controller(
                 self.refresh_requirements_project()
                 self.reconcile_all()
             else:
-                if event_name == "issues" and has_label(
-                    event.get("issue") or {}, "requirement"
+                issue = event.get("issue") or {}
+                if (
+                    event_name == "issues"
+                    and event.get("action") != "deleted"
+                    and has_label(issue, "requirement")
                 ):
-                    self.refresh_requirements_project(
-                        [self.issue(event["issue"]["number"])]
-                    )
+                    self.refresh_requirements_project([self.issue(issue["number"])])
                 self.reconcile_all(event)
 
     def handle_command(self, event):
@@ -897,12 +898,16 @@ class Controller(
                 milestone_number(issue),
                 (event.get("milestone") or {}).get("number"),
             }
-            if not milestone_number(issue):
+            if not milestone_number(issue) and event.get("action") != "deleted":
                 targets.add(self.archive_milestone(issue))
         elif pr := event.get("pull_request"):
             number = pr["number"]
             current = self.pull_requests({number})[number]
-            targets = {milestone_number(current), milestone_number(pr)}
+            targets = {
+                milestone_number(current),
+                milestone_number(pr),
+                (event.get("milestone") or {}).get("number"),
+            }
             for linked in self._pr_issues[number].values():
                 targets.add(milestone_number(linked) or self.archive_milestone(linked))
         else:
