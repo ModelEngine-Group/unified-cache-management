@@ -82,6 +82,7 @@ def init_builtin_tools() -> None:
     from .tools.dev_sandbox import DevSandboxTool
     from .tools.kv_cache_check import KVCacheCheckTool
     from .tools.metrics_view import MetricsViewTool
+    from .tools.model_check import ModelCheckTool
     from .tools.nic_monitor import NicMonitorTool
     from .tools.posix_aio import PosixAioTool
     from .tools.precheck import PrecheckTool
@@ -90,6 +91,7 @@ def init_builtin_tools() -> None:
     register(DevSandboxTool())
     register(KVCacheCheckTool())
     register(MetricsViewTool())
+    register(ModelCheckTool())
     register(PosixAioTool())
     register(NicMonitorTool())
     register(PrecheckTool())
