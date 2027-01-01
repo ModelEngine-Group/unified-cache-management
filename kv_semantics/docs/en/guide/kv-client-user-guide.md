@@ -50,8 +50,9 @@ memory and set `memory.type=cuda` or `memory.type=ascend` for application buffer
 CUDA or ACL pinned host allocation for its CPU communication rings when the corresponding runtime
 is available. A device pointer
 is kept in `MemoryRegion::addr` for both the wire command and verbs registration. A machine without
-peer-memory support will return the registration error and must not be treated as a successful
-accelerator path. Host/device aliases require a provider-specific mapping mechanism and are not
+peer-memory support will return `BUFFER_NOT_SUPPORTED` from registration and must not be treated as
+a successful accelerator path. Successful registration of the actual device pointer is the
+capability check. Host/device aliases require a provider-specific mapping mechanism and are not
 accepted by the CPU verbs backend.
 
 The example file uses sections, including `[SrcConfig]` and `[DstConfig]`. Each source line

@@ -44,7 +44,8 @@ CUDA-RoCE 和 UB Provider 仍只保留接口并返回 `UNSUPPORTED`。
 CPU-RoCE 使用加速器内存时，CPU 发送端的通信环仍放在主机内存中，应用缓冲区通过
 `memory.type=cuda` 或 `memory.type=ascend` 选择后端。对应运行时可用时，后端使用 CUDA 或 ACL 锁页主机内存分配
 CPU 通信环。设备指针填写在 `MemoryRegion::addr`，同时用于线上的命令和
-verbs 注册。没有 peer-memory 支持的机器会返回注册错误，不能把它当作加速器路径成功。主机与设备地址别名需要
+verbs 注册。没有 peer-memory 支持的机器会在注册时返回 `BUFFER_NOT_SUPPORTED`，不能把它当作加速器路径成功。
+真实设备指针注册成功才表示直 DMA 能力可用。主机与设备地址别名需要
 特定 Provider 的映射机制，CPU verbs 后端不接受这种别名。
 
 示例文件按节组织，含 `[SrcConfig]` 和 `[DstConfig]`。每个源地址使用

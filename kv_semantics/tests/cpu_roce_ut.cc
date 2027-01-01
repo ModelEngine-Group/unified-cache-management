@@ -324,6 +324,9 @@ void AcceleratorBackendRegistration()
         region.addr = 0x100000000ULL;
         region.size = sizeof(std::uint64_t);
         std::vector<RegisteredMemory> records;
+        region.deviceId = -2;
+        REQUIRE(provider.RegisterRegions({&region, 1}, records).code ==
+                StatusCode::INVALID_ARGUMENT);
         region.deviceId = 1;
         REQUIRE(provider.RegisterRegions({&region, 1}, records).code ==
                 StatusCode::INVALID_ARGUMENT);

@@ -45,6 +45,7 @@ unsigned opened{}, regions{}, queues{}, cqs{}, nextQpn{};
 std::atomic<unsigned> acknowledgements{};
 std::atomic<bool> published{};
 bool failDereg{}, failDestroy{}, failCreate{}, failPoll{}, partial{}, failRegister{};
+bool failDeviceRegister{};
 bool missingBadWr{};
 unsigned failDeregAt{};
 ibv_qp_state failTransition = IBV_QPS_UNKNOWN;
@@ -190,6 +191,10 @@ ibv_mr* ibv_reg_mr(ibv_pd*, void* address, std::size_t length, int access)
     } else {
         REQUIRE(access ==
                 (IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_LOCAL_WRITE));
+        if (failDeviceRegister && address == reinterpret_cast<void*>(0x100000000ULL)) {
+            errno = EOPNOTSUPP;
+            return nullptr;
+        }
     }
     ++regions;
     auto* mr = new ibv_mr{};
@@ -353,6 +358,9 @@ void CheckLifetime(Device& device)
     REQUIRE(device.Register(deviceMemory, deviceMr).ok() &&
             lastRegistrationAddress == reinterpret_cast<void*>(deviceMemory.addr));
     REQUIRE(deviceMr->Deregister());
+    failDeviceRegister = true;
+    REQUIRE(device.Register(deviceMemory, deviceMr).code == StatusCode::BUFFER_NOT_SUPPORTED);
+    failDeviceRegister = false;
     failDereg = true;
     REQUIRE(!mr->Deregister() && mr->rkey == 42);
     failDereg = false;

@@ -39,7 +39,8 @@ public:
 // CUDA application-memory backend used by CPU-RoCE. Communication rings use
 // CUDA pinned host allocation when the runtime is available. Device
 // registration is delegated to the selected RoCE device and requires
-// peer-memory support.
+// peer-memory support. Device payloads remain caller-owned. A successful
+// ibv_reg_mr on the supplied device pointer is the direct-DMA capability check.
 class CudaMemoryBackend : public MemoryBackend {
 public:
     ~CudaMemoryBackend() override = default;
@@ -48,7 +49,8 @@ public:
 // Ascend application-memory backend used by CPU-RoCE. Communication rings use
 // ACL pinned host allocation when the runtime is available. Device
 // registration is delegated to the selected RoCE device and requires
-// peer-memory support.
+// peer-memory support. Device payloads remain caller-owned. A successful
+// ibv_reg_mr on the supplied device pointer is the direct-DMA capability check.
 class AscendMemoryBackend : public MemoryBackend {
 public:
     ~AscendMemoryBackend() override = default;

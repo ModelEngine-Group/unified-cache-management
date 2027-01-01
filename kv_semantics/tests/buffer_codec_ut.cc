@@ -36,6 +36,10 @@ void CheckBatch()
     ios[0].key.back() = std::byte{0x97};
     ios[1].key[0] = std::byte{0x41};
     ios[0].offset = 0x11223344;
+    // Device memory is encoded as the caller supplied address. CPU RoCE submits
+    // this address directly after the provider registers the HBM region.
+    ios[0].buffer.region.memoryType = kv::MemoryType::DEVICE;
+    ios[0].buffer.region.deviceId = 0;
     ios[0].buffer.region.addr = 0x1122334487654321ULL;
     ios[0].buffer.region.size = 0xffffff;
     ios[1].buffer.region.addr = 0x55;

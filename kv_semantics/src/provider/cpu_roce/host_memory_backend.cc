@@ -229,6 +229,7 @@ public:
                     region.size - 1 > std::numeric_limits<std::uintptr_t>::max() - region.addr) {
                     return {StatusCode::INVALID_ARGUMENT, {}};
                 }
+                if (region.deviceId < -1) { return {StatusCode::INVALID_ARGUMENT, {}}; }
                 if (kBackendType != MemoryBackendType::HOST && state_.memoryConfig.deviceId != -1 &&
                     region.deviceId != -1 && region.deviceId != state_.memoryConfig.deviceId) {
                     return {StatusCode::INVALID_ARGUMENT, {}};
