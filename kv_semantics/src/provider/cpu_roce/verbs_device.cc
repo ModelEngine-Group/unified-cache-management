@@ -244,15 +244,13 @@ public:
             // generic transport failure, so callers can select staging or another provider.
             const int error = errno;
             if (memory.memoryType == kv::MemoryType::DEVICE &&
-                (error == EINVAL || error == ENODEV || error == ENOSYS ||
-                 error == EOPNOTSUPP
+                (error == EINVAL || error == ENODEV || error == ENOSYS || error == EOPNOTSUPP
 #if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
                  || error == ENOTSUP
 #endif
                  )) {
-                return Status::Error(
-                    StatusCode::BUFFER_NOT_SUPPORTED,
-                    "RoCE device memory is not DMA-visible to this NIC");
+                return Status::Error(StatusCode::BUFFER_NOT_SUPPORTED,
+                                     "RoCE device memory is not DMA-visible to this NIC");
             }
             return Failure("ibv_reg_mr(application)", error);
         }
