@@ -79,7 +79,7 @@ deletion or report `MC_STORE_MISSING` for it.
 | [Completion](completion_ut.cc) | Slot binding, QP timeouts, keepalive, single settlement, out-of-order slices and subtask failure precedence |
 | [Instance](instance_ut.cc) | Startup rollback, concurrent startup/shutdown, registration forwarding, return values, restart and repeated shutdown |
 | [Fake](fake_ut.cc) | Memory, ring validation, startup cleanup, MR batch consistency, negotiation, QP errors and duplicate events |
-| [CPU-RoCE provider](cpu_roce_ut.cc) | BufferManager, send and polling threads, handshake limits, MR selection across two ports, cleanup and restart |
+| [CPU-RoCE provider](cpu_roce_ut.cc) | BufferManager, send and polling threads, handshake limits, MR selection across two ports, host/CUDA/Ascend backend registration, cleanup and restart |
 | [Codec](buffer_codec_ut.cc) and [protocol](buffer_protocol_ut.cc) | Independent SQE, CQE, bitmap and entry-error fixtures, plus byte-for-byte SQE comparisons |
 | [Verbs driver](verbs_device_driver_ut.cc) and [libibverbs](verbs_device_ut.cc) | With CPU-RoCE enabled, one test substitutes the verbs C API and the other links libibverbs to verify the no-matching-device path |
 | [CPU-RoCE](cpu_roce_contract_test.cc) and [AIV-RoCE](aiv_roce_contract_test.cc) | Host link stubs, virtual methods, destructors and the empty AIV entry point. These checks do not exercise physical devices. |

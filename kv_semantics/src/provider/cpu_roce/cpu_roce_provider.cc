@@ -47,9 +47,23 @@ bool ValidLayout(const IoLimits& io, const ConnectionOptions& config, const Buff
 
 }  // namespace
 
-CpuRoceProvider::CpuRoceProvider() : impl_(std::make_unique<CpuRoceProviderImpl>())
+CpuRoceProvider::CpuRoceProvider() : CpuRoceProvider(MemoryBackendConfig{}) {}
+
+CpuRoceProvider::CpuRoceProvider(MemoryBackendConfig config)
+    : impl_(std::make_unique<CpuRoceProviderImpl>())
 {
-    impl_->memoryBackend = MakeCpuRoceHostMemoryBackend(*impl_);
+    impl_->memoryConfig = config;
+    switch (config.type) {
+        case MemoryBackendType::HOST:
+            impl_->memoryBackend = MakeCpuRoceHostMemoryBackend(*impl_);
+            break;
+        case MemoryBackendType::CUDA:
+            impl_->memoryBackend = MakeCpuRoceCudaMemoryBackend(*impl_);
+            break;
+        case MemoryBackendType::ASCEND:
+            impl_->memoryBackend = MakeCpuRoceAscendMemoryBackend(*impl_);
+            break;
+    }
 }
 CpuRoceProvider::~CpuRoceProvider() = default;
 
@@ -58,9 +72,13 @@ CpuRoceProviderImpl::~CpuRoceProviderImpl()
     // Destruction has no caller to retry. Keep the pinned storage alive until
     // the device has actually stopped using it.
     while (!Stop()) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
-    for (const auto& item : allocations) {
-        ::operator delete(item.first, std::align_val_t{alignof(RingProgress)});
+    for (auto& item : allocations) {
+        if (!item.second.release) { continue; }
+        while (!item.second.release().ok()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
     }
+    allocations.clear();
 }
 
 Status CpuRoceProvider::Malloc(std::size_t bytes, MemType type, MemAddr& out)
@@ -80,7 +98,8 @@ Status CpuRoceProvider::Init(const IoLimits& io, const ConnectionOptions& config
     if (impl_->running || impl_->layout.shareAddr.hostAddr) {
         return {StatusCode::RESOURCE_BUSY, {}};
     }
-    Status result = impl_->memoryBackend->Init(MemoryBackendConfig{});
+    if (!impl_->memoryBackend) { return {StatusCode::UNSUPPORTED, {}}; }
+    Status result = impl_->memoryBackend->Init(impl_->memoryConfig);
     if (!result.ok()) { return result; }
     try {
         result = impl_->Start(io, config, layout);

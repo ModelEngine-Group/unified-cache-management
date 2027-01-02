@@ -8,6 +8,10 @@ namespace kvclient {
 
 struct CpuRoceProviderImpl : test::Provider {};
 CpuRoceProvider::CpuRoceProvider() : impl_(std::make_unique<CpuRoceProviderImpl>()) {}
+CpuRoceProvider::CpuRoceProvider(MemoryBackendConfig)
+    : impl_(std::make_unique<CpuRoceProviderImpl>())
+{
+}
 CpuRoceProvider::~CpuRoceProvider() = default;
 StatusCode CpuRoceProvider::AcquireCommandResources(PathId path, const SlotKey& key,
                                                     const SubBatch& batch, CommandResources& keys)

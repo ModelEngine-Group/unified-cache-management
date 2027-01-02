@@ -29,19 +29,28 @@ public:
     virtual Status UnregisterRegions(Range<const RegisteredMemory>) = 0;
 };
 
-// Host memory backend used by the current CPU-RoCE implementation.
+// Host application-memory backend used by CPU-RoCE. Its communication rings
+// remain host-accessible because the sender runs on the CPU.
 class HostMemoryBackend : public MemoryBackend {
 public:
     ~HostMemoryBackend() override = default;
 };
 
-// Reserved CUDA memory backend. The current build provides only this interface.
+// CUDA application-memory backend used by CPU-RoCE. Communication rings use
+// CUDA pinned host allocation when the runtime is available. Device
+// registration is delegated to the selected RoCE device and requires
+// peer-memory support. Device payloads remain caller-owned. A successful
+// ibv_reg_mr on the supplied device pointer is the direct-DMA capability check.
 class CudaMemoryBackend : public MemoryBackend {
 public:
     ~CudaMemoryBackend() override = default;
 };
 
-// Reserved Ascend memory backend. The current build provides only this interface.
+// Ascend application-memory backend used by CPU-RoCE. Communication rings use
+// ACL pinned host allocation when the runtime is available. Device
+// registration is delegated to the selected RoCE device and requires
+// peer-memory support. Device payloads remain caller-owned. A successful
+// ibv_reg_mr on the supplied device pointer is the direct-DMA capability check.
 class AscendMemoryBackend : public MemoryBackend {
 public:
     ~AscendMemoryBackend() override = default;

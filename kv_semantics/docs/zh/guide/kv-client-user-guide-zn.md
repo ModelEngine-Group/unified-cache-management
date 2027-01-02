@@ -30,14 +30,23 @@ build/kvclient/kvclient_roundtrip examples/host.cfg
 文件方式先调用 `kv::KvClientConfig::LoadFromFile(path, config)` 并检查返回状态，再调用 `Init`。
 也可以在 C++ 中直接填写 `KvClientConfig`。`attrs` 保存实例配置，`transportConfigs` 保存节点、
 端点和各节点提供的命名空间。建议显式设置 `provider.type`。`memory.type` 可设置为 `host`、
-`cuda` 或 `ascend`。CUDA 和 Ascend CPU-RoCE 内存后端，以及 CUDA-RoCE 和 UB Provider 当前只保留接口并返回 `UNSUPPORTED`。
+`cuda` 或 `ascend`。CPU-RoCE 支持这三种内存后端。选择 `cuda` 或 `ascend` 时，应用设备区由 CPU
+RoCE verbs 设备注册，网卡和驱动必须支持 `MemoryRegion::addr` 对应的 peer-memory。
+CUDA-RoCE 和 UB Provider 仍只保留接口并返回 `UNSUPPORTED`。
 昇腾设备可通过 `memory.device.type` 预留选择 `auto`、`a2`、`a3` 或 `a5`，默认值为 `auto`。
 
 当前启用的组合是 `provider.type=FAKE` + `memory.type=host`、
-`provider.type=cpu_roce` + `memory.type=host`，以及 `provider.type=aiv_roce` +
+`provider.type=cpu_roce` + `memory.type=host`、`cuda` 或 `ascend`，以及 `provider.type=aiv_roce` +
 `memory.type=ascend`。`cuda_roce` + `cuda`、`aiv_ub` + `ascend` 和 `aicpu_ub` +
 `ascend` 只保留接口并返回 `UNSUPPORTED`，其他 Provider 与 memory 组合会被拒绝。
 部署配置中请显式写出 `memory.type`。
+
+CPU-RoCE 使用加速器内存时，CPU 发送端的通信环仍放在主机内存中，应用缓冲区通过
+`memory.type=cuda` 或 `memory.type=ascend` 选择后端。对应运行时可用时，后端使用 CUDA 或 ACL 锁页主机内存分配
+CPU 通信环。设备指针填写在 `MemoryRegion::addr`，同时用于线上的命令和
+verbs 注册。没有 peer-memory 支持的机器会在注册时返回 `BUFFER_NOT_SUPPORTED`，不能把它当作加速器路径成功。
+真实设备指针注册成功才表示直 DMA 能力可用。主机与设备地址别名需要
+特定 Provider 的映射机制，CPU verbs 后端不接受这种别名。
 
 示例文件按节组织，含 `[SrcConfig]` 和 `[DstConfig]`。每个源地址使用
 `srcIpConfig = ip,port,master|slaver,gidIndex,rocePort`。每个目的端点使用
@@ -124,7 +133,7 @@ kv::Status Query(kv::TaskResult& result)
 
 | 操作 | 调用方注意事项 |
 | --- | --- |
-| `RegisterRegions` | 保存返回的注册句柄，确保每个子区间都在注册范围内。CPU-RoCE 和 FAKE 使用主机内存或锁页主机内存，AIV-RoCE 使用设备内存。 |
+| `RegisterRegions` | 保存返回的注册句柄，确保每个子区间都在注册范围内。CPU-RoCE 选择 `host` 时使用主机或锁页主机内存，选择 `cuda` 或 `ascend` 时使用能被 RoCE 网卡注册的设备内存。AIV-RoCE 使用设备内存。 |
 | `StoreAsync` / `LoadAsync` | 每个键提供包含句柄、地址、长度和偏移的 `KVBuffer`。数据和前置回调捕获的资源需要在操作完成前保持有效。 |
 | `QueryAsync` | `PREFIX` 统计连续前缀命中，`REVERSED` 统计连续后缀命中，`EXACT` 统计全部命中，包含重复条目。 |
 | `DeleteAsync` | 等待完成并检查每个条目的状态，尤其是返回 `PARTIAL_FAILED` 时。 |

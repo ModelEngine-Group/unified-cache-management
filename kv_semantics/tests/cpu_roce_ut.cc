@@ -295,10 +295,55 @@ void Lifecycle()
     REQUIRE(provider.Init(io, options, layout).ok() && provider.Shutdown().ok());
     REQUIRE(buffers.Shutdown().ok());
 }
+void AcceleratorBackendRegistration()
+{
+    for (const auto backendType : {MemoryBackendType::CUDA, MemoryBackendType::ASCEND}) {
+        cpu_roce::CpuRoceAppliance peer;
+        MemoryBackendConfig backend;
+        backend.type = backendType;
+        backend.deviceId = 0;
+        CpuRoceProvider provider(backend);
+        BufferManager buffers;
+        IoLimits io;
+        io.workersPerCore = 1;
+        io.sgesPerGroup = 33;
+        io.maxInflightWqe = io.sgesPerGroup;
+        REQUIRE(buffers.Init(io, provider).ok());
+        auto layout = buffers.Layout();
+        ConnectionOptions options;
+        SourceEndpoint source{};
+        source.endpoint.ip = "127.0.0.1";
+        source.endpoint.hcaPort = 1;
+        source.role = SourceRole::Primary;
+        options.sources.push_back(source);
+        REQUIRE(provider.Init(io, options, layout).ok());
+
+        // The appliance only records this registration. It does not emulate accelerator DMA.
+        MemoryRegion region{};
+        region.memoryType = kv::MemoryType::DEVICE;
+        region.addr = 0x100000000ULL;
+        region.size = sizeof(std::uint64_t);
+        std::vector<RegisteredMemory> records;
+        region.deviceId = -2;
+        REQUIRE(provider.RegisterRegions({&region, 1}, records).code ==
+                StatusCode::INVALID_ARGUMENT);
+        region.deviceId = 1;
+        REQUIRE(provider.RegisterRegions({&region, 1}, records).code ==
+                StatusCode::INVALID_ARGUMENT);
+        region.deviceId = 0;
+        REQUIRE(provider.RegisterRegions({&region, 1}, records).ok());
+        REQUIRE(records.size() == 1 && records.front().region.addr == region.addr);
+        REQUIRE(provider.UnregisterRegions({records.data(), records.size()}).ok());
+        REQUIRE(provider.Shutdown().ok());
+        REQUIRE(buffers.Shutdown().ok());
+    }
+}
+
 }  // namespace
 
 int main()
 {
     Frames();
     Lifecycle();
+    AcceleratorBackendRegistration();
 }

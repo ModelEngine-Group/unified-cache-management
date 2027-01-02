@@ -5,6 +5,7 @@
 // CpuRoceProvider manages host connections and registered memory. Senders post sealed groups to QPs
 // and CQ processing reports confirmed failures in the original response slots.
 
+#include "kvclient/memory_backend.h"
 #include "kvclient/transport_provider.h"
 
 namespace kvclient {
@@ -15,6 +16,9 @@ class CpuRoceProvider final : public TransportProvider {
 public:
     // Construct the host backend before the instance supplies its configuration.
     CpuRoceProvider();
+
+    // Select the memory backend before BufferManager allocates communication rings.
+    explicit CpuRoceProvider(MemoryBackendConfig);
 
     // Destroy the private host state after communication has stopped.
     ~CpuRoceProvider() override;

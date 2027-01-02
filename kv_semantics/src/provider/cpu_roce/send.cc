@@ -18,6 +18,17 @@ bool Covers(const MemoryRegion& region, std::uint64_t address, std::uint64_t siz
            address - region.addr <= region.size - size;
 }
 
+// A registration is bound to its memory domain. The address alone is not enough
+// for device memory because the same virtual address can be meaningful on a
+// different accelerator. An unspecified device ID remains compatible with an
+// explicitly selected one for backward-compatible callers.
+bool SameMemoryDomain(const MemoryRegion& registered, const MemoryRegion& requested)
+{
+    return registered.memoryType == requested.memoryType &&
+           (registered.deviceId < 0 || requested.deviceId < 0 ||
+            registered.deviceId == requested.deviceId);
+}
+
 }  // namespace
 
 Status CpuRoceProvider::AsyncSend(const SealedGroup& group, const MemAddr& mirror,
@@ -188,8 +199,13 @@ StatusCode CpuRoceProvider::AcquireCommandResources(PathId id, const SlotKey& sl
     for (std::size_t i = 0; i < keys.dataRkeys.size; ++i) {
         const auto& buffer = batch.io.data[i]->buffer;
         const auto mr = state.registrations.find(buffer.handle);
-        if (mr == state.registrations.end() || mr->second->retiring ||
-            !Covers(mr->second->record.region, buffer.region.addr, buffer.region.size)) {
+        if (mr == state.registrations.end() || mr->second->retiring) {
+            return StatusCode::BUFFER_NOT_REGISTERED;
+        }
+        if (!SameMemoryDomain(mr->second->record.region, buffer.region)) {
+            return StatusCode::BUFFER_NOT_SUPPORTED;
+        }
+        if (!Covers(mr->second->record.region, buffer.region.addr, buffer.region.size)) {
             return StatusCode::BUFFER_NOT_REGISTERED;
         }
         if (connection->maxTransfer && buffer.region.size > connection->maxTransfer) {

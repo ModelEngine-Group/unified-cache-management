@@ -92,13 +92,17 @@ void LimitsAndErrors()
     REQUIRE(ParseConfig(input, out).code == StatusCode::UNSUPPORTED);
     input.attrs["provider.type"] = "cpu_roce";
     input.attrs["memory.type"] = "cuda";
-    REQUIRE(ParseConfig(input, out).code == StatusCode::UNSUPPORTED);
+    REQUIRE(ParseConfig(input, out).ok());
+    REQUIRE(out.memoryBackend.type == kvclient::MemoryBackendType::CUDA);
     input.attrs["memory.type"] = "ascend";
-    REQUIRE(ParseConfig(input, out).code == StatusCode::UNSUPPORTED);
+    REQUIRE(ParseConfig(input, out).ok());
+    REQUIRE(out.memoryBackend.type == kvclient::MemoryBackendType::ASCEND);
+    input.attrs["memory.device.type"] = "a3";
+    REQUIRE(ParseConfig(input, out).ok() &&
+            out.memoryBackend.ascendDevice == kvclient::AscendDeviceType::A3);
     input.attrs["memory.type"] = "invalid";
     REQUIRE(ParseConfig(input, out).code == StatusCode::INVALID_ARGUMENT);
     input.attrs.erase("memory.type");
-    input.attrs["memory.device.type"] = "a3";
     REQUIRE(ParseConfig(input, out).code == StatusCode::INVALID_ARGUMENT);
     input.attrs.erase("memory.device.type");
     input.attrs.erase("provider.type");

@@ -237,7 +237,23 @@ public:
     Status Register(const MemoryRegion& memory)
     {
         mr_ = ibv_reg_mr(adapter_->pd, reinterpret_cast<void*>(memory.addr), memory.size, kAccess);
-        if (!mr_) { return Failure("ibv_reg_mr(application)"); }
+        if (!mr_) {
+            // There is no portable verbs capability bit for CUDA or Ascend peer memory.
+            // Registration of the actual device pointer is the capability probe. A driver
+            // refusal therefore has to be reported as an unsupported buffer instead of a
+            // generic transport failure, so callers can select staging or another provider.
+            const int error = errno;
+            if (memory.memoryType == kv::MemoryType::DEVICE &&
+                (error == EINVAL || error == ENODEV || error == ENOSYS || error == EOPNOTSUPP
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+                 || error == ENOTSUP
+#endif
+                 )) {
+                return Status::Error(StatusCode::BUFFER_NOT_SUPPORTED,
+                                     "RoCE device memory is not DMA-visible to this NIC");
+            }
+            return Failure("ibv_reg_mr(application)", error);
+        }
         rkey = mr_->rkey;
         return Status::OK();
     }
@@ -578,8 +594,10 @@ public:
     Status Register(const MemoryRegion& memory, std::unique_ptr<Region>& out) override
     {
         if (adapter_->fatal || adapter_->stopping) { return {StatusCode::CONNECTION_ERROR, {}}; }
+        if (memory.deviceId < -1) { return {StatusCode::INVALID_ARGUMENT, {}}; }
         if (memory.memoryType != kv::MemoryType::HOST &&
-            memory.memoryType != kv::MemoryType::HOST_PINNED) {
+            memory.memoryType != kv::MemoryType::HOST_PINNED &&
+            memory.memoryType != kv::MemoryType::DEVICE) {
             return {StatusCode::BUFFER_NOT_SUPPORTED, {}};
         }
         if (!memory.addr || !memory.size ||

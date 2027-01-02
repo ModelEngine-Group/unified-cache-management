@@ -33,15 +33,27 @@ Call `kv::KvClientConfig::LoadFromFile(path, config)` before `Init` to load a fi
 return status. To configure a client in C++, fill `KvClientConfig` directly. The `attrs` map
 holds instance options and `transportConfigs` contains the nodes, endpoints and per-node
 namespace lists. Select `provider.type` explicitly. `memory.type` accepts `host`, `cuda` or
-`ascend`. The CUDA and Ascend CPU-RoCE memory backends, as well as the CUDA-RoCE and UB
-providers, are reserved interfaces and currently return `UNSUPPORTED`.
+`ascend`. CPU-RoCE supports all three memory backends. For `cuda` or `ascend`, application
+device regions are registered through the CPU RoCE verbs device. The selected NIC and driver
+must support peer memory for the address supplied in `MemoryRegion::addr`.
+The CUDA-RoCE and UB providers remain reserved interfaces and currently return `UNSUPPORTED`.
 For Ascend hardware, `memory.device.type` reserves `auto`, `a2`, `a3` and `a5`; `auto` is the default.
 
 The enabled combinations are `provider.type=FAKE` with `memory.type=host`,
-`provider.type=cpu_roce` with `memory.type=host`, and `provider.type=aiv_roce` with
+`provider.type=cpu_roce` with `memory.type=host`, `cuda` or `ascend`, and `provider.type=aiv_roce` with
 `memory.type=ascend`. `cuda_roce` + `cuda`, `aiv_ub` + `ascend`, and `aicpu_ub` +
 `ascend` are reserved combinations and return `UNSUPPORTED`. Other provider and memory
 pairings are rejected. Write `memory.type` explicitly in deployment files.
+
+For CPU-RoCE with accelerator memory, keep the CPU sender's internal communication rings in host
+memory and set `memory.type=cuda` or `memory.type=ascend` for application buffers. The backend uses
+CUDA or ACL pinned host allocation for its CPU communication rings when the corresponding runtime
+is available. A device pointer
+is kept in `MemoryRegion::addr` for both the wire command and verbs registration. A machine without
+peer-memory support will return `BUFFER_NOT_SUPPORTED` from registration and must not be treated as
+a successful accelerator path. Successful registration of the actual device pointer is the
+capability check. Host/device aliases require a provider-specific mapping mechanism and are not
+accepted by the CPU verbs backend.
 
 The example file uses sections, including `[SrcConfig]` and `[DstConfig]`. Each source line
 uses `srcIpConfig = ip,port,master|slaver,gidIndex,rocePort`. In a destination group use one
@@ -132,7 +144,7 @@ kv::Status Query(kv::TaskResult& result)
 
 | Operation | Caller responsibility |
 | --- | --- |
-| `RegisterRegions` | Keep the returned registration handle. Every submitted subrange must lie within the registration. Use host or pinned host memory for CPU-RoCE and FAKE, and device memory for AIV-RoCE. |
+| `RegisterRegions` | Keep the returned registration handle. Every submitted subrange must lie within the registration. CPU-RoCE with `memory.type=host` uses host or pinned host memory. With `cuda` or `ascend`, use device memory whose address can be registered by the RoCE device. AIV-RoCE uses device memory. |
 | `StoreAsync` / `LoadAsync` | Supply a `KVBuffer` per key with the handle, address, length and offset. Keep data and any captured prerequisite state valid through completion. |
 | `QueryAsync` | `PREFIX` counts leading hits, `REVERSED` counts trailing hits, and `EXACT` counts all hits in input order, including duplicates. |
 | `DeleteAsync` | Wait for completion and inspect per-entry status, especially after `PARTIAL_FAILED`. |
