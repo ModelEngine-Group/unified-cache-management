@@ -245,7 +245,7 @@ private:
     void CompleteBatch(io_event* events, std::size_t count);
     /** @return True once stopping and fully drained: the completion loop exits. */
     bool TopUpRing(iocb** requests);
-    void FailPendingSegments(const std::string& error);
+    void FailFrontSegment(int32_t reason);
     /** @brief Records entry's first failure and cancels its queued segments. Caller holds mutex_.
      */
     void FailJobLocked(JobEntry* entry, const std::string& error);
@@ -634,6 +634,7 @@ bool AioIoEngine::TopUpRing(iocb** requests)
         }
         const int32_t submitted = AioSubmit(ctx_, static_cast<int64_t>(batch), requests);
         if (submitted >= 0) {
+            if (submitted == 0) { break; }
             const std::lock_guard<std::mutex> lock(mutex_);
             /* pins first: the erase below may drop the entry's last reference */
             for (auto i = 0; i < submitted; ++i) {
@@ -643,7 +644,6 @@ bool AioIoEngine::TopUpRing(iocb** requests)
             inFlight_ += static_cast<std::size_t>(submitted);
             pending_.erase(pending_.begin(),
                            pending_.begin() + static_cast<std::ptrdiff_t>(submitted));
-            if (static_cast<std::size_t>(submitted) < batch) { break; } /* ring now full */
             continue;
         }
         const int32_t reason = errno;
@@ -655,27 +655,33 @@ bool AioIoEngine::TopUpRing(iocb** requests)
         if (reason == EINTR) { continue; }
         if (reason == EAGAIN) { break; } /* ring full: the next completion re-kicks */
         /**
-         * A hard submit error (impossible with a valid context) fails every
-         * queued segment right here; the in-flight requests still complete
-         * and settle their jobs, so the accounting stays exact.
+         * Linux io_submit validates the first unsubmitted iocb synchronously
+         * and fails on per-segment errors such as EBADF, EINVAL (e.g. O_DIRECT
+         * misalignment), or EFAULT. Fail only the front segment's job so
+         * unrelated queued jobs behind it still run.
          * */
-        FailPendingSegments(fmt::format("io_submit failed: {}", std::strerror(reason)));
-        break;
+        FailFrontSegment(reason);
+        continue;
     }
     return false;
 }
 
-void AioIoEngine::FailPendingSegments(const std::string& error)
+void AioIoEngine::FailFrontSegment(int32_t reason)
 {
     bool reported = false;
     {
         const std::lock_guard<std::mutex> lock(mutex_);
-        while (!pending_.empty()) {
-            JobEntry* const entry = pending_.front().job.get();
-            pending_.pop_front();
-            FailJobLocked(entry, error);
-            reported = SettleSegmentLocked(entry) || reported;
-        }
+        if (pending_.empty()) { return; }
+        const Task failed = std::move(pending_.front());
+        pending_.pop_front();
+        JobEntry* const entry = failed.job.get();
+        const Segment& seg = entry->segments[failed.segmentIndex];
+        const std::string error = fmt::format(
+            "{}(fd={}, offset={}, length={}) failed: {}", entry->write ? "pwrite" : "pread",
+            static_cast<int32_t>(seg.iocb.aio_fildes), seg.iocb.aio_offset, seg.iocb.aio_nbytes,
+            std::strerror(reason));
+        FailJobLocked(entry, error);
+        reported = SettleSegmentLocked(entry);
     }
     if (reported) { cvDone_.notify_all(); }
 }

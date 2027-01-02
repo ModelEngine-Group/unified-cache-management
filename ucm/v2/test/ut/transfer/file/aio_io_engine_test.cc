@@ -443,6 +443,88 @@ TEST(AioIoEngineFailureTest, FirstSegmentFailureCancelsUnstartedSegments)
     EXPECT_EQ(::lseek(file.Fd(), 0, SEEK_END), 0);  // no trailing segment ever wrote
 }
 
+TEST(AioIoEngineFailureTest, SubmitErrorOnOneJobDoesNotFailUnrelatedQueuedJobs)
+{
+    auto created = IoEngineRegistry::Instance().Create(IoEngineKind::Aio);
+    ASSERT_TRUE(created.HasValue());
+    std::unique_ptr<IoEngine> engine(*created);
+    // One ring slot holds job 1 in flight while jobs 2 (bad fd) and 3 (healthy)
+    // wait together in pending_.
+    ASSERT_TRUE(engine->Setup(IoEngine::InitParam{1}).Success());
+
+    TempFile blockerFile;
+    TempFile healthyFile;
+    ASSERT_GE(blockerFile.Fd(), 0);
+    ASSERT_GE(healthyFile.Fd(), 0);
+
+    constexpr std::size_t kSlowBytes = 32 * 1024 * 1024;
+    std::vector<std::uint8_t> slow(kSlowBytes, 0x11);
+    auto healthyPattern = MakePattern(kBlockSize, 0x5a);
+    std::vector<std::uint8_t> badBuf(kBlockSize, 0x22);
+
+    ASSERT_TRUE(
+        engine->SubmitWriteV(1, MakeIoJob({blockerFile.Fd()}, {0}, {kSlowBytes}, {slow.data()}))
+            .Success());
+    // Job 2 fails synchronously inside io_submit (EBADF) on its first segment;
+    // its second segment must be cancelled while unrelated job 3 still runs.
+    ASSERT_TRUE(
+        engine
+            ->SubmitWriteV(2, MakeIoJob({-1, healthyFile.Fd()}, {0, kBlockSize},
+                                        {kBlockSize, kBlockSize}, {badBuf.data(), badBuf.data()}))
+            .Success());
+    ASSERT_TRUE(engine
+                    ->SubmitWriteV(3, MakeIoJob({healthyFile.Fd()}, {0}, {kBlockSize},
+                                                {healthyPattern.data()}))
+                    .Success());
+
+    EXPECT_EQ(engine->Wait(1), Status::Ok());
+    EXPECT_EQ(engine->Wait(2), Status::OsApiError());
+    EXPECT_EQ(engine->Wait(3), Status::Ok());
+
+    std::vector<std::uint8_t> check(kBlockSize);
+    ASSERT_EQ(ReadAt(healthyFile.Fd(), check.data(), check.size(), 0), 0);
+    EXPECT_EQ(std::memcmp(check.data(), healthyPattern.data(), kBlockSize), 0);
+    EXPECT_EQ(::lseek(healthyFile.Fd(), 0, SEEK_END), static_cast<off_t>(kBlockSize));
+}
+
+TEST(AioIoEngineFailureTest, MidJobSubmitErrorPreservesTrailingHealthyJob)
+{
+    auto created = IoEngineRegistry::Instance().Create(IoEngineKind::Aio);
+    ASSERT_TRUE(created.HasValue());
+    std::unique_ptr<IoEngine> engine(*created);
+    ASSERT_TRUE(engine->Setup(IoEngine::InitParam{2}).Success());
+
+    TempFile job1File;
+    TempFile healthyFile;
+    ASSERT_GE(job1File.Fd(), 0);
+    ASSERT_GE(healthyFile.Fd(), 0);
+
+    auto validPattern = MakePattern(kBlockSize, 0x33);
+    auto healthyPattern = MakePattern(kBlockSize, 0x7c);
+
+    // Segment 0 enters the kernel, segment 1 fails synchronously in io_submit
+    // (EBADF), and segment 2 must be cancelled without harming job 2 behind it.
+    ASSERT_TRUE(
+        engine
+            ->SubmitWriteV(
+                1, MakeIoJob({job1File.Fd(), -1, healthyFile.Fd()}, {0, 0, kBlockSize},
+                             {kBlockSize, kBlockSize, kBlockSize},
+                             {validPattern.data(), validPattern.data(), validPattern.data()}))
+            .Success());
+    ASSERT_TRUE(engine
+                    ->SubmitWriteV(2, MakeIoJob({healthyFile.Fd()}, {0}, {kBlockSize},
+                                                {healthyPattern.data()}))
+                    .Success());
+
+    EXPECT_EQ(engine->Wait(1), Status::OsApiError());
+    EXPECT_EQ(engine->Wait(2), Status::Ok());
+
+    std::vector<std::uint8_t> check(kBlockSize);
+    ASSERT_EQ(ReadAt(healthyFile.Fd(), check.data(), check.size(), 0), 0);
+    EXPECT_EQ(std::memcmp(check.data(), healthyPattern.data(), kBlockSize), 0);
+    EXPECT_EQ(::lseek(healthyFile.Fd(), 0, SEEK_END), static_cast<off_t>(kBlockSize));
+}
+
 TEST_F(AioIoEngineTest, FailureWithConcurrentSiblingsSettlesExactlyOnce)
 {
     TempFile file;
